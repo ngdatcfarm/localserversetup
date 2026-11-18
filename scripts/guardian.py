@@ -3,7 +3,7 @@ CFarm Guardian - Unified Process Supervisor v4
 ==============================================
 Monitors and restarts all critical services:
   1. App on port 8002 (management)
-  2. App on port 8003 (branding)
+  2. App on port 8002 (branding)
   3. Cloudflared tunnel
 
 Features:
@@ -11,6 +11,8 @@ Features:
 - Time-windowed restart limit (prevents crash loops)
 - 2-phase termination (graceful + force kill)
 - Dependency-aware restart order (apps restart before cloudflared)
+- Dependency gate: defers app start while the database port is unreachable,
+  so a Docker/WSL hang doesn't burn the restart budget on doomed spawns
 - Development mode with inhibit file
 - Grace period before auto-restart (allows manual restart)
 - Log rotation
@@ -23,6 +25,9 @@ Environment Variables:
   GUARDIAN_HUNG_KILL=true           Enable/disable hung process force kill
   HUNG_TIMEOUT_THRESHOLD=3          Consecutive timeouts before hung detection
   CLOSEWAIT_THRESHOLD=10            CloseWait connections to trigger force kill
+  DB_HOST / DB_PORT                 Database dependency gate (default localhost:5432)
+  DB_PROBE_TIMEOUT=2.0              Seconds to wait on the DB connect probe
+  DB_PROBE_CACHE=30                 Seconds to cache a probe result
 
 Usage:
   python guardian.py           # Start guardian
@@ -50,11 +55,26 @@ import signal
 import json
 import threading
 import socket
+# 2026-11-18: psutil replaces wmic for process enumeration. WMIC was
+# removed from Windows 11 24H2+ (build 26200) — the old wmic calls raised
+# WinError 2 and silently did nothing, disabling orphan-guardian cleanup.
+import psutil
 from datetime import datetime
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
 from dataclasses import dataclass, field
 from typing import Optional
+
+# Layer 2 (single-instance guard 2026-09-26): import the singleton-enforcement
+# helper. _process_lock.py lives next to guardian.py in scripts/. Path
+# manipulation handles the case where guardian.py is run directly
+# (sys.path[0] = scripts/) vs imported as a module.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from _process_lock import ProcessLock, LockBusy  # noqa: E402
+except ImportError:
+    ProcessLock = None  # type: ignore
+    LockBusy = None  # type: ignore
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Configuration (from environment)
@@ -65,7 +85,14 @@ LOG_DIR = os.environ.get("LOG_DIR", r"E:\cfarm\logs")
 CLOUDFLARED_PATH = os.environ.get("CLOUDFLARED_PATH", os.path.join(APP_DIR, "cloudflared.exe"))
 TUNNEL_TOKEN = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", "")
 
-TUNNEL_PUBLIC_URL = os.environ.get("TUNNEL_PUBLIC_URL", "https://doihong.io.vn")
+# Must be a hostname whose ingress origin is actually alive. It was
+# doihong.io.vn, which points at localhost:8002 — a service disabled since
+# 2026-09-26 (running it duplicates every BrooderController and writes
+# duplicate brooder_power_history rows). Health-checking a deliberately
+# dead origin returns 502 forever, so the guardian restarted a perfectly
+# healthy cloudflared every ~5 min, tearing down all four QUIC connections
+# and briefly dropping the working 8002 route each time.
+TUNNEL_PUBLIC_URL = os.environ.get("TUNNEL_PUBLIC_URL", "https://quanly.doihong.io.vn")
 METRICS_URL = os.environ.get("METRICS_URL", "http://localhost:2000/api/status")
 
 HEALTH_INTERVAL = int(os.environ.get("HEALTH_INTERVAL", "30"))  # seconds
@@ -74,7 +101,7 @@ MAX_RESTARTS_PER_WINDOW = int(os.environ.get("MAX_RESTARTS", "5"))  # max restar
 RESTART_WINDOW_SECONDS = int(os.environ.get("RESTART_WINDOW", "600"))  # 10 minutes window
 MAX_GRACEFUL_WAIT = int(os.environ.get("MAX_GRACEFUL_WAIT", "5"))  # seconds to wait for graceful shutdown
 FORCE_KILL_DELAY = int(os.environ.get("FORCE_KILL_DELAY", "3"))  # seconds between graceful fail and force kill
-STARTUP_DELAY = int(os.environ.get("STARTUP_DELAY", "15"))  # seconds to wait after start before health check
+STARTUP_DELAY = int(os.environ.get("STARTUP_DELAY", "45"))  # seconds to wait after start before health check
 HUNG_TIMEOUT_THRESHOLD = int(os.environ.get("HUNG_TIMEOUT_THRESHOLD", "3"))  # consecutive timeouts to trigger hung detection
 CLOSEWAIT_THRESHOLD = int(os.environ.get("CLOSEWAIT_THRESHOLD", "10"))  # closewait connections to trigger force kill
 HUNG_KILL_ENABLED = os.environ.get("GUARDIAN_HUNG_KILL", "true").lower() == "true"
@@ -96,6 +123,25 @@ CLOUDFLARED_RESTART_MARKER = os.path.join(LOG_DIR, "cloudflared.restart")
 # of repeated attempts at 30s HEALTH_INTERVAL). Prevents log spam when
 # a service is misconfigured (e.g. missing SSL cert files).
 CRASH_LOOP_THRESHOLD = int(os.environ.get("CRASH_LOOP_THRESHOLD", "5"))
+
+# Dependency gate (2026-10-03). app_8002 cannot start without TimescaleDB.
+# That morning the Docker/WSL VM hung 03:58–06:43: dockerd stopped forwarding
+# port 5432 while `docker ps` still showed cfarm-db as "Up 3 days". Guardian
+# kept spawning app_8002 anyway — ~70 attempts, each one a fresh Python runtime
+# plus a 5-minute hang on main.py's 60-retry DB loop, on a host whose RAM was
+# already exhausted (that exhaustion is what killed the original process).
+# By 06:41 app_8002 had burned its whole restart budget and guardian stopped
+# trying; the stack only came back because Docker happened to recover 90s
+# before the last process exhausted its retries. Two minutes later it would
+# have stayed down until someone intervened by hand.
+#
+# With this gate an unreachable DB defers the spawn instead of failing it, so
+# the budget stays intact for a real crash and the app boots the moment the DB
+# answers again. Must match `database:` in config/cameras.yaml.
+DB_HOST = os.environ.get("DB_HOST", "localhost")
+DB_PORT = int(os.environ.get("DB_PORT", "5432"))
+DB_PROBE_TIMEOUT = float(os.environ.get("DB_PROBE_TIMEOUT", "2.0"))
+DB_PROBE_CACHE_SECONDS = float(os.environ.get("DB_PROBE_CACHE", "30"))
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Ensure directories exist
@@ -175,6 +221,11 @@ class Service:
     # service is misconfigured (e.g. missing cert files for app_8443_https).
     consecutive_boot_recoveries: int = 0
     health_url: Optional[str] = None  # B2/P2: override HTTP/HTTPS health URL
+    # Dependency gate: this service needs the database to start. When the DB
+    # port is refused, spawning is pointless — main.py blocks for 5 minutes on
+    # its 60-attempt DB retry loop, then keeps running with no DB and dies on
+    # the first query. See is_db_reachable().
+    requires_db: bool = False
     # Grace-period timestamp set on the first failure of a new failure
     # cycle. None when no grace period is active.
     _grace_start: Optional[float] = None
@@ -227,42 +278,7 @@ SERVICES = [
         check_type="http",
         command=[sys.executable, "-m", "uvicorn", "src.server.main:app", "--host", "0.0.0.0", "--port", "8002"],
         cwd=APP_DIR,
-    ),
-    # DISABLED 2026-08-15: app_8443_https (local-HTTPS-with-self-signed-cert)
-    # removed because:
-    #   1. Cert path mismatch (guardian referenced "certs/key.pem" + "certs/cert.pem"
-    #      but certs/ dir doesn't exist; actual files are cert.key + cert.pem
-    #      at project root). Fixing the path alone wasn't enough — two uvicorn
-    #      instances sharing the singleton DB pool deadlock on startup.
-    #   2. Production traffic flows over Cloudflare tunnel → port 8002 (HTTP).
-    #      Port 8443 was only a LAN convenience for HTTPS testing; not used
-    #      by anyone in 25h+ of broken state.
-    #   3. The 30-second restart loop was spamming ~10KB of guardian.log/hour
-    #      and churning CPU on uvicorn spawn/die.
-    # To re-enable: also fix DB singleton (split pool per port) and align
-    # cert paths between guardian.py / main.py / start_server.bat.
-    # Service(
-    #     name="app_8443_https",
-    #     exe=None,
-    #     port=8443,
-    #     check_type="https",
-    #     health_url="https://127.0.0.1:8443/health",
-    #     command=[
-    #         sys.executable, "-m", "uvicorn", "src.server.main:app",
-    #         "--host", "0.0.0.0", "--port", "8443",
-    #         "--ssl-keyfile", str(Path(APP_DIR) / "cert.key"),
-    #         "--ssl-certfile", str(Path(APP_DIR) / "cert.pem"),
-    #         "--log-level", "info",
-    #     ],
-    #     cwd=APP_DIR,
-    # ),
-    Service(
-        name="app_8003",
-        exe=None,
-        port=8003,
-        check_type="http",
-        command=[sys.executable, "-m", "uvicorn", "src.server.main:app", "--host", "0.0.0.0", "--port", "8003"],
-        cwd=APP_DIR,
+        requires_db=True,  # Giữ lại cổng kiểm tra database gate
     ),
     Service(
         name="cloudflared",
@@ -422,6 +438,35 @@ def check_port_listening(port: int) -> tuple[bool, str]:
         return False, "Check failed"
     except Exception as e:
         return False, str(e)
+
+
+# Result cache for is_db_reachable(). Guardian ticks every 30s per service,
+# and the healthy case must not cost a socket connect on each one.
+_db_probe_cache: dict = {"at": 0.0, "ok": True}
+
+
+def is_db_reachable() -> bool:
+    """True if a TCP connection to the database port succeeds.
+
+    Note that this answers a different question than `docker ps`: during the
+    2026-10-03 hang the container was healthy but dockerd had stopped
+    forwarding the port, so only a real connect tells the truth.
+
+    The result is cached for DB_PROBE_CACHE_SECONDS so a dead DB costs one
+    failed connect per 30s window instead of one per service per tick.
+    """
+    now = time.time()
+    if now - _db_probe_cache["at"] < DB_PROBE_CACHE_SECONDS:
+        return _db_probe_cache["ok"]
+    try:
+        with socket.create_connection((DB_HOST, DB_PORT), timeout=DB_PROBE_TIMEOUT):
+            reachable = True
+    except OSError as e:
+        log.warning(f"Database {DB_HOST}:{DB_PORT} unreachable: {e}")
+        reachable = False
+    _db_probe_cache["at"] = now
+    _db_probe_cache["ok"] = reachable
+    return reachable
 
 
 def check_closewait_connections(port: int) -> int:
@@ -695,23 +740,108 @@ def restart_service(svc: Service) -> bool:
 
 
 def start_service(svc: Service) -> bool:
-    """Start a service if not already running."""
+    """Start a service if not already running.
+
+    Layer 2 (single-instance guard 2026-09-26) — pre-flight checks before
+    spawning a new child process:
+
+    1. PORT-HOLDER CHECK: if the service binds a port and that port is
+       ALREADY held by a foreign PID, force-kill the foreign holder so
+       uvicorn can bind. Without this, an orphaned uvicorn from a
+       previous lifetime would silently block the new one (port-in-use),
+       guardian would think the service started, and the new uvicorn
+       would never reach `connected to broker`.
+
+    2. APP-LOCK PROBE: non-blocking acquire of `logs/app_<port>.lock`.
+       If another process already holds the lock (could be a developer
+       running `python -m uvicorn src.server.main:app --port 8002`
+       while guardian is also starting one), refuse to start. Without
+       this, both processes would subscribe to MQTT in parallel and
+       corrupt brooder_power_history.
+
+    3. ENV INJECTION: pass CFARM_MQTT_CLIENT_ID to the child so
+       mqtt_client.connect() uses a stable per-port client_id
+       ("cfarm_app_8002"), letting the broker dedup duplicates with rc=7
+       if any of the other layers fail open.
+    """
     if svc.is_running():
         return True
 
     # Reset stale grace/failure state from previous lifetime
     svc.failure_count = 0
     svc.hung_count = 0
-    svc.consecutive_boot_recoveries = 0  # Fresh start resets crash-loop counter
     svc._grace_start = None
+    # consecutive_boot_recoveries is deliberately NOT reset here. It used to
+    # be, which made the CRASH_LOOP guard in the main loop unreachable: the
+    # counter was incremented to 1, then wiped by this function before the
+    # next tick, so `>= CRASH_LOOP_THRESHOLD` could never be true. The counter
+    # now resets only on a successful health check, which is what the guard
+    # is actually trying to measure.
 
     # Skip cloudflared if no tunnel token configured
     if svc.exe == "cloudflared.exe" and not TUNNEL_TOKEN:
         log.info(f"{svc.name} skipped: CLOUDFLARE_TUNNEL_TOKEN not set")
         return True  # Treat as success to avoid restart loops
 
+    # Pre-flight: port-holder + app-lock for HTTP(S) services.
+    pre_flight_ok = True
+    if svc.check_type in ("http", "https") and svc.port:
+        # 1. Port-holder: if a foreign PID is already listening on svc.port,
+        # force-kill it before spawning the new uvicorn.
+        foreign_pid = get_process_by_port(svc.port)
+        if foreign_pid and foreign_pid != os.getpid():
+            log.warning(
+                f"{svc.name}: port {svc.port} held by foreign PID {foreign_pid} "
+                f"— force-killing before start"
+            )
+            if force_kill_by_pid(foreign_pid):
+                time.sleep(2)  # Let OS release the port
+            else:
+                log.error(
+                    f"{svc.name}: could not kill foreign port-holder PID "
+                    f"{foreign_pid} — skipping start"
+                )
+                pre_flight_ok = False
+
+        # 2. App-lock: probe logs/app_<port>.lock non-blockingly.
+        if pre_flight_ok and ProcessLock is not None:
+            lock_path = os.path.join(LOG_DIR, f"app_{svc.port}.lock")
+            try:
+                probe = ProcessLock(lock_path).acquire(blocking=False)
+                # We just want to test if SOMEONE ELSE holds it; release
+                # immediately. The new uvicorn will acquire its own lock
+                # during its own startup (see src/server/main.py Layer 5).
+                probe.release()
+                log.debug(f"{svc.name}: app-lock {lock_path} free")
+            except LockBusy:
+                log.warning(
+                    f"{svc.name}: another process holds {lock_path} "
+                    f"— refusing to start (data corruption risk)"
+                )
+                pre_flight_ok = False
+            except Exception as e:
+                # Don't block the start on a lock-probe failure — log and
+                # continue. Other layers (PID file, app-level self-check
+                # in main.py) still apply.
+                log.warning(f"{svc.name}: app-lock probe failed: {e}")
+
+    if not pre_flight_ok:
+        return False
+
     if svc.command:
         try:
+            # Close old log file handles to prevent leaks on repeated starts.
+            # 2026-11-18: restart_service() already did this, but start_service
+            # (the boot-recovery path) did not — our own previous handles kept
+            # the files open, so the rotation rename failed with WinError 32
+            # and app_8002.stderr.log grew past 240 MB.
+            for attr in ('_stdout_file', '_stderr_file'):
+                old = getattr(svc, attr, None)
+                if old:
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
             # Redirect stdout/stderr to log files (with rotation to prevent disk fill)
             stdout_file = _open_rotated_log(os.path.join(LOG_DIR, f"{svc.name}.stdout.log"))
             stderr_file = _open_rotated_log(os.path.join(LOG_DIR, f"{svc.name}.stderr.log"))
@@ -723,12 +853,21 @@ def start_service(svc: Service) -> bool:
                 flags |= subprocess.CREATE_NEW_PROCESS_GROUP
             if hasattr(subprocess, "CREATE_NO_WINDOW"):
                 flags |= subprocess.CREATE_NO_WINDOW
+
+            # 3. Env injection: stable per-port MQTT client_id. Layer 4 of
+            # the 5-layer single-instance guard — the broker can then dedup
+            # any orphan subscriber that slipped past the other layers.
+            child_env = os.environ.copy()
+            if svc.port:
+                child_env["CFARM_MQTT_CLIENT_ID"] = f"cfarm_app_{svc.port}"
+
             svc.proc = subprocess.Popen(
                 svc.command,
                 cwd=svc.cwd or APP_DIR,
                 stdout=stdout_file,
                 stderr=stderr_file,
                 creationflags=flags,
+                env=child_env,
             )
             svc.startup_time = time.time()  # Record when service was started
             svc._stdout_file = stdout_file
@@ -820,10 +959,32 @@ def development_mode_reason() -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def write_pid():
-    """Write guardian PID to file for external monitoring."""
+    """Write guardian PID to file for external monitoring.
+
+    Layer 2 (single-instance guard 2026-09-26): atomic via O_CREAT|O_EXCL.
+    If another guardian already wrote PID_FILE (rare race between
+    self-respawn and watchdog's launch_guardian), raise SystemExit(2)
+    rather than silently overwriting. Without this, last-writer-wins
+    made the "loser" guardian invisible to is_guardian_running() checks
+    done by future launchers.
+    """
     try:
-        with open(PID_FILE, "w") as f:
-            f.write(str(os.getpid()))
+        fd = os.open(PID_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        # Another guardian already holds PID_FILE. Read it and exit.
+        existing_pid = None
+        try:
+            with open(PID_FILE, "r") as f:
+                existing_pid = int(f.read().strip())
+        except Exception:
+            pass
+        log.error(f"Another guardian already holds {PID_FILE} "
+                  f"(PID {existing_pid}). Refusing to overwrite — exiting.")
+        sys.exit(2)
     except Exception as e:
         log.warning(f"Could not write PID file: {e}")
 
@@ -998,42 +1159,42 @@ def _can_respawn() -> bool:
 def _kill_other_guardians() -> int:
     """Kill all OTHER guardian.py processes (singleton enforcement).
 
-    Uses WMIC to find pythonw.exe processes running guardian.py, then kills
+    Uses WMIC to find processes running guardian.py, then kills
     all except our own PID. This prevents zombie guardians from accumulating
     when multiple layers (self-respawn, watchdog, Task Scheduler) try to
     start guardian simultaneously.
 
     Returns number of orphans killed.
+
+    Layer 2 (single-instance guard 2026-09-26): filter broadened to
+    include BOTH `pythonw.exe` (production) AND `python.exe` (developer
+    invocations like `python scripts/guardian.py`). The previous filter
+    only matched pythonw.exe and silently left python.exe zombies alive,
+    which were then able to subscribe to MQTT in parallel with the
+    production instance — producing the twin-rows bug.
     """
+    # 2026-11-18: psutil instead of wmic (removed from Win11 24H2+).
+    # startswith("python") covers python.exe/pythonw.exe AND the
+    # WindowsApps images python3.12.exe/pythonw3.12.exe.
     my_pid = os.getpid()
     killed = 0
-    try:
-        wmic = subprocess.run(
-            ["wmic", "process", "where",
-             "Name='pythonw.exe' and CommandLine like '%guardian.py%'",
-             "get", "ProcessId", "/FORMAT:LIST"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=NO_WINDOW,
-        )
-        for line in wmic.stdout.splitlines():
-            if line.startswith("ProcessId="):
-                try:
-                    pid = int(line.split("=", 1)[1].strip())
-                except ValueError:
-                    continue
-                if pid != my_pid:
-                    try:
-                        subprocess.run(
-                            ["taskkill", "/F", "/PID", str(pid)],
-                            capture_output=True, timeout=5,
-                            creationflags=NO_WINDOW,
-                        )
-                        log.warning(f"Killed orphan guardian PID={pid}")
-                        killed += 1
-                    except Exception:
-                        pass
-    except Exception as e:
-        log.warning(f"Guardian orphan cleanup error: {e}")
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            info = proc.info
+            if not (info["name"] or "").lower().startswith("python"):
+                continue
+            cmdline = " ".join(info["cmdline"] or [])
+            if "guardian.py" not in cmdline:
+                continue
+            pid = info["pid"]
+            if pid != my_pid:
+                proc.kill()
+                log.warning(f"Killed orphan guardian PID={pid}")
+                killed += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        except Exception as e:
+            log.warning(f"Guardian orphan cleanup error: {e}")
     return killed
 
 
@@ -1163,6 +1324,17 @@ def main():
                 if is_development_mode():
                     log.info(f"  Development mode active, not starting {svc.name}")
                     continue
+                # Dependency gate: a service that needs the DB cannot come up
+                # without it, so spawning is a guaranteed failure. Deferring
+                # costs nothing — the next tick re-probes, and the app boots
+                # as soon as the DB accepts connections again. This must come
+                # BEFORE should_restart() so the deferral doesn't spend budget.
+                if svc.requires_db and not is_db_reachable():
+                    log.warning(
+                        f"{svc.name} is down but {DB_HOST}:{DB_PORT} is unreachable — "
+                        f"deferring start, restart budget untouched"
+                    )
+                    continue
                 if not svc.should_restart():
                     log.error(f"Restart limit reached for {svc.name}, manual intervention required")
                     continue
@@ -1191,6 +1363,10 @@ def main():
                 else:
                     log.warning(f"{svc.name} not running, starting immediately...")
                 if start_service(svc):
+                    # This branch bypasses restart_service(), so without an
+                    # explicit record the spawn never counted against the
+                    # budget — the 2026-10-03 outage ran ~70 of them.
+                    svc.record_restart()
                     log.info(f"{svc.name} start initiated, waiting {STARTUP_DELAY}s for readiness")
                 continue
 
@@ -1263,6 +1439,12 @@ def main():
                     apps = [s for s in SERVICES if s.check_type in ("http", "https")]
                     for app in apps:
                         if not app.is_running() or app.failure_count >= 3:
+                            if app.requires_db and not is_db_reachable():
+                                log.warning(
+                                    f"  {app.name}: skipping cascade restart, "
+                                    f"{DB_HOST}:{DB_PORT} is unreachable"
+                                )
+                                continue
                             restart_service(app)
                             time.sleep(2)  # Wait for app to start
 
