@@ -85,8 +85,8 @@ class CycleSnapshotService:
 
             # Calculate derived metrics
             day_age = self._calculate_day_age(cycle["start_date"], snapshot_date)
-            mortality_rate = self._calculate_mortality_rate(
-                cycle["initial_count"], cycle["current_count"]
+            mortality_rate = await self._calculate_mortality_rate(
+                cycle_id, cycle["initial_count"]
             )
             # Compute stage from day_age rather than copying from cycles.stage:
             # cycle.stage column is set once at create and never updated, so a
@@ -449,36 +449,29 @@ class CycleSnapshotService:
         except:
             return 0
 
-    def _calculate_mortality_rate(self, initial_count, current_count) -> float:
-        """Calculate mortality rate percentage."""
+    async def _calculate_mortality_rate(self, cycle_id: int, initial_count) -> float:
+        """Mortality from recorded deaths only.
+
+        NOT initial - current_count: care_sales decrements current_count too,
+        so that formula would count sold birds as dead.
+        """
         if not initial_count or initial_count == 0:
             return 0
-        deaths = initial_count - (current_count or 0)
+        deaths = await db.fetchval(
+            "SELECT COALESCE(SUM(count), 0) FROM care_deaths WHERE cycle_id = $1",
+            cycle_id,
+        ) or 0
         return round((deaths / initial_count) * 100, 2)
 
     def _compute_stage(self, day_age: int) -> str:
-        """Derive broiler stage from day_age using industry conventions.
+        """Derive stage from day_age, NOT the frozen cycles.stage column.
 
-        Stages (broiler, standard):
-          - chick / brooding : day 1-7   (post-hatch, heat lamp required)
-          - starter          : day 8-21  (rapid growth, starter feed)
-          - grower           : day 22-35 (continued growth, grower feed)
-          - finisher         : day 36+   (final grow-out, finisher feed)
-
-        Why we compute from day_age instead of copying from cycles.stage:
-        The ``cycles.stage`` column is set once at create-time and never
-        updated by the app, so a 5-month-old batch still shows 'chick'.
-        Every snapshot uses day_age instead — always in sync with reality.
+        Thresholds live in one place: src.farm.cycle_service.compute_stage
+        (the cycles list/detail API derives stage the same way). Local import
+        to keep module load order free of farm/iot import cycles.
         """
-        if day_age is None or day_age < 1:
-            return "unknown"
-        if day_age <= 7:
-            return "chick"
-        if day_age <= 21:
-            return "starter"
-        if day_age <= 35:
-            return "grower"
-        return "finisher"
+        from src.farm.cycle_service import compute_stage
+        return compute_stage(day_age)
 
 
 # Singleton
@@ -501,8 +494,10 @@ async def run_snapshot(date: str = None) -> dict:
 async def _backfill_snapshots(days_back: int) -> int:
     """One-shot backfill at scheduler startup.
 
-    For each cycle (active + closed), find days in [start_date, today)
-    that have no snapshot row yet and create one. Idempotent via UPSERT.
+    For each cycle (active + closed), find days in
+    [start_date, min(today, actual_end_date + 1)) that have no snapshot row
+    yet and create one. Idempotent via UPSERT. Closed cycles are capped at
+    their closing day — see comment below.
 
     Returns the number of snapshots created.
     """
@@ -515,8 +510,13 @@ async def _backfill_snapshots(days_back: int) -> int:
     cutoff = today - timedelta(days=days_back)
 
     # All cycles — both active and closed. Closed cycles still need
-    # historical snapshots so cycle-summary KPIs work for past batches.
-    cycles = await db.fetch("SELECT id, start_date FROM cycles")
+    # historical snapshots so cycle-summary KPIs work for past batches,
+    # but NEVER past actual_end_date: the flock no longer exists and the
+    # barn may already house a different cycle — post-close rows would
+    # attribute the new flock's sensor data to the old one (ML pollution).
+    cycles = await db.fetch(
+        "SELECT id, start_date, status, actual_end_date FROM cycles"
+    )
     if not cycles:
         return 0
 
@@ -527,7 +527,16 @@ async def _backfill_snapshots(days_back: int) -> int:
         cycle_start = c["start_date"]
         if isinstance(cycle_start, str):
             cycle_start = date_cls.fromisoformat(cycle_start)
-        if cycle_start is None or cycle_start >= today:
+        # Exclusive upper bound: today for active cycles; for closed ones the
+        # day AFTER actual_end_date (the closing day itself is included — the
+        # flock was alive that day).
+        end_exclusive = today
+        if c["status"] == "closed" and c["actual_end_date"]:
+            end_raw = c["actual_end_date"]
+            if isinstance(end_raw, str):
+                end_raw = date_cls.fromisoformat(end_raw)
+            end_exclusive = min(today, end_raw + timedelta(days=1))
+        if cycle_start is None or cycle_start >= end_exclusive:
             continue
         if cycle_start < cutoff:
             cycle_start = cutoff
@@ -538,13 +547,13 @@ async def _backfill_snapshots(days_back: int) -> int:
                WHERE cycle_id = $1
                  AND snapshot_date >= $2
                  AND snapshot_date < $3""",
-            c["id"], cycle_start, today,
+            c["id"], cycle_start, end_exclusive,
         )
         existing = {r["snapshot_date"] for r in snap_rows}
 
         # Walk day by day and fill missing
         d = cycle_start
-        while d < today:
+        while d < end_exclusive:
             if d not in existing:
                 try:
                     result = await service.create_snapshot(c["id"], d.isoformat())

@@ -2462,6 +2462,28 @@ img {
 .cf-mortality-badge { display: inline-block; font-size: 0.8125rem; font-weight: 700; color: #475569; font-family: var(--font-mono); padding: 0.25rem 0.5rem; border-radius: 0.25rem; }
 .cf-mortality-badge.critical { color: #dc2626; background-color: #fef2f2; border: 1px solid #fecaca; }
 
+/* Freshness chips — sổ sách chăm sóc đang được ghi tới đâu (cycle active).
+   ok = cám mới ghi (≤3 ngày); stale = cám đứt quãng >3 ngày (⚠️);
+   idle = chết/thuốc (gián đoạn, chỉ thông tin); none = chưa ghi lần nào. */
+.cf-freshness-row { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-top: 0.375rem; }
+.cf-freshness-row.cf-freshness-mobile { margin: 0.625rem 0 0; }
+.cf-fresh-chip { display: inline-flex; align-items: center; gap: 0.2rem; font-size: 0.625rem; font-weight: 700; padding: 0.125rem 0.4rem; border-radius: 9999px; border: 1px solid transparent; white-space: nowrap; }
+.cf-fresh-chip.ok { background-color: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+.cf-fresh-chip.idle { background-color: #f8fafc; color: #64748b; border-color: #e2e8f0; }
+.cf-fresh-chip.none { background-color: #f8fafc; color: #94a3b8; border-color: #e2e8f0; font-style: italic; }
+.cf-fresh-chip.stale { background-color: #fffbeb; color: #b45309; border-color: #fde68a; }
+
+/* Stage badge — giai đoạn derive từ day_age (backend compute_stage), không
+   dùng cột cycles.stage đóng băng. chick=úm (vàng), starter=choai (lục),
+   grower=tăng trưởng (lam), finisher=vỗ béo (tím). */
+.cf-stage-badge { display: inline-block; font-size: 0.625rem; font-weight: 700; padding: 0.125rem 0.5rem; border-radius: 9999px; border: 1px solid transparent; white-space: nowrap; }
+.cf-stage-badge.chick { background-color: #fffbeb; color: #b45309; border-color: #fde68a; }
+.cf-stage-badge.starter { background-color: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+.cf-stage-badge.grower { background-color: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+.cf-stage-badge.finisher { background-color: #f5f3ff; color: #6d28d9; border-color: #ddd6fe; }
+/* FCR bị gate vì cân cũ — thay số bằng lời giải thích, cỡ nhỏ hơn số KPI */
+.cf-stat-val-stale { font-size: 0.95rem; font-weight: 700; color: #b45309; }
+
 .cf-row-actions-flex { display: flex; align-items: center; justify-content: center; gap: 0.375rem; }
 .cf-btn-close-cycle { height: 2rem; padding: 0 0.75rem; background-color: #fffbeb; border: 1px solid rgba(253, 230, 138, 0.6); color: #b45309; font-size: 0.75rem; font-weight: 700; border-radius: 0.5rem; cursor: pointer; transition: all 0.15s; }
 .cf-btn-close-cycle:hover { background-color: #fef3c7; }

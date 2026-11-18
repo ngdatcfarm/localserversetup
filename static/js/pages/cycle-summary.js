@@ -205,7 +205,9 @@ export default {
                 <div class="cf-stat-card">
                     <span class="cf-stat-label">FCR (hiệu suất cám)</span>
                     <div class="cf-stat-val-row">
-                        <span class="cf-stat-val val-blue">{{ summary.fcr !== null && summary.fcr !== undefined ? fmtNum(summary.fcr, 2) : '—' }}</span>
+                        <span v-if="summary.fcr !== null && summary.fcr !== undefined" class="cf-stat-val val-blue">{{ fmtNum(summary.fcr, 2) }}</span>
+                        <span v-else-if="summary.weight_age_days > 7" class="cf-stat-val-stale">cân cũ {{ summary.weight_age_days }} ngày</span>
+                        <span v-else class="cf-stat-val val-blue">—</span>
                     </div>
                     <p class="cf-stat-footer">{{ fmtNum(summary.total_feed_kg, 1) }} kg cám</p>
                 </div>
@@ -275,7 +277,7 @@ export default {
                 <div v-if="summary.latest_weight" class="cf-cycles-summary-info-row">
                     <span>Cân gần nhất:</span>
                     <span>
-                        {{ fmtNum(summary.latest_weight.avg_weight, 2) }} kg
+                        {{ fmtNum(summary.latest_weight.avg_weight / 1000, 2) }} kg
                         <span style="color: #94a3b8;">
                             ({{ fmtDate(summary.latest_weight.weigh_date) }},
                             ngày {{ summary.latest_weight.day_age || '—' }})

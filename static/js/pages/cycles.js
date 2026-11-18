@@ -8,6 +8,13 @@
  */
 const { ref, reactive, computed, onMounted } = Vue;
 
+// Ngày hôm nay theo giờ LOCAL của trình duyệt (nông trại GMT+7).
+// Không dùng toISOString() — nó trả về ngày UTC, lệch 1 ngày lúc 00:00-07:00 VN.
+function todayLocal() {
+    const d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
 export default{
     setup() {
         // ── State ──────────────────────────────────────
@@ -21,17 +28,21 @@ export default{
         const showCloseModal = ref(false);
         const cycleToClose = ref(null);
         const loading = ref(false);
+        // Sale prompt khi đóng: null = đang tải, 0 = chưa có phiếu bán nào
+        // (bắt buộc tick xác nhận), >0 = đã có phiếu (không chặn).
+        const closeSaleCount = ref(null);
+        const closeSaleConfirmed = ref(false);
 
         const form = reactive({
             barn_id: '',
             name: '',
             breed: '',
             initial_count: null,
-            start_date: new Date().toISOString().slice(0, 10)
+            start_date: todayLocal()
         });
 
         const closeForm = reactive({
-            end_date: new Date().toISOString().slice(0, 10),
+            end_date: todayLocal(),
             notes: '',
             force: false
         });
@@ -63,13 +74,11 @@ export default{
             const list = Array.isArray(cycles.value) ? cycles.value : [];
             const active = list.filter(c => c && c.status === 'active');
             const totalBirds = active.reduce((sum, c) => sum + (c.current_count || 0), 0);
-            const totalDeaths = active.reduce((sum, c) => {
-                const init = c.initial_count || 0;
-                const curr = c.current_count || 0;
-                const progressDiff = init - curr;
-                return sum + (progressDiff > 0 ? progressDiff : 0);
-            }, 0);
-            const avgMortality = totalBirds > 0 ? (totalDeaths / (totalBirds + totalDeaths) * 100).toFixed(1) : '0.0';
+            const totalInitial = active.reduce((sum, c) => sum + (c.initial_count || 0), 0);
+            // total_deaths = sổ tử vong (care_deaths). KHÔNG dùng initial - current:
+            // current_count bị trừ cả khi BÁN → sẽ đếm gà bán vào gà chết.
+            const totalDeaths = active.reduce((sum, c) => sum + (c.total_deaths || 0), 0);
+            const avgMortality = totalInitial > 0 ? (totalDeaths / totalInitial * 100).toFixed(1) : '0.0';
             return {
                 activeCount: active.length,
                 totalBirds,
@@ -137,23 +146,71 @@ export default{
             );
         }
 
-        function getDayAge(startDate) {
-            if (!startDate) return '-';
-            const start = new Date(startDate);
-            const now = new Date();
+        function getDayAge(c) {
+            if (!c || !c.start_date) return '-';
+            const start = new Date(c.start_date);
+            // Cycle đã đóng: tuổi đóng băng tại actual_end_date,
+            // không đếm tiếp tới hôm nay.
+            const end = (c.status === 'closed' && c.actual_end_date)
+                ? new Date(c.actual_end_date)
+                : new Date();
             start.setHours(0, 0, 0, 0);
-            now.setHours(0, 0, 0, 0);
-            const diffTime = now.getTime() - start.getTime();
-            const days = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+            end.setHours(0, 0, 0, 0);
+            const days = Math.floor((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24));
             return days >= 0 ? days : 0;
         }
 
+        // Stage backend derive từ day_age (compute_stage) — không dùng cột
+        // cycles.stage đóng băng lúc tạo.
+        const STAGE_LABELS = { chick: 'Úm', starter: 'Choai', grower: 'Tăng trưởng', finisher: 'Vỗ béo' };
+        function stageLabel(s) { return STAGE_LABELS[s] || s || '-'; }
+
         function getMortalityRate(c) {
             if (!c || !c.initial_count) return '-';
-            const dead = (c.initial_count - (c.current_count || 0));
+            // total_deaths từ care_deaths (backend). Không dùng initial - current:
+            // bán cũng trừ current_count → sẽ đếm gà bán vào gà chết.
+            const dead = c.total_deaths || 0;
             if (dead <= 0) return '0.0%';
             const rate = (dead / c.initial_count * 100).toFixed(1);
             return rate + '%';
+        }
+
+        function daysSince(dateStr) {
+            if (!dateStr) return null;
+            const d = new Date(dateStr);
+            const now = new Date();
+            d.setHours(0, 0, 0, 0);
+            now.setHours(0, 0, 0, 0);
+            return Math.floor((now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24));
+        }
+
+        // Freshness chips (cycle ACTIVE): sổ sách đang được ghi tới đâu.
+        // Chỉ CÁM cảnh báo khi trễ >3 ngày — cho ăn là việc mỗi ngày, đứt
+        // quãng = ngừng ghi. Chết/thuốc là việc gián đoạn: lâu không ghi có
+        // thể đơn giản là không có gà chết / không dùng thuốc → chỉ hiển thị
+        // thông tin, không cảnh báo.
+        function getFreshness(c) {
+            const types = [
+                { icon: '🌾', label: 'Cám', date: c.last_feed_date, warn: true },
+                { icon: '📉', label: 'Chết', date: c.last_death_date, warn: false },
+                { icon: '💊', label: 'Thuốc', date: c.last_med_date, warn: false },
+            ];
+            return types.map(t => {
+                const days = daysSince(t.date);
+                let text, cls;
+                if (days === null) {
+                    text = 'chưa ghi'; cls = 'none';
+                } else if (days <= 0) {
+                    text = 'hôm nay'; cls = t.warn ? 'ok' : 'idle';
+                } else if (days === 1) {
+                    text = 'hôm qua'; cls = t.warn ? 'ok' : 'idle';
+                } else if (t.warn && days > 3) {
+                    text = days + ' ngày ⚠️'; cls = 'stale';
+                } else {
+                    text = days + ' ngày'; cls = t.warn ? 'ok' : 'idle';
+                }
+                return { icon: t.icon, label: t.label, text, cls, date: t.date };
+            });
         }
 
         function setFilterStatus(status) {
@@ -166,7 +223,7 @@ export default{
             form.name = '';
             form.breed = '';
             form.initial_count = null;
-            form.start_date = new Date().toISOString().slice(0, 10);
+            form.start_date = todayLocal();
             showModal.value = true;
         }
 
@@ -206,21 +263,35 @@ export default{
             }
         }
 
-        function openCloseModal(cycle) {
+        async function openCloseModal(cycle) {
             cycleToClose.value = cycle;
-            closeForm.end_date = new Date().toISOString().slice(0, 10);
+            closeForm.end_date = todayLocal();
             closeForm.notes = '';
             closeForm.force = false;
+            closeSaleCount.value = null;
+            closeSaleConfirmed.value = false;
             showCloseModal.value = true;
+            try {
+                const rows = await API.care.saleHistory(cycle.id);
+                closeSaleCount.value = (rows || []).length;
+            } catch(e) {
+                closeSaleCount.value = 0; // không kiểm tra được → chặn an toàn
+            }
         }
 
         function closeCloseModal() {
             showCloseModal.value = false;
             cycleToClose.value = null;
+            closeSaleCount.value = null;
+            closeSaleConfirmed.value = false;
         }
 
         async function confirmClose() {
             if (!cycleToClose.value) return;
+            if (closeSaleCount.value === 0 && !closeSaleConfirmed.value) {
+                if (typeof showToast === 'function') showToast('Tick xác nhận xuất bán trước khi đóng sổ', 'error');
+                return;
+            }
             if (closeForm.end_date < cycleToClose.value.start_date) {
                 if (typeof showToast === 'function') showToast('Ngày kết thúc chu kỳ nuôi phải lớn hơn hoặc bằng ngày bắt đầu', 'error');
                 return;
@@ -278,7 +349,9 @@ export default{
             getFarmName,
             hasActiveCycle,
             getDayAge,
+            stageLabel,
             getMortalityRate,
+            getFreshness,
             setFilterStatus,
             openForm,
             closeModal,
@@ -288,7 +361,9 @@ export default{
             confirmClose,
             fmtNum,
             fmtDate,
-            cycleToClose
+            cycleToClose,
+            closeSaleCount,
+            closeSaleConfirmed
         };
     },
 
@@ -345,7 +420,7 @@ export default{
                     <span class="cf-stat-val val-rose">{{ fmtNum(stats.totalDeaths) }}</span>
                     <span class="cf-stat-unit">con</span>
                 </div>
-                <p class="cf-stat-footer">Giảm bớt so với lứa ban đầu</p>
+                <p class="cf-stat-footer">Ghi nhận từ sổ tử vong các đợt đang nuôi</p>
             </div>
 
             <div class="cf-stat-card">
@@ -466,6 +541,7 @@ export default{
                             <th class="cf-table-th">Chuồng nuôi</th>
                             <th class="cf-table-th">Loại Giống</th>
                             <th class="cf-table-th">Ngày Khởi Tạo</th>
+                            <th class="cf-table-th">Ngày Kết Thúc</th>
                             <th class="cf-table-th text-right">Số Lượng Lũy Kế</th>
                             <th class="cf-table-th text-center">Tuổi Đời</th>
                             <th class="cf-table-th text-center">Độ Hao Hụt</th>
@@ -477,6 +553,13 @@ export default{
                             <td class="cf-table-td">
                                 <div class="cf-primary-text">{{ c.name || 'Đợt nuôi #' + c.id }}</div>
                                 <div class="cf-secondary-text">Mã: {{ c.code || c.id }}</div>
+                                <div v-if="c.status === 'active'" class="cf-freshness-row">
+                                    <span v-for="f in getFreshness(c)" :key="f.label"
+                                          :class="['cf-fresh-chip', f.cls]"
+                                          :title="'Ghi nhận ' + f.label.toLowerCase() + ' cuối: ' + (f.date ? fmtDate(f.date) : 'chưa có bản ghi nào')">
+                                        {{ f.icon }} {{ f.text }}
+                                    </span>
+                                </div>
                             </td>
                             <td class="cf-table-td">
                                 <div class="cf-primary-text">🏡 {{ getBarnName(c.barn_id) }}</div>
@@ -484,6 +567,10 @@ export default{
                             </td>
                             <td class="cf-table-td"><span class="cf-breed-tag">🧬 {{ c.breed || '-' }}</span></td>
                             <td class="cf-table-td"><span class="cf-date-text">{{ fmtDate(c.start_date) }}</span></td>
+                            <td class="cf-table-td">
+                                <span v-if="c.status === 'closed' && c.actual_end_date" class="cf-date-text">{{ fmtDate(c.actual_end_date) }}</span>
+                                <span v-else class="cf-secondary-text">—</span>
+                            </td>
                             <td class="cf-table-td text-right">
                                 <div class="cf-count-text-row">
                                     <span class="cf-count-val">{{ fmtNum(c.current_count || c.initial_count) }}</span>
@@ -493,9 +580,12 @@ export default{
                             </td>
                             <td class="cf-table-td text-center">
                                 <span v-if="c.status === 'active'" class="cf-age-pill">
-                                    🌱 {{ getDayAge(c.start_date) }} ngày
+                                    🌱 {{ getDayAge(c) }} ngày
                                 </span>
-                                <span v-else class="cf-age-text-plain">{{ getDayAge(c.start_date) }} ngày tuổi</span>
+                                <span v-else class="cf-age-text-plain">{{ getDayAge(c) }} ngày nuôi</span>
+                                <div v-if="c.stage && c.stage !== 'unknown'" class="mt-1">
+                                    <span class="cf-stage-badge" :class="c.stage">{{ stageLabel(c.stage) }}</span>
+                                </div>
                             </td>
                             <td class="cf-table-td text-center">
                                 <span :class="{ 'cf-mortality-badge': true, 'critical': parseFloat(getMortalityRate(c)) > 5 }">
@@ -542,12 +632,21 @@ export default{
                         </div>
                         <div class="cf-mobile-stat-col">
                             <div class="cf-mobile-stat-lbl">Ngày tuổi</div>
-                            <div class="cf-mobile-stat-val val-blue">{{ getDayAge(c.start_date) }}</div>
+                            <div class="cf-mobile-stat-val val-blue">{{ getDayAge(c) }}</div>
+                            <span v-if="c.stage && c.stage !== 'unknown'" class="cf-stage-badge" :class="c.stage">{{ stageLabel(c.stage) }}</span>
                         </div>
                         <div class="cf-mobile-stat-col">
                             <div class="cf-mobile-stat-lbl">Chết lọc</div>
                             <div class="cf-mobile-stat-val" :class="{ 'val-rose': parseFloat(getMortalityRate(c)) > 5 }">{{ getMortalityRate(c) }}</div>
                         </div>
+                    </div>
+
+                    <div v-if="c.status === 'active'" class="cf-freshness-row cf-freshness-mobile">
+                        <span v-for="f in getFreshness(c)" :key="f.label"
+                              :class="['cf-fresh-chip', f.cls]"
+                              :title="'Ghi nhận ' + f.label.toLowerCase() + ' cuối: ' + (f.date ? fmtDate(f.date) : 'chưa có bản ghi nào')">
+                            {{ f.icon }} {{ f.text }}
+                        </span>
                     </div>
 
                     <div class="cf-mobile-details-list">
@@ -559,9 +658,9 @@ export default{
                             <span>📅 Bắt đầu:</span>
                             <span class="cf-mobile-detail-val val-mono">{{ fmtDate(c.start_date) }}</span>
                         </div>
-                        <div v-if="c.end_date" class="cf-mobile-detail-row">
+                        <div v-if="c.actual_end_date" class="cf-mobile-detail-row">
                             <span>🚪 Kết thúc:</span>
-                            <span class="cf-mobile-detail-val val-mono">{{ fmtDate(c.end_date) }}</span>
+                            <span class="cf-mobile-detail-val val-mono">{{ fmtDate(c.actual_end_date) }}</span>
                         </div>
                     </div>
 
@@ -674,9 +773,21 @@ export default{
                                 <div class="cf-subinfo-grid-2">
                                     <div>• Khởi thủy: <strong>{{ fmtNum(cycleToClose.initial_count) }} con</strong></div>
                                     <div>• Hiện trạng: <strong>{{ fmtNum(cycleToClose.current_count) }} con</strong></div>
-                                    <div>• Chu kỳ tuổi: <strong>{{ getDayAge(cycleToClose.start_date) }} ngày</strong></div>
+                                    <div>• Chu kỳ tuổi: <strong>{{ getDayAge(cycleToClose) }} ngày</strong></div>
                                     <div>• Hao hụt tỷ lệ: <strong :class="{ 'text-rose-600': parseFloat(getMortalityRate(cycleToClose)) > 5 }">{{ getMortalityRate(cycleToClose) }}</strong></div>
                                 </div>
+                            </div>
+
+                            <!-- Sale prompt: chưa có phiếu bán nào → bắt buộc xác nhận.
+                                 Doanh thu không truy lại được sau khi đóng sổ. -->
+                            <div v-if="closeSaleCount === 0" class="bg-yellow-100 border border-yellow-300 rounded-lg p-3 mt-3 text-sm text-yellow-800">
+                                <div class="font-bold mb-1">⚠️ Đợt này chưa có phiếu xuất bán nào</div>
+                                <p class="mb-2">Nếu đã bán gà, hãy ghi nhận xuất bán trước khi đóng sổ — sau khi đóng sẽ không truy lại được doanh thu.</p>
+                                <router-link :to="'/cycles/' + cycleToClose.id + '?tab=sale'" class="text-green-700 font-medium hover:underline">Ghi nhận xuất bán →</router-link>
+                                <label class="cf-checkbox-label mt-2">
+                                    <input v-model="closeSaleConfirmed" type="checkbox" class="cf-checkbox">
+                                    <span class="cf-checkbox-text">Tôi xác nhận đợt này không bán / đã ghi đủ phiếu bán</span>
+                                </label>
                             </div>
                         </div>
 
@@ -706,7 +817,10 @@ export default{
                             <!-- Footer actions -->
                             <div class="cf-modal-footer">
                                 <button type="button" @click="closeCloseModal" class="cf-btn-secondary">Bỏ qua</button>
-                                <button type="submit" class="cf-btn-danger">Xác nhận đóng sổ</button>
+                                <button type="submit" class="cf-btn-danger"
+                                        :disabled="closeSaleCount === null || (closeSaleCount === 0 && !closeSaleConfirmed)">
+                                    Xác nhận đóng sổ
+                                </button>
                             </div>
                         </form>
                     </div>

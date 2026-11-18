@@ -19,6 +19,8 @@ class CareNotificationService:
     Morning check at 12:00 PM VN  - RED if no morning feed logged
     Afternoon check at 7:00 PM VN - RED if no afternoon feed logged
     At both times - AMBER medication reminder (tap opens medication form)
+    Feed-gap check - RED once per episode when >3 days pass without any
+    feed record (fires on the crossing day only, deduped via history).
     """
 
     def __init__(self):
@@ -66,9 +68,11 @@ class CareNotificationService:
         feed_enabled = await self._get_setting("feed_notifications_enabled", "true")
         med_enabled = await self._get_setting("medication_reminder_enabled", "true")
 
-        # Get active cycles
+        # Get active cycles (+ last feed date for the feed-gap check)
         cycles = await db.fetch(
-            """SELECT c.id, c.name, c.barn_id, b.name as barn_name
+            """SELECT c.id, c.name, c.barn_id, b.name as barn_name, c.start_date,
+                      (SELECT MAX(f.feed_date) FROM care_feeds f
+                        WHERE f.cycle_id = c.id) AS last_feed_date
                FROM cycles c
                JOIN barns b ON c.barn_id = b.id
                WHERE c.status = 'active'"""
@@ -143,6 +147,84 @@ class CareNotificationService:
                     )
                     if not dismissed:
                         await self._send_medication_reminder(cycle, current_hour)
+
+            # ── Feed-gap check (>3 days without ANY feed record) ───────
+            if feed_enabled.lower() == "true":
+                await self._check_feed_gap(cycle, today)
+
+    async def _check_feed_gap(self, cycle: dict, today: date):
+        """One reminder per episode when a cycle goes >3 days without feed records.
+
+        Fires only on the crossing day (gap == 4) so long-stale cycles are not
+        spammed, and dedups against notification_history so the 30-min loop
+        sends at most once per VN day. A new feed record resets the episode
+        (gap drops back to 0, next crossing fires again).
+        """
+        cycle_id = cycle["id"]
+        last_feed = cycle.get("last_feed_date")
+        start = cycle.get("start_date")
+        if isinstance(last_feed, str):
+            last_feed = date.fromisoformat(last_feed)
+        if isinstance(start, str):
+            start = date.fromisoformat(start)
+
+        if last_feed:
+            gap = (today - last_feed).days
+        elif start:
+            # Never recorded: use day_age (same convention as cycle_service)
+            gap = (today - start).days
+        else:
+            return
+        if gap != 4:
+            return
+
+        # Already sent today (VN)? created_at is timestamptz → compare vs VN midnight.
+        day_start = datetime.combine(today, datetime.min.time(), tzinfo=VN_TZ)
+        sent = await db.fetchrow(
+            """SELECT id FROM notification_history
+            WHERE type = 'CARE_FEED_GAP' AND cycle_id = $1 AND created_at >= $2
+            LIMIT 1""",
+            cycle_id, day_start,
+        )
+        if sent:
+            return
+        await self._send_feed_gap_reminder(cycle, gap, last_feed)
+
+    async def _send_feed_gap_reminder(self, cycle: dict, gap: int, last_feed):
+        """Send RED feed-gap reminder (>3 days without feed records).
+
+        LOCAL ONLY (push + notification_history) — no Telegram/cloud relay
+        for this alert yet, per operator decision 2026-11-18.
+        """
+        try:
+            from src.iot.notification_service import notification_service
+
+            barn = cycle.get("barn_name", "") or ""
+            cname = cycle.get("name", "") or ""
+            if last_feed:
+                detail = f"{gap} ngày chưa ghi nhận cho ăn (lần cuối {last_feed.strftime('%d/%m')})"
+            else:
+                detail = f"{gap} ngày tuổi nhưng chưa ghi nhận cho ăn lần nào"
+            body = f"Chuồng {barn} ({cname}): {detail}. Kiểm tra đàn và ghi sổ cám!"
+            if len(body) > 200:
+                body = body[:197] + "..."
+            title = "🔴 Đứt cám >3 ngày"
+            url = f"/#/cycles/{cycle['id']}?tab=feed"
+
+            await notification_service.send_to_all(
+                title=title,
+                body=body,
+                data={
+                    "type": "care",
+                    "action": "feed",
+                    "cycle_id": cycle["id"],
+                    "url": url,
+                },
+                notification_type="CARE_FEED_GAP",
+            )
+            logger.info(f"Feed-gap reminder sent for cycle {cycle['id']} (gap={gap} days)")
+        except Exception as e:
+            logger.error(f"Failed to send feed-gap reminder: {e}")
 
     async def _send_feed_reminder(self, cycle: dict, meal_label: str, meal_type: str, current_hour: int):
         """Send RED feed reminder for missing meal."""

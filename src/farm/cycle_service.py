@@ -7,6 +7,31 @@ from src.sync.sync_service import sync_service
 from src.utils.timezone import now_hcm
 
 
+def compute_stage(day_age) -> str:
+    """Broiler stage from day_age — single source of truth for thresholds.
+
+    The cycles.stage column is set once at create and never updated (a
+    5-month-old batch still says 'chick'), so API responses derive stage
+    from day_age instead. cycle_snapshot_service delegates here too.
+    chick 1-7 (brooding), starter 8-21, grower 22-35, finisher 36+.
+    """
+    if day_age is None or day_age < 1:
+        return "unknown"
+    if day_age <= 7:
+        return "chick"
+    if day_age <= 21:
+        return "starter"
+    if day_age <= 35:
+        return "grower"
+    return "finisher"
+
+
+# A weighing older than this makes FCR meaningless: feed keeps accumulating
+# while the weight estimate stays frozen (C20 showed FCR 16 from a day-8
+# weighing at day 50). Matches the default 7-day weight reminder cadence.
+WEIGHT_FRESH_DAYS = 7
+
+
 class CycleService:
 
     async def list_all(self, barn_id: str = None, status: str = None) -> list[dict]:
@@ -24,27 +49,66 @@ class CycleService:
             idx += 1
 
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        # "Today" = VN calendar day, NOT CURRENT_DATE: the DB session runs UTC
+        # (deliberate — see src/utils/timezone.py), so CURRENT_DATE lags the
+        # farm day by one between 00:00-07:00 VN. Care ledger dates are written
+        # in VN calendar days; mixing the two shifts day_age and today-KPIs.
+        today_vn = now_hcm().date()
+        params.append(today_vn)
+        today_idx = idx
+        # day_age freezes at actual_end_date for closed cycles — counting to
+        # today would keep growing the age of finished batches forever.
+        # total_deaths comes from care_deaths (NOT initial - current_count:
+        # sales decrement current_count too, which would count sold birds as
+        # dead). last_*_date fields feed the UI record-keeping freshness chips.
         rows = await db.fetch(
             f"""SELECT c.*, b.name as barn_name,
-                       (CURRENT_DATE - c.start_date) as day_age
+                       CASE WHEN c.status = 'closed' AND c.actual_end_date IS NOT NULL
+                            THEN (c.actual_end_date - c.start_date)
+                            ELSE (${today_idx}::date - c.start_date)
+                       END as day_age,
+                       COALESCE((SELECT SUM(d.count) FROM care_deaths d
+                                  WHERE d.cycle_id = c.id), 0) as total_deaths,
+                       (SELECT MAX(f.feed_date) FROM care_feeds f
+                         WHERE f.cycle_id = c.id) as last_feed_date,
+                       (SELECT MAX(d.death_date) FROM care_deaths d
+                         WHERE d.cycle_id = c.id) as last_death_date,
+                       (SELECT MAX(m.med_date) FROM care_medications m
+                         WHERE m.cycle_id = c.id) as last_med_date
             FROM cycles c
             LEFT JOIN barns b ON c.barn_id = b.id
             {where}
             ORDER BY c.start_date DESC""",
             *params,
         )
-        return [dict(r) for r in rows]
+        result = []
+        for r in rows:
+            item = dict(r)
+            initial = item.get("initial_count") or 0
+            deaths = item.get("total_deaths") or 0
+            item["mortality_rate"] = round(deaths / initial * 100, 2) if initial > 0 else 0
+            item["stage"] = compute_stage(item.get("day_age"))
+            result.append(item)
+        return result
 
     async def get(self, cycle_id: int) -> Optional[dict]:
+        today_vn = now_hcm().date()
         row = await db.fetchrow(
             """SELECT c.*, b.name as barn_name,
-                      (CURRENT_DATE - c.start_date) as day_age
+                      CASE WHEN c.status = 'closed' AND c.actual_end_date IS NOT NULL
+                           THEN (c.actual_end_date - c.start_date)
+                           ELSE ($2::date - c.start_date)
+                      END as day_age
             FROM cycles c
             LEFT JOIN barns b ON c.barn_id = b.id
             WHERE c.id = $1""",
-            cycle_id,
+            cycle_id, today_vn,
         )
-        return dict(row) if row else None
+        if not row:
+            return None
+        item = dict(row)
+        item["stage"] = compute_stage(item.get("day_age"))
+        return item
 
     async def create(self, data: dict) -> dict:
         # Check if barn exists and get barn name for auto-generation
@@ -134,12 +198,13 @@ class CycleService:
                 }
 
             # Check if feeds recorded in last 7 days (if cycle is active > 7 days)
-            cycle_age = (date.today() - cycle["start_date"]).days if cycle["start_date"] else 0
+            today_vn = now_hcm().date()
+            cycle_age = (today_vn - cycle["start_date"]).days if cycle["start_date"] else 0
             if cycle_age > 7:
                 recent_feeds = await db.fetchval(
                     """SELECT COUNT(*) FROM care_feeds
-                    WHERE cycle_id = $1 AND feed_date > CURRENT_DATE - INTERVAL '7 days'""",
-                    cycle_id
+                    WHERE cycle_id = $1 AND feed_date > $2::date - 7""",
+                    cycle_id, today_vn,
                 ) or 0
                 if recent_feeds == 0:
                     return {
@@ -156,8 +221,8 @@ class CycleService:
         ) or 0
         final_quantity = cycle["initial_count"] - total_deaths - total_sold
 
-        # Use user-supplied end_date, default to today
-        actual_end = end_date or date.today()
+        # Use user-supplied end_date, default to today (VN calendar day)
+        actual_end = end_date or now_hcm().date()
 
         # Validate end_date >= start_date
         if cycle.get("start_date") and actual_end < cycle["start_date"]:
@@ -288,15 +353,27 @@ class CycleService:
         alive = cycle["initial_count"] - total_deaths - total_sold
         mortality_rate = (total_deaths / cycle["initial_count"] * 100) if cycle["initial_count"] > 0 else 0
 
+        # Weight freshness gate: FCR against a stale weighing is garbage.
+        today_vn = now_hcm().date()
+        weight_age_days = None
+        if latest_weight and latest_weight["weigh_date"]:
+            weight_age_days = (today_vn - latest_weight["weigh_date"]).days
+
         # FCR (Feed Conversion Ratio) = total_feed / total_meat_kg
-        # Where total_meat_kg = alive_count * avg_weight (latest)
+        # Where total_meat_kg = alive_count * avg_weight (latest).
+        # care_weights is stored in GRAMS end to end — total_weight, the
+        # GENERATED avg_weight = total_weight/sample_count, min/max. total_feed
+        # is kg, so the division below only means anything once the grams are
+        # converted; multiplying grams by a head count does not make kg.
         fcr = None
-        if latest_weight and latest_weight["avg_weight"] and alive > 0:
-            total_meat_kg = alive * latest_weight["avg_weight"]
+        if (latest_weight and latest_weight["avg_weight"] and alive > 0
+                and weight_age_days is not None
+                and weight_age_days <= WEIGHT_FRESH_DAYS):
+            total_meat_kg = alive * latest_weight["avg_weight"] / 1000
             fcr = total_feed / total_meat_kg if total_meat_kg > 0 else None
 
         # Duration in days
-        end_ref = cycle.get("actual_end_date") or date.today()
+        end_ref = cycle.get("actual_end_date") or today_vn
         duration_days = (end_ref - cycle["start_date"]).days if cycle.get("start_date") else None
 
         return {
@@ -312,6 +389,7 @@ class CycleService:
             "total_revenue": round(float(total_revenue), 0),
             "mortality_rate": round(float(mortality_rate), 2),
             "fcr": round(float(fcr), 2) if fcr else None,
+            "weight_age_days": weight_age_days,
             "latest_weight": dict(latest_weight) if latest_weight else None,
             "duration_days": duration_days,
         }
@@ -351,22 +429,48 @@ class CycleService:
         alive = cycle["initial_count"] - total_deaths - total_sold
         mortality_rate = (total_deaths / cycle["initial_count"] * 100) if cycle["initial_count"] > 0 else 0
 
+        # Weight freshness gate: FCR against a stale weighing is garbage.
+        today_vn = now_hcm().date()
+        weight_age_days = None
+        if latest_weight and latest_weight["weigh_date"]:
+            weight_age_days = (today_vn - latest_weight["weigh_date"]).days
+
         # FCR
         fcr = None
-        if latest_weight and latest_weight["avg_weight"] and alive > 0:
-            total_meat_kg = alive * latest_weight["avg_weight"]
+        if (latest_weight and latest_weight["avg_weight"] and alive > 0
+                and weight_age_days is not None
+                and weight_age_days <= WEIGHT_FRESH_DAYS):
+            total_meat_kg = alive * latest_weight["avg_weight"] / 1000
             fcr = total_feed / total_meat_kg if total_meat_kg > 0 else None
 
-        # Today's feed
+        # Today's feed (VN calendar day — ledger dates are VN, DB session UTC)
         today_feed = await db.fetchval(
-            "SELECT COALESCE(SUM(quantity), 0) FROM care_feeds WHERE cycle_id = $1 AND feed_date = CURRENT_DATE",
-            cycle_id,
+            "SELECT COALESCE(SUM(quantity), 0) FROM care_feeds WHERE cycle_id = $1 AND feed_date = $2::date",
+            cycle_id, today_vn,
         ) or 0
 
         # Today's deaths
         today_deaths = await db.fetchval(
-            "SELECT COALESCE(SUM(count), 0) FROM care_deaths WHERE cycle_id = $1 AND death_date = CURRENT_DATE",
-            cycle_id,
+            "SELECT COALESCE(SUM(count), 0) FROM care_deaths WHERE cycle_id = $1 AND death_date = $2::date",
+            cycle_id, today_vn,
+        ) or 0
+
+        # Feed rate = 7-day window average, divided by ALL days in the window.
+        # Unrecorded days mean the birds ate existing stock — dividing only by
+        # recorded days would inflate the rate. Young flocks (<7 days) divide
+        # by their actual age in days. Coverage is reported separately so the
+        # UI can show how much of the window is actually backed by records.
+        window_days = min(7, (cycle.get("day_age") or 0) + 1)
+        lookback = window_days - 1
+        window_feed = await db.fetchval(
+            """SELECT COALESCE(SUM(quantity), 0) FROM care_feeds
+            WHERE cycle_id = $1 AND feed_date >= $2::date - $3::int""",
+            cycle_id, today_vn, lookback,
+        ) or 0
+        feed_days_recorded = await db.fetchval(
+            """SELECT COUNT(DISTINCT feed_date) FROM care_feeds
+            WHERE cycle_id = $1 AND feed_date >= $2::date - $3::int""",
+            cycle_id, today_vn, lookback,
         ) or 0
 
         return {
@@ -377,10 +481,13 @@ class CycleService:
             "mortality_rate": round(mortality_rate, 2),
             "total_feed_kg": round(total_feed, 1),
             "fcr": round(fcr, 2) if fcr else None,
+            "weight_age_days": weight_age_days,
             "latest_weight": dict(latest_weight) if latest_weight else None,
             "today_feed_kg": round(today_feed, 1),
             "today_deaths": today_deaths,
-            "feed_per_bird_day": round(today_feed * 1000 / alive, 1) if alive > 0 and today_feed > 0 else 0,
+            "feed_per_bird_day": round(window_feed * 1000 / window_days / alive, 1) if alive > 0 and window_feed > 0 else 0,
+            "feed_window_days": window_days,
+            "feed_days_recorded": int(feed_days_recorded),
         }
 
     async def get_daily_snapshots(self, cycle_id: int, days: int = 30) -> list[dict]:

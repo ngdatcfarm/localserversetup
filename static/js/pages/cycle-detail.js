@@ -1,15 +1,25 @@
 /**
  * Cycle Detail Page - KPIs + history tabs + vaccines + health notes
  */
-const { ref, onMounted, computed } = Vue;
+const { ref, reactive, onMounted, computed } = Vue;
+const { useRoute } = VueRouter;
+
+// Ngay hom nay theo gio LOCAL cua trinh duyet (nong trai GMT+7).
+// Khong dung toISOString() — no tra ve ngay UTC, lech 1 ngay luc 00:00-07:00 VN.
+function todayLocal() {
+    const d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
 
 export default{
     props: ['id'],
 
     setup(props) {
+        const route = useRoute();
+        const TABS = ['feed', 'death', 'medication', 'weight', 'sale', 'vaccine', 'health'];
         const cycle = ref({});
         const dash = ref(null);
-        const tab = ref('feed');
+        const tab = ref(TABS.includes(route.query.tab) ? route.query.tab : 'feed');
         const history = ref([]);
         const vaccineSchedules = ref([]);
         const healthNotes = ref([]);
@@ -90,7 +100,56 @@ export default{
             catch(e) { showToast(e.message, 'error'); }
         }
 
-        onMounted(async () => {
+        // Stage derive tu day_age (backend compute_stage) — cot cycles.stage
+        // bi dong bang luc tao, khong dung.
+        const STAGE_LABELS = { chick: 'Um', starter: 'Choai', grower: 'Tang truong', finisher: 'Vo beo' };
+        function stageLabel(s) { return STAGE_LABELS[s] || s || '-'; }
+
+        // Form xuat ban — truoc day SPA khong co cho nao ghi phieu ban
+        // (API.care.logSale co san nhung khong UI nao goi) → care_sales = 0
+        // toan he thong, doanh thu chi con nam trong notes nhu C15.
+        const saleForm = reactive({
+            sale_date: todayLocal(),
+            count: null, total_weight: null, unit_price: null,
+            buyer: '', notes: '',
+        });
+        const saleSubmitting = ref(false);
+        const saleAmount = computed(() => {
+            const w = parseFloat(saleForm.total_weight);
+            const p = parseFloat(saleForm.unit_price);
+            return (w > 0 && p >= 0) ? Math.round(w * p) : null;
+        });
+
+        async function saveSale() {
+            if (!saleForm.count || saleForm.count <= 0) { showToast('So con phai lon hon 0', 'error'); return; }
+            if (!saleForm.sale_date) { showToast('Chon ngay ban', 'error'); return; }
+            if (!cycle.value.barn_id) { showToast('Chua tai duoc thong tin dot nuoi', 'error'); return; }
+            saleSubmitting.value = true;
+            try {
+                const payload = {
+                    cycle_id: Number(props.id),
+                    barn_id: cycle.value.barn_id,
+                    sale_date: saleForm.sale_date,
+                    count: Number(saleForm.count),
+                };
+                const w = parseFloat(saleForm.total_weight);
+                const p = parseFloat(saleForm.unit_price);
+                if (w > 0) payload.total_weight = w;
+                if (p >= 0) payload.unit_price = p;
+                if (saleAmount.value !== null) payload.total_amount = saleAmount.value;
+                if (saleForm.buyer.trim()) payload.buyer = saleForm.buyer.trim();
+                if (saleForm.notes.trim()) payload.notes = saleForm.notes.trim();
+                await API.care.logSale(payload);
+                showToast('Da luu phieu xuat ban');
+                saleForm.count = null; saleForm.total_weight = null; saleForm.unit_price = null;
+                saleForm.buyer = ''; saleForm.notes = '';
+                // current_count vua bi tru → tai lai ca KPI header lan history
+                await Promise.all([loadTab(), loadHeader()]);
+            } catch(e) { showToast(e.message, 'error'); }
+            finally { saleSubmitting.value = false; }
+        }
+
+        async function loadHeader() {
             try {
                 const [c, d] = await Promise.all([
                     API.cycles.get(props.id),
@@ -99,11 +158,16 @@ export default{
                 cycle.value = c || {};
                 dash.value = d;
             } catch(e) { showToast(e.message, 'error'); }
+        }
+
+        onMounted(async () => {
+            await loadHeader();
             loadTab();
         });
 
         return { cycle, dash, tab, history, columns, vaccineSchedules, healthNotes,
-                 loadTab, markVaccineDone, markVaccineSkip, resolveNote, fmtDate, fmtNum };
+                 saleForm, saleSubmitting, saleAmount, saveSale,
+                 loadTab, markVaccineDone, markVaccineSkip, resolveNote, stageLabel, fmtDate, fmtNum };
     },
 
     template: `
@@ -125,19 +189,22 @@ export default{
             </div>
             <div class="card text-center p-3">
                 <div class="text-xs text-gray-500 uppercase">Tong cam</div>
-                <div class="text-2xl font-bold text-blue-600">{{ fmtNum(dash.total_feed, 1) }}kg</div>
+                <div class="text-2xl font-bold text-blue-600">{{ fmtNum(dash.total_feed_kg, 1) }}kg</div>
             </div>
             <div class="card text-center p-3">
                 <div class="text-xs text-gray-500 uppercase">FCR</div>
-                <div class="text-2xl font-bold text-purple-600">{{ dash.fcr ? fmtNum(dash.fcr, 2) : '-' }}</div>
+                <div v-if="dash.fcr" class="text-2xl font-bold text-purple-600">{{ fmtNum(dash.fcr, 2) }}</div>
+                <div v-else-if="dash.weight_age_days > 7" class="text-sm font-medium text-amber-600 mt-1">can cu {{ dash.weight_age_days }} ngay</div>
+                <div v-else class="text-2xl font-bold text-purple-600">-</div>
             </div>
             <div class="card text-center p-3">
-                <div class="text-xs text-gray-500 uppercase">Cam/con/ngay</div>
+                <div class="text-xs text-gray-500 uppercase">Cam/con/ngay ({{ dash.feed_window_days || 7 }} ngay)</div>
                 <div class="text-xl font-bold">{{ dash.feed_per_bird_day ? fmtNum(dash.feed_per_bird_day, 0) + 'g' : '-' }}</div>
+                <div v-if="dash.feed_window_days" class="text-xs text-gray-400 mt-0.5">{{ dash.feed_days_recorded }}/{{ dash.feed_window_days }} ngay co ghi</div>
             </div>
             <div class="card text-center p-3">
                 <div class="text-xs text-gray-500 uppercase">TB trong luong</div>
-                <div class="text-xl font-bold">{{ dash.latest_weight ? fmtNum(dash.latest_weight, 0) + 'g' : '-' }}</div>
+                <div class="text-xl font-bold">{{ dash.latest_weight ? fmtNum(dash.latest_weight.avg_weight, 0) + 'g' : '-' }}</div>
             </div>
             <div class="card text-center p-3">
                 <div class="text-xs text-gray-500 uppercase">Chet hom nay</div>
@@ -145,7 +212,7 @@ export default{
             </div>
             <div class="card text-center p-3">
                 <div class="text-xs text-gray-500 uppercase">Cam hom nay</div>
-                <div class="text-xl font-bold">{{ dash.today_feed ? fmtNum(dash.today_feed, 1) + 'kg' : '-' }}</div>
+                <div class="text-xl font-bold">{{ dash.today_feed_kg ? fmtNum(dash.today_feed_kg, 1) + 'kg' : '-' }}</div>
             </div>
         </div>
 
@@ -160,6 +227,10 @@ export default{
                         {{ cycle.status === 'active' ? 'Dang nuoi' : 'Ket thuc' }}
                     </span>
                 </div>
+                <div><span class="text-gray-500">Giai doan:</span>
+                    <span v-if="cycle.stage && cycle.stage !== 'unknown'" class="cf-stage-badge" :class="cycle.stage">{{ stageLabel(cycle.stage) }}</span>
+                    <span v-else>-</span>
+                </div>
             </div>
         </div>
 
@@ -171,6 +242,37 @@ export default{
                     class="px-3 py-1.5 rounded-lg text-sm font-medium">
                 {{ {feed:'Cho an', death:'Tu vong', medication:'Thuoc', weight:'Can', sale:'Ban', vaccine:'Vaccine', health:'Suc khoe'}[t] }}
             </button>
+        </div>
+
+        <!-- Sale entry form (tab sale) -->
+        <div v-if="tab==='sale'" class="card p-3 mb-3">
+            <div class="text-sm font-bold mb-2">Ghi phieu xuat ban</div>
+            <div class="grid grid-cols-2 md:grid-cols-3 gap-2">
+                <label class="block text-xs text-gray-500">Ngay ban *
+                    <input v-model="saleForm.sale_date" type="date" class="form-input w-full mt-0.5" required>
+                </label>
+                <label class="block text-xs text-gray-500">So con *
+                    <input v-model="saleForm.count" type="number" min="1" class="form-input w-full mt-0.5" required>
+                </label>
+                <label class="block text-xs text-gray-500">Tong kg
+                    <input v-model="saleForm.total_weight" type="number" min="0" step="0.1" class="form-input w-full mt-0.5">
+                </label>
+                <label class="block text-xs text-gray-500">Gia/kg (VND)
+                    <input v-model="saleForm.unit_price" type="number" min="0" class="form-input w-full mt-0.5">
+                </label>
+                <label class="block text-xs text-gray-500">Nguoi mua
+                    <input v-model="saleForm.buyer" type="text" maxlength="200" class="form-input w-full mt-0.5">
+                </label>
+                <label class="block text-xs text-gray-500">Ghi chu
+                    <input v-model="saleForm.notes" type="text" maxlength="500" class="form-input w-full mt-0.5">
+                </label>
+            </div>
+            <div class="flex items-center justify-between mt-2">
+                <div class="text-sm text-gray-600">Thanh tien: <strong>{{ saleAmount !== null ? fmtNum(saleAmount) + ' VND' : '-' }}</strong></div>
+                <button @click="saveSale" :disabled="saleSubmitting" class="btn btn-primary btn-sm">
+                    {{ saleSubmitting ? 'Dang luu...' : 'Luu phieu ban' }}
+                </button>
+            </div>
         </div>
 
         <!-- History Table (feed/death/medication/weight/sale) -->
