@@ -1,7 +1,7 @@
 """Push notification API routes."""
 
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
@@ -291,12 +291,15 @@ async def dismiss_alert(req: AckRequest):
     """
     try:
         from src.services.database.db import db
+        # asyncpg requires a real date object for DATE columns — a str raises
+        # "'str' object has no attribute 'toordinal'".
+        dismissed_date = date.fromisoformat(req.date)
         await db.execute(
             """INSERT INTO care_dismissals (cycle_id, alert_type, dismissed_date, created_at)
             VALUES ($1, $2, $3, NOW())
             ON CONFLICT (cycle_id, alert_type, dismissed_date)
             DO UPDATE SET created_at = NOW()""",
-            req.cycle_id, req.alert_type, req.date,
+            req.cycle_id, req.alert_type, dismissed_date,
         )
         return {"ok": True}
     except Exception as e:
