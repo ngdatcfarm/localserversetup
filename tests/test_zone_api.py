@@ -32,6 +32,7 @@ from src.server.routes.brooder import (  # noqa: E402
     ZoneCreate, ZoneUpdate, HeaterCreate, HeaterUpdate,
     ZoneSensorAttach, ZoneSensorPatch, MemberAttach,
     SetpointSet, FallbackDeltaSet,
+    ZoneSensorHeaterAssign,
 )
 
 
@@ -304,6 +305,11 @@ def test_all_zone_routes_registered():
         ("POST",  "/zones/{zone_id}/fallback-delta"),
         ("GET",   "/zones/{zone_id}/setpoint-history"),
         ("GET",   "/zones/{zone_id}/telemetry"),
+        # Phase C — heater-first PID endpoints (2026-09-21)
+        ("POST",  "/heaters/{heater_id}/setpoint"),
+        ("POST",  "/heaters/{heater_id}/fallback-delta"),
+        ("GET",   "/heaters/{heater_id}/setpoint-history"),
+        ("POST",  "/zone-sensors/{sensor_id}/heater"),
     }
     actual = {(m, p) for (m, p, _name) in _get_brooder_routes()}
     missing = expected - actual
@@ -333,3 +339,47 @@ def test_legacy_node_routes_still_present():
     actual = {(m, p) for (m, p, _name) in _get_brooder_routes()}
     missing = legacy - actual
     assert not missing, f"Missing legacy routes: {missing}"
+
+
+# ─── ZoneSensorHeaterAssign (Phase C — heater-first PID, 2026-09-21) ──
+def test_zone_sensor_heater_assign_default_detach():
+    """heater_id defaults to None → detach sensor (zone-level pool only)."""
+    a = ZoneSensorHeaterAssign()
+    assert a.heater_id is None
+
+
+def test_zone_sensor_heater_assign_accepts_int():
+    a = ZoneSensorHeaterAssign(heater_id=42)
+    assert a.heater_id == 42
+
+
+def test_zone_sensor_heater_assign_rejects_string():
+    with pytest.raises(ValidationError):
+        ZoneSensorHeaterAssign(heater_id="abc")
+
+
+# ─── HeaterUpdate per-heater setpoint / fallback_delta (Phase C) ──
+def test_heater_update_manual_setpoint_clears_with_none():
+    """Passing None means 'clear' — not '0°C'. Schema accepts None."""
+    h = HeaterUpdate(manual_setpoint=None)
+    assert h.manual_setpoint is None
+
+
+def test_heater_update_manual_setpoint_range():
+    HeaterUpdate(manual_setpoint=30.0)
+    HeaterUpdate(manual_setpoint=0.0)
+    HeaterUpdate(manual_setpoint=45.0)
+    with pytest.raises(ValidationError):
+        HeaterUpdate(manual_setpoint=46.0)
+    with pytest.raises(ValidationError):
+        HeaterUpdate(manual_setpoint=-0.1)
+
+
+def test_heater_update_fallback_delta_range():
+    HeaterUpdate(fallback_delta_c=0.0)
+    HeaterUpdate(fallback_delta_c=-5.0)
+    HeaterUpdate(fallback_delta_c=5.0)
+    with pytest.raises(ValidationError):
+        HeaterUpdate(fallback_delta_c=5.5)
+    with pytest.raises(ValidationError):
+        HeaterUpdate(fallback_delta_c=-5.5)
