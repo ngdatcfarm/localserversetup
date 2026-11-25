@@ -87,6 +87,14 @@ export default{
         const loading = ref(false);
         const tareStatusMap = ref({});
 
+        // Outdoor EV-Sensor. Deliberately NOT part of sensorDevices /
+        // SENSOR_TYPES / latestReadings: it belongs to no barn, so it can
+        // never be a barn tab, and /api/sensors/series queries the
+        // barn-scoped `sensor_data` by design. It lives in its own tables
+        // and gets its own card above the barn tabs.
+        const evOutdoor = ref(null);
+        const evLoading = ref(false);
+
         // Chart state
         const chartRange = ref('day');
         const chartData = ref({ temperature: [], humidity: [], mq135_raw: [], mq137_raw: [] });
@@ -102,8 +110,14 @@ export default{
         let intervalId = null;
 
         // ── Computed ──────────────────────────────────
+        // Sensor-class devices (temperature/humidity readings). Includes the
+        // 'sensor' type (1× SHT40 + MQ gas) AND the 'dual_sht40' type (2× SHT40,
+        // no gas). Devices without temperature data are filtered out below.
         const sensorDevices = computed(() =>
-            devices.value.filter(d => d.type_code === 'sensor' || d.device_type_id === 3)
+            devices.value.filter(d =>
+                d.type_code === 'sensor' || d.device_type_id === 3
+                || d.type_code === 'dual_sht40' || d.device_type_id === 5
+            )
         );
 
         const effectiveTab = computed(() => {
@@ -243,6 +257,33 @@ export default{
             }
         }
 
+        async function loadEvOutdoor() {
+            evLoading.value = true;
+            try {
+                const rows = await API.evSensors.latest();
+                // Prefer an online device; fall back to the freshest row so
+                // a node that just dropped off line still shows its value
+                // (flagged stale) rather than the card going blank.
+                evOutdoor.value = (rows || []).find(r => r.is_online) || (rows || [])[0] || null;
+            } catch (e) {
+                evOutdoor.value = null;
+            } finally {
+                evLoading.value = false;
+            }
+        }
+
+        function evAgeText() {
+            const r = evOutdoor.value;
+            if (!r || r.age_seconds == null) return '';
+            const s = r.age_seconds;
+            if (s < 90) return 'vừa mới';
+            const m = Math.round(s / 60);
+            if (m < 60) return m + ' phút trước';
+            const h = Math.floor(m / 60);
+            if (h < 24) return h + ' giờ trước';
+            return Math.floor(h / 24) + ' ngày trước';
+        }
+
         async function loadAll() {
             loading.value = true;
             try {
@@ -252,7 +293,7 @@ export default{
                 ]);
                 barns.value = b;
                 devices.value = d;
-                await Promise.all([loadTareStatuses(), loadReadings(), loadChartData()]);
+                await Promise.all([loadTareStatuses(), loadReadings(), loadChartData(), loadEvOutdoor()]);
             } catch (e) {
                 console.error('Load sensors error:', e);
             } finally {
@@ -338,6 +379,7 @@ export default{
             barns, devices, latestReadings, sensorDevices, filteredDevices, filteredReadings,
             metrics,
             tareStatusMap, getTareR0, fmtOhms,
+            evOutdoor, evLoading, evAgeText, loadEvOutdoor,
             getDeviceReadings, isRecent, signalBars, fmtTime, fmtVal,
             tempClass, humidClass, gasClass,
             switchTab, refreshReadings, triggerSim, loadAll, loadTareStatuses,
@@ -362,6 +404,42 @@ export default{
                 </div>
                 <button @click="loadChartData" class="btn btn-sm btn-secondary">🔄 Làm mới</button>
             </div>
+        </div>
+
+        <!-- Outdoor reference sensor — belongs to no barn, sits above the
+             barn tabs on purpose so it never reads as a barn's data. -->
+        <div class="card p-4 mb-4" style="border-left: 4px solid #0ea5e9;">
+            <div class="flex items-center justify-between flex-wrap gap-2">
+                <div class="flex items-baseline gap-2 flex-wrap">
+                    <span class="text-sm font-medium text-muted">🌤️ Nhiệt độ ngoài trời</span>
+                    <span class="text-2xl font-bold text-blue-600">
+                        <span v-if="evOutdoor">{{ fmtVal(evOutdoor.temperature_c, 1) }}</span>
+                        <span v-else class="text-gray-400">--</span>
+                        <span class="text-lg font-normal">°C</span>
+                    </span>
+                    <span v-if="evOutdoor && evOutdoor.humidity_c != null" class="text-sm text-muted">
+                        · ẩm {{ fmtVal(evOutdoor.humidity_c, 0) }}%
+                    </span>
+                </div>
+                <div class="flex items-center gap-2">
+                    <span v-if="evLoading" class="cf-text-muted text-sm">đang tải…</span>
+                    <template v-else-if="evOutdoor">
+                        <span class="cf-text-muted text-sm">{{ evAgeText() }}</span>
+                        <span v-if="evOutdoor.stale" class="cf-badge cf-badge-yellow">
+                            ⚠ Dữ liệu cũ
+                        </span>
+                        <span v-else-if="!evOutdoor.is_online" class="cf-badge cf-badge-red">
+                            Mất kết nối
+                        </span>
+                    </template>
+                    <span v-else class="cf-text-muted text-sm">chưa có cảm biến ngoài trời</span>
+                    <button @click="loadEvOutdoor" class="btn btn-sm btn-secondary">🔄</button>
+                </div>
+            </div>
+            <p class="cf-text-muted text-xs mt-2 mb-0">
+                Cảm biến đặt ngoài chuồng, dùng chung cho mọi chuồng — không thuộc
+                chuồng nào. Chỉ để tham chiếu hiện tại, chưa điều khiển công suất.
+            </p>
         </div>
 
         <!-- Tab Navigation -->

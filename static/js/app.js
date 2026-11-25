@@ -99,6 +99,7 @@ const router = createRouter({
         { path: '/brooder/legacy', component: () => loadPage('brooder-legacy') },
         { path: '/security', component: () => loadPage('security') },
         { path: '/density-label', component: () => loadPage('density_label') },
+        { path: '/dimmer', component: () => loadPage('dimmer') },
         { path: '/chat', component: () => loadPage('chat') },
     ],
 });
@@ -186,6 +187,7 @@ const app = createApp({
             { path: '/inverter', icon: '⚡', label: 'Inverter' },
             { path: '/brooder', icon: '🔥', label: 'Brooder' },
             { path: '/brooder/profiles', icon: '📋', label: 'Hồ sơ úm' },
+            { path: '/dimmer', icon: '💡', label: 'Ánh sáng' },
             { path: '/security', icon: '🛡️', label: 'An ninh' },
             { path: '/density-label', icon: '🎯', label: 'Density Label' },
             { path: '/chat', icon: '💬', label: 'AI Chat' },

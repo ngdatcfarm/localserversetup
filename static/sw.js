@@ -1,4 +1,4 @@
-// CFarm Service Worker v19
+// CFarm Service Worker v25
 // ----------------------
 // Responsibilities:
 //   1. Cache static shell + manifest + icons → fast first paint + offline fallback
@@ -6,6 +6,57 @@
 //   3. Network-only (no cache) for mutations / auth → never replay writes
 //   4. Handle Web Push (notification + click) → used by AlertService
 //   5. Accept messages from clients (skipWaiting on update)
+//
+// v25 (2026-10-02): outdoor EV-Sensor display. Flush stale api.js +
+// sensors.js + devices.js + brooder-detail.js so the new evSensors API
+// block and the outdoor card reach browsers.
+// v24 (2026-09-18): bump version to flush stale api.js + brooder.js +
+// brooder-detail.js after brooder detail page fixes:
+//   - api.js: listAvailable(zoneId, opts) signature changed to take
+//     `{barn_id, q}` options bag instead of positional `(zoneId, q)`.
+//   - brooder.js: openZone() now always uses window.location.hash (the
+//     previous `(typeof router !== 'undefined')` check always fell
+//     through anyway since `router` lives in app.js module scope).
+//   - brooder-detail.js: replaced inline `@click="location.hash = ..."`
+//     (which threw "Cannot set properties of undefined (setting 'hash')"
+//     because Vue evaluates `location` in component scope where it is
+//     not exposed) with a `backToBrooder()` method using
+//     `window.location.hash`.
+//
+// v23 (2026-09-18): bump version to flush stale api.js after adding the
+// zone-based model (API.brooder.zones namespace). Without the bump,
+// browsers served an api.js cached before the brooder.zones block was
+// added → "Cannot read properties of undefined (reading 'create')"
+// when the brooder dashboard called API.brooder.zones.create(). The
+// v22 controllerchange listener already triggers location.reload() on
+// SW takeover, but the cache had to be renamed (RUNTIME_CACHE key) to
+// actually evict the stale module from disk.
+//
+// v22 (2026-09-12): bump version to flush stale app.js after adding the
+// `controllerchange` listener. Previously, when a new SW activated and
+// claimed a client, the page kept using module versions served from the OLD
+// SW's cache. The listener triggers location.reload() on controller change
+// so any pending bug-fix SW updates actually take effect without requiring
+// a SECOND manual refresh.
+//
+// v21 (2026-09-12): bump version to flush stale care.js after fixing editMed:
+// logs created before the v20 FK fix had BOTH product_id (containing a
+// medications.id) AND custom_name set. Re-editing such a log re-sent the bad
+// product_id and re-triggered the FK violation. v21 clears product_id on edit
+// whenever custom_name is present (custom_name implies free-text/alias pick,
+// NOT inventory pick). Without the bump, browsers serve stale care.js and
+// "Sửa" on any legacy log still fails with 500.
+//
+// v20 (2026-09-12): bump version to flush stale care.js + security.js after
+// bug fixes:
+//   - care.js: removed `medForm.product_id = s.medication_id` in 3 suggestion
+//     handlers. Was triggering FK violation on /api/farm/care/medication when
+//     auto-filled from fuzzy/recent catalog picks (medications.id is not a
+//     products.id). Without the bump, browsers serve stale care.js and the
+//     500 error persists across "hard refresh".
+//   - security.js: added local fmtNum (was undefined → "fmtNum is not a
+//     function" in template); moved watch(armedCount, ...) below its
+//     computed declaration (TDZ error otherwise).
 //
 // v19 (2026-08-26): bump version to flush stale shell + api.js + app.css +
 // pages/security.js after adding the Cloudflare Worker relay (Telegram
@@ -67,7 +118,14 @@
 // stale code from cache and the user-facing changes appear silently missing.
 // v6: fmtNum exposed in setup() return — fixes "+ kg" → "+100 kg" rendering.
 
-const VERSION = 'cfarm-sw-v19';
+// v26 (2026-10-02): MANIFEST ambient feedforward. brooder-detail.js gains
+// a 4th cell in the MANIFEST anchor card (the feedforward bias, reading
+// "tắt (k=0)") and `applyManifestState` now reads the new `ambient` block
+// off the manifest payload. Without the bump the cached page module keeps
+// rendering the old 3-cell card and the new field simply never appears —
+// a missing feature rather than a broken one, which is the harder kind to
+// notice.
+const VERSION = 'cfarm-sw-v26';
 const SHELL_CACHE = `${VERSION}-shell`;
 const RUNTIME_CACHE = `${VERSION}-runtime`;
 

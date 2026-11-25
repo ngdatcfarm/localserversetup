@@ -201,10 +201,11 @@ export default {
                 zsSaving.value = false;
             }
         }
-        async function removeZoneSensor(sensorCode) {
+        async function removeZoneSensor(sensorCode, subSensor) {
             try {
                 zsSaving.value = true;
-                await API.brooder.removeZoneSensor(selectedCode.value, sensorCode);
+                // 2026-09-27: pass sub_sensor for safe per-row delete
+                await API.brooder.removeZoneSensor(selectedCode.value, sensorCode, subSensor);
                 showToast('Đã gỡ zone sensor', 'success');
                 await loadZoneSensors(selectedCode.value);
             } catch (e) {
@@ -705,7 +706,7 @@ export default {
                                     <td>
                                         <button class="cf-btn cf-btn-ghost cf-btn-xs"
                                                 :disabled="zsSaving"
-                                                @click="removeZoneSensor(zs.sensor_device_code)">
+                                                @click="removeZoneSensor(zs.sensor_device_code, zs.sub_sensor)">
                                             &#10005; Gỡ
                                         </button>
                                     </td>

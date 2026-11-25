@@ -5,6 +5,41 @@
  * cookie is sent with every API call. On 401, an `auth:unauthorized`
  * CustomEvent is dispatched on window so the SPA can show the login screen.
  */
+
+/**
+ * Turn a FastAPI error `detail` into a readable single-line message.
+ *
+ * Pydantic v2 returns `detail` as an ARRAY of error objects
+ * (422 Unprocessable Entity). Passing that array straight to `new Error()`
+ * stringifies it to "[object Object]", which tells the operator nothing.
+ *
+ *   {type, loc:["body","ki"], msg:"...", input:6.0, ctx:{le:5.0}}
+ *   -> "ki: Input should be less than or equal to 5 (nhận 6)"
+ */
+function detailToMessage(detail, fallback) {
+    if (typeof detail === 'string' && detail) return detail;
+    if (Array.isArray(detail)) {
+        if (!detail.length) return fallback;
+        return detail.map(e => {
+            if (!e || typeof e !== 'object') return String(e);
+            const loc = Array.isArray(e.loc) ? e.loc.filter(p => p !== 'body').join('.') : '';
+            let msg = e.msg || e.type || 'Giá trị không hợp lệ';
+            // Pydantic messages are English — append the offending value so the
+            // operator can see what was actually sent.
+            if (e.input !== undefined && e.input !== null) {
+                const v = typeof e.input === 'object' ? JSON.stringify(e.input) : e.input;
+                if (v !== '') msg += ' (nhận ' + v + ')';
+            }
+            return loc ? loc + ': ' + msg : msg;
+        }).join('; ');
+    }
+    if (detail && typeof detail === 'object') {
+        if (detail.message) return String(detail.message);
+        return JSON.stringify(detail);
+    }
+    return fallback;
+}
+
 const API = {
     async request(method, url, data = null) {
         const opts = {
@@ -22,7 +57,7 @@ const API = {
         }
         if (!res.ok) {
             const err = await res.json().catch(() => ({ detail: res.statusText }));
-            throw new Error(err.detail || 'Request failed');
+            throw new Error(detailToMessage(err.detail, res.statusText));
         }
         return res.json();
     },
@@ -343,6 +378,19 @@ const API = {
         },
     },
 
+    // Outdoor EV-Sensor (ambient temp/humidity, belongs to no barn).
+    // Backed by ev_sensor_data / ev_sensor_latest — deliberately NOT part
+    // of API.sensors, which reads the barn-scoped `sensor_data` tables.
+    evSensors: {
+        list() { return API.get('/api/ev-sensors'); },
+        latest() { return API.get('/api/ev-sensors/latest'); },
+        history(hours, deviceId) {
+            const p = new URLSearchParams({ hours: hours || 24 });
+            if (deviceId) p.set('device_id', deviceId);
+            return API.get('/api/ev-sensors/history?' + p.toString());
+        },
+    },
+
     // Alerts
     alerts: {
         list(ack) { return API.get(`/api/alerts${ack !== undefined ? '?acknowledged=' + ack : ''}`); },
@@ -626,6 +674,39 @@ const API = {
     },
 
     // Brooder heating controller (Master-Edge PID for chicken brooder)
+    // Dimmer / lighting (2026-10-09). `barns` is the page's data source —
+    // every barn, with or without a lighting zone — not `zones`, which
+    // would silently omit the barns that have none.
+    dimmer: {
+        barns() { return API.get('/api/dimmer/barns'); },
+        listZones(barnId) {
+            return API.get('/api/dimmer/zones' + (barnId ? `?barn_id=${barnId}` : ''));
+        },
+        createZone(d) { return API.post('/api/dimmer/zones', d); },
+        updateZone(id, d) { return API.put(`/api/dimmer/zones/${id}`, d); },
+        deleteZone(id, hard = false) {
+            return API.del(`/api/dimmer/zones/${id}${hard ? '?hard=true' : ''}`);
+        },
+        getSchedule(zoneId) { return API.get(`/api/dimmer/zones/${zoneId}/schedule`); },
+        setLux(zoneId, deviceCode) { return API.put(`/api/dimmer/zones/${zoneId}/lux`, { device_code: deviceCode }); },
+        setBrain(zoneId, deviceCode) { return API.put(`/api/dimmer/zones/${zoneId}/brain`, { device_code: deviceCode }); },
+        getTelemetry(zoneId) { return API.get(`/api/dimmer/zones/${zoneId}/telemetry`); },
+        saveSchedule(zoneId, blocks) {
+            return API.put(`/api/dimmer/zones/${zoneId}/schedule`, { blocks });
+        },
+        // Reusable schedule shapes. A preset is a snapshot of a zone's
+        // blocks, not a reference to it — applying one to another barn is
+        // the whole point, so it has to be a value.
+        getPresets() { return API.get('/api/dimmer/presets'); },
+        getPreset(id) { return API.get(`/api/dimmer/presets/${id}`); },
+        savePreset(body) { return API.post('/api/dimmer/presets', body); },
+        updatePreset(id, body) { return API.put(`/api/dimmer/presets/${id}`, body); },
+        deletePreset(id) { return API.del(`/api/dimmer/presets/${id}`); },
+        applyPreset(id, zoneId) {
+            return API.post(`/api/dimmer/presets/${id}/apply`, { zone_id: zoneId });
+        },
+    },
+
     brooder: {
         list(activeOnly = false) {
             const q = activeOnly ? '?active_only=true' : '';
@@ -675,8 +756,10 @@ const API = {
                 payload
             );
         },
-        removeZoneSensor(code, sensorCode) {
-            return API.del(`/api/brooder/nodes/${code}/zone-sensors/${sensorCode}`);
+        removeZoneSensor(code, sensorCode, subSensor = null) {
+            // 2026-09-27: pass sub_sensor to avoid mass-delete on dual-SHT40
+            const qs = subSensor != null ? '?sub_sensor=' + encodeURIComponent(subSensor) : '';
+            return API.del(`/api/brooder/nodes/${code}/zone-sensors/${sensorCode}${qs}`);
         },
         listAvailableSensors(barnId = null, q = null) {
             const p = new URLSearchParams();
@@ -708,6 +791,92 @@ const API = {
                     fallback_delta_c: Number(fallbackDeltaC),
                 });
             },
+            // One-shot preheat boost (sấy trấu before chick arrival).
+            // duration_s=0 cancels; power_pct in [1..100].
+            boost(id, durationS, powerPct) {
+                return API.post('/api/brooder/zones/' + id + '/boost', {
+                    duration_s: Number(durationS),
+                    power_pct: Number(powerPct),
+                });
+            },
+            boostStatus(id) {
+                return API.get('/api/brooder/zones/' + id + '/boost');
+            },
+            // Persistent low-power standby (chờ gà - opposite of boost).
+            // enabled=true activates; power_pct defaults to 10% on server.
+            // Mutually exclusive with boost: activating one cancels the other.
+            standby(id, enabled, powerPct) {
+                const body = { enabled: !!enabled };
+                if (powerPct !== undefined && powerPct !== null) {
+                    body.power_pct = Number(powerPct);
+                }
+                return API.post('/api/brooder/zones/' + id + '/standby', body);
+            },
+            standbyStatus(id) {
+                return API.get('/api/brooder/zones/' + id + '/standby');
+            },
+            // PLUS TIME mode (scaffolding 2026-09-29). Operator-toggleable,
+            // persistent (manual exit only). For now runs the same PID math
+            // as default — just relabels audit rows with source='plus_time'.
+            // Mutual exclusion: priority boost > standby > PLUS TIME > PID.
+            // Returns {zone_id, plus_time_active, since}.
+            plusTime(id, enabled) {
+                return API.post(
+                    '/api/brooder/zones/' + id + '/plus-time',
+                    { enabled: !!enabled },
+                );
+            },
+            plusTimeStatus(id) {
+                return API.get('/api/brooder/zones/' + id + '/plus-time');
+            },
+            // PLUS TIME tuning weights — hot-reloadable singleton.
+            // GET returns current weights; POST replaces any subset.
+            // Pydantic range-checks; out-of-range → 422.
+            plusTimeTuning() {
+                return API.get('/api/brooder/plus-time/tuning');
+            },
+            plusTimeTuningUpdate(updates) {
+                return API.post('/api/brooder/plus-time/tuning', updates);
+            },
+            // MANIFEST mode (2026-10-01) — holds power around a known
+            // balanced-power anchor instead of hunting for the setpoint.
+            // Priority boost > standby > MANIFEST > PLUS TIME, so enabling
+            // it takes PLUS TIME out of the loop for that zone.
+            // Enabling without an anchor → 400 with a reason; pass
+            // pStarPct to set the anchor by hand in the same call.
+            manifest(id, enabled, pStarPct) {
+                const body = { enabled: !!enabled };
+                if (pStarPct != null) body.p_star_pct = pStarPct;
+                return API.post(
+                    '/api/brooder/zones/' + id + '/manifest', body,
+                );
+            },
+            manifestStatus(id) {
+                return API.get('/api/brooder/zones/' + id + '/manifest');
+            },
+            // Hand the anchor to the online observer (or take it back).
+            // The number itself is never changed by this call — only who is
+            // allowed to move it next.
+            manifestObserver(id, enabled) {
+                return API.post(
+                    '/api/brooder/zones/' + id + '/manifest/observer',
+                    { enabled: enabled },
+                );
+            },
+            // Measure P* on demand over a wider history than the background
+            // estimator uses. Read-only — does not touch the anchor row.
+            manifestMeasure(id, hours = 6) {
+                return API.get(
+                    '/api/brooder/manifest/measure/' + id + '?hours=' + hours,
+                );
+            },
+            // MANIFEST tuning — control weights AND the estimation gates.
+            manifestTuning() {
+                return API.get('/api/brooder/manifest/tuning');
+            },
+            manifestTuningUpdate(updates) {
+                return API.post('/api/brooder/manifest/tuning', updates);
+            },
             setpointHistory(id, limit = 50) {
                 return API.get(
                     '/api/brooder/zones/' + id + '/setpoint-history?limit=' + limit
@@ -724,6 +893,14 @@ const API = {
                 list(zoneId) {
                     return API.get('/api/brooder/zones/' + zoneId + '/heaters');
                 },
+                // Server Activities feed — recent PID/setpoint/manual events
+                // from brooder_power_history. Cached 5s server-side.
+                powerHistory(zoneId, limit = 20) {
+                    return API.get(
+                        '/api/brooder/zones/' + zoneId
+                        + '/power-history?limit=' + limit
+                    );
+                },
                 create(zoneId, d) {
                     return API.post('/api/brooder/zones/' + zoneId + '/heaters', d);
                 },
@@ -738,6 +915,38 @@ const API = {
                         '/api/brooder/zones/' + zoneId + '/heaters/power'
                     );
                 },
+                // Phase C — heater-first PID (2026-09-21): per-heater overrides
+                // are the source of truth; zone-level endpoints fan out to these.
+                setSetpoint(heaterId, setpoint, note) {
+                    // setpoint=null clears the manual override and falls back
+                    // to the cascade: zone profile → cycle day-age → DEFAULT.
+                    return API.post(
+                        '/api/brooder/heaters/' + heaterId + '/setpoint',
+                        { setpoint, note }
+                    );
+                },
+                setFallbackDelta(heaterId, fallbackDeltaC) {
+                    return API.post(
+                        '/api/brooder/heaters/' + heaterId + '/fallback-delta',
+                        { fallback_delta_c: Number(fallbackDeltaC) }
+                    );
+                },
+                setpointHistory(heaterId, limit = 50) {
+                    return API.get(
+                        '/api/brooder/heaters/' + heaterId
+                        + '/setpoint-history?limit=' + limit
+                    );
+                },
+            },
+
+            // Zone-sensor ↔ heater assignment (Phase C). A sensor assigned
+            // to a specific heater counts toward THAT heater's PID input.
+            // Pass heater_id=null to detach (sensor becomes zone-level only).
+            assignSensorToHeater(sensorId, heaterId) {
+                return API.post(
+                    '/api/brooder/zone-sensors/' + sensorId + '/heater',
+                    { heater_id: heaterId }
+                );
             },
 
             // Reference / zone sensors (weighted average → PID input)
@@ -754,9 +963,14 @@ const API = {
                         d
                     );
                 },
-                remove(zoneId, sensorCode) {
+                remove(zoneId, sensorCode, subSensor = null) {
+                    // 2026-09-27: pass sub_sensor as query param so the server
+                    // only deletes the specific (zone, sensor, sub) row.
+                    // Without it, the server falls back to mass-delete for
+                    // backward compat — avoid that path for dual-SHT40.
+                    const qs = subSensor != null ? '?sub_sensor=' + encodeURIComponent(subSensor) : '';
                     return API.del(
-                        '/api/brooder/zones/' + zoneId + '/sensors/' + sensorCode
+                        '/api/brooder/zones/' + zoneId + '/sensors/' + sensorCode + qs
                     );
                 },
                 listAvailable(zoneId, q = null) {
@@ -767,6 +981,17 @@ const API = {
                         '/api/brooder/zones/' + zoneId
                         + '/sensors/available'
                         + (qs ? '?' + qs : '')
+                    );
+                },
+                // Sub-sensor picker — returns rows from sensor_latest for a
+                // dual-SHT40 device (sub_sensor 'a' and 'b'). SPA calls this
+                // when the user selects a sensor in the add-form to show a
+                // "which probe?" picker.
+                listSubSensors(deviceCode) {
+                    return API.get(
+                        '/api/brooder/sensors/'
+                        + encodeURIComponent(deviceCode)
+                        + '/sub-sensors'
                     );
                 },
             },

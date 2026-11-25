@@ -43,6 +43,9 @@ export default {
             feed_name: '',
             notes: ''
         });
+        // medForm has no medication_id field — backend derives it from custom_name via
+        // alias lookup on save (src/farm/care_service.py:184-202). product_id is the
+        // inventory-products FK and stays empty for canonical/alias picks.
         const medForm = reactive({
             med_type: 'medicine',
             product_id: '', custom_name: '',
@@ -232,7 +235,11 @@ export default {
 
         function editMed(log) {
             medForm.custom_name = log.custom_name || '';
-            medForm.product_id = log.product_id ? String(log.product_id) : '';
+            // Only restore product_id if this was a real inventory pick (no
+            // custom_name). Logs created before the FK fix may have BOTH fields
+            // set (the old code wrote medications.id into product_id); for those,
+            // clear it here so re-save doesn't re-trigger the FK violation.
+            medForm.product_id = (log.product_id && !log.custom_name) ? String(log.product_id) : '';
             medForm.med_type = log.med_type || 'medicine';
             medForm.quantity = Number(log.quantity) || 0;
             medForm.unit = log.unit || 'g';
@@ -292,10 +299,10 @@ export default {
         }
 
         function pickRecentMed(s) {
-            // Click → fills custom_name AND links medication_id (was: cleared product_id)
+            // Click → fills custom_name; backend canonicalizes via alias lookup on save
+            // (medications.id != products.id — must NOT set medForm.product_id here)
             medForm.custom_name = s.canonical_name;
-            if (s.medication_id) medForm.product_id = s.medication_id;
-            // Auto-fill unit + med_type from chip metadata (no need to wait for watcher)
+            // Manual fill (the product_id watcher never fires here — we don't set product_id)
             if (s.unit) medForm.unit = s.unit;
             _applyCategory(s.category);
             showToast(`Đã chọn "${s.canonical_name}"`, 'success');
@@ -342,12 +349,12 @@ export default {
         }
 
         function _applyExactMatch(exact) {
-            // Exact alias match → fill canonical name + medication_id + unit + med_type.
+            // Exact alias match → fill canonical name + unit + med_type.
             // No dropdown click needed; user just typed and got it right.
+            // medication_id linkage happens via save-time alias normalization in backend.
             if (medForm.custom_name !== exact.canonical_name) {
                 medForm.custom_name = exact.canonical_name;
             }
-            if (exact.medication_id) medForm.product_id = exact.medication_id;
             if (exact.unit) medForm.unit = exact.unit;
             _applyCategory(exact.category);
         }
@@ -355,12 +362,13 @@ export default {
         function applyFuzzySuggestion(s) {
             // 1. Use canonical name as the typed text (clean display in history)
             medForm.custom_name = s.canonical_name;
-            // 2. Link medication_id — THE KEY FIX (was always cleared before)
-            medForm.product_id = s.medication_id;
-            // 3. Auto-fill unit + med_type directly from suggestion metadata
+            // 2. Auto-fill unit + med_type directly from suggestion metadata
+            //    (medication_id linkage is handled by backend alias normalization on save
+            //     — see care_service.py:184-202; setting product_id here would FK-violate
+            //     because medications.id != products.id)
             if (s.unit) medForm.unit = s.unit;
             _applyCategory(s.category);
-            // 4. Close dropdown
+            // 3. Close dropdown
             showFuzzy.value = false;
             fuzzySuggestions.value = [];
             showToast(`Đã gắn vào "${s.canonical_name}"`, 'success');

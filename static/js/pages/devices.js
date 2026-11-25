@@ -37,6 +37,36 @@ export default{
         // Health-flag tooltip state (per device)
         const healthTipDevice = ref(null);
 
+        // ── MQTT Topic conventions per device_type.code ──
+        // The DB `mqtt_topic` column stores the BARE BASE topic
+        // (e.g. `cfarm/brooder-esp32-2588`), NOT `/control` or `/cmd`.
+        // The server-side `mqtt_client.send_relay_command()` auto-appends
+        // `/cmd` when publishing commands, and the listener matches
+        // `cfarm/+/heartbeat` against the base after `_extract_device_topic`
+        // strips the trailing `/heartbeat`. The `<topic_base>` depends on
+        // device type:
+        //   brooder       -> cfarm/brooder-<device_code>   (legacy convention)
+        //   ev_sensor     -> cfarm/<device_code>            (same base as the
+        //                     default, but named so the topic contract stays
+        //                     visible: the device publishes on
+        //                     cfarm/<code>/sensor + /heartbeat and the
+        //                     broker publishes its will on /lwt)
+        //   * (default)   -> cfarm/<device_code>
+        // Keep this in sync with the firmware's `topic_base` constructor.
+        const TOPIC_BUILDERS = {
+            brooder: code => `cfarm/brooder-${code}`,
+            ev_sensor: code => `cfarm/${code}`,
+        };
+        function buildTopicForType(typeCode, code) {
+            if (!code) return '';
+            const fn = TOPIC_BUILDERS[typeCode] || (c => `cfarm/${c}`);
+            return fn(code);
+        }
+        function getTypeCodeById(typeId) {
+            const t = types.value.find(t => t.id === typeId);
+            return t ? t.code : null;
+        }
+
         // ── Computed ───────────────────────────────────
         const barnsWithDevices = computed(() => {
             const groups = {};
@@ -100,6 +130,37 @@ export default{
             const hours = Math.floor(mins / 60);
             if (hours < 24) return `${hours} giờ trước`;
             return `${Math.floor(hours / 24)} ngày trước`;
+        }
+
+        /**
+         * Build a tooltip string for a dual_sht40 sub-sensor badge.
+         * Used by the grid + list views to render :title on the chip so an
+         * operator can hover to see exact duration + fail count.
+         *
+         * Examples:
+         *   "Sub-sensor A: DEGRADED — 6 lần fail liên tiếp"
+         *   "Sub-sensor B: BAD 2h 13m — 24 fails"
+         */
+        function subSensorTitle(d, sub) {
+            const state = d[`sub_sensor_${sub}_state`];
+            const fails = d[`sub_sensor_${sub}_fails`] || 0;
+            if (!state || state === 'UNKNOWN' || state === 'GOOD') return '';
+            if (state === 'DEGRADED') {
+                return `Sub-sensor ${sub.toUpperCase()}: DEGRADED — ${fails} lần fail liên tiếp`;
+            }
+            if (state === 'BAD') {
+                const since = d[`sub_sensor_${sub}_bad_since`];
+                if (since) {
+                    const ms = Date.now() - new Date(since).getTime();
+                    const totalMin = Math.max(0, Math.floor(ms / 60000));
+                    const h = Math.floor(totalMin / 60);
+                    const m = totalMin % 60;
+                    const duration = h > 0 ? `${h}h ${m}m` : `${m} phút`;
+                    return `Sub-sensor ${sub.toUpperCase()}: BAD ${duration} — ${fails} fails`;
+                }
+                return `Sub-sensor ${sub.toUpperCase()}: BAD — ${fails} fails`;
+            }
+            return '';
         }
 
         async function load() {
@@ -187,26 +248,46 @@ export default{
             } else {
                 const randomId = Math.floor(1000 + Math.random() * 9000);
                 const code = `esp32-${randomId}`;
+                const firstTypeId = types.value.length > 0 ? types.value[0].id : '';
                 form.value = {
                     device_code: code,
                     name: '',
-                    device_type_id: types.value.length > 0 ? types.value[0].id : '',
-                    barn_id: barns.value.length > 0 ? barns.value[0].id : '',
-                    mqtt_topic: `cfarm/${code}/control`
+                    device_type_id: firstTypeId,
+                    // No default barn: an EV-Sensor is explicitly not in
+                    // any barn, so the create form must not pre-select one.
+                    barn_id: '',
+                    mqtt_topic: buildTopicForType(getTypeCodeById(firstTypeId), code)
                 };
             }
             showModal.value = true;
+        }
+
+        // Auto-derive mqtt_topic when device_type or device_code changes.
+        // Only runs in CREATE mode (no form.id) — for edits we never overwrite
+        // a topic the operator may have intentionally customised.
+        function autoFillMqttTopic() {
+            if (form.value.id) return;
+            if (!form.value.device_code) return;
+            form.value.mqtt_topic = buildTopicForType(
+                getTypeCodeById(form.value.device_type_id),
+                form.value.device_code,
+            );
         }
 
         function closeModal() { showModal.value = false; }
 
         async function save() {
             try {
+                // "— Không thuộc chuồng nào —" submits as '', but barn_id is
+                // an integer FK — asyncpg rejects '' with a type error.
+                // Normalise to null so "no barn" is a real option (needed
+                // by the outdoor EV-Sensor).
+                const payload = { ...form.value, barn_id: form.value.barn_id || null };
                 if (form.value.id) {
-                    await API.devices.update(form.value.id, form.value);
+                    await API.devices.update(form.value.id, payload);
                     if (typeof showToast === 'function') showToast('Cập nhật thiết bị thành công!', 'success');
                 } else {
-                    await API.devices.create(form.value);
+                    await API.devices.create(payload);
                     if (typeof showToast === 'function') showToast('Tạo thiết bị IoT mới thành công!', 'success');
                 }
                 closeModal();
@@ -406,7 +487,9 @@ export default{
             canTare, openTareModal, startTare, cancelTare, closeTareModal,
             fmtTareCountdown, fmtOhms,
             // Health flag
-            healthTipDevice
+            healthTipDevice,
+            // Sub-sensor health (dual_sht40)
+            subSensorTitle
         };
     },
 
@@ -486,6 +569,25 @@ export default{
                                             </ul>
                                         </div>
                                     </div>
+                                    <!-- Sub-sensor health badges (dual_sht40 only).
+                                         Tells operators at a glance which sub-sensor
+                                         is degraded / bad without drilling into
+                                         the firmware diag. The duration tooltip
+                                         (subSensorTitle) explains the timer. -->
+                                    <template v-if="d.type_code === 'dual_sht40'">
+                                        <span v-if="d.sub_sensor_a_state === 'BAD'"
+                                              class="cf-badge cf-badge-red"
+                                              :title="subSensorTitle(d, 'a')">🔴 A: BAD</span>
+                                        <span v-else-if="d.sub_sensor_a_state === 'DEGRADED'"
+                                              class="cf-badge cf-badge-yellow"
+                                              :title="subSensorTitle(d, 'a')">🟡 A: DEGRADED</span>
+                                        <span v-if="d.sub_sensor_b_state === 'BAD'"
+                                              class="cf-badge cf-badge-red"
+                                              :title="subSensorTitle(d, 'b')">🔴 B: BAD</span>
+                                        <span v-else-if="d.sub_sensor_b_state === 'DEGRADED'"
+                                              class="cf-badge cf-badge-yellow"
+                                              :title="subSensorTitle(d, 'b')">🟡 B: DEGRADED</span>
+                                    </template>
                                 </div>
                                 <div v-if="activeDropdown === d.id" class="cf-dev-dropdown">
                                     <button @click.stop="openFirmwareModal(d); activeDropdown = null">💾 Lấy code ESP32</button>
@@ -574,6 +676,25 @@ export default{
                                                 </ul>
                                             </div>
                                         </div>
+                                        <!-- Sub-sensor health (compact for the dense
+                                             list table). RED = BAD, YELLOW = DEGRADED.
+                                             Tooltip carries the duration + fail count. -->
+                                        <span v-if="d.type_code === 'dual_sht40' && d.sub_sensor_a_state === 'BAD'"
+                                              class="cf-badge cf-badge-red"
+                                              style="font-size: 0.625rem;"
+                                              :title="subSensorTitle(d, 'a')">A:BAD</span>
+                                        <span v-else-if="d.type_code === 'dual_sht40' && d.sub_sensor_a_state === 'DEGRADED'"
+                                              class="cf-badge cf-badge-yellow"
+                                              style="font-size: 0.625rem;"
+                                              :title="subSensorTitle(d, 'a')">A:DEG</span>
+                                        <span v-if="d.type_code === 'dual_sht40' && d.sub_sensor_b_state === 'BAD'"
+                                              class="cf-badge cf-badge-red"
+                                              style="font-size: 0.625rem;"
+                                              :title="subSensorTitle(d, 'b')">B:BAD</span>
+                                        <span v-else-if="d.type_code === 'dual_sht40' && d.sub_sensor_b_state === 'DEGRADED'"
+                                              class="cf-badge cf-badge-yellow"
+                                              style="font-size: 0.625rem;"
+                                              :title="subSensorTitle(d, 'b')">B:DEG</span>
                                     </div>
                                 </td>
                                 <td><span class="cf-dev-code-sm">{{ d.device_code }}</span></td>
@@ -714,7 +835,7 @@ export default{
                                     <span class="cf-dev-id-val teal">{{ form.device_code }}</span>
                                 </div>
                                 <div class="cf-dev-id-cell">
-                                    <span class="cf-dev-id-label">MQTT Topic</span>
+                                    <span class="cf-dev-id-label">MQTT Topic <span style="font-size:0.5rem;color:#64748b;text-transform:none;letter-spacing:0;font-weight:500;">— tự sinh theo loại</span></span>
                                     <span class="cf-dev-id-val sky">{{ form.mqtt_topic }}</span>
                                 </div>
                             </div>
@@ -727,15 +848,15 @@ export default{
                             <div class="cf-col-grid-2">
                                 <div class="cf-form-group">
                                     <label class="cf-label">Loại phần cứng</label>
-                                    <select v-model="form.device_type_id" class="cf-modal-select" required>
+                                    <select v-model="form.device_type_id" @change="autoFillMqttTopic" class="cf-modal-select" required>
                                         <option value="" disabled>-- Chọn loại mạch --</option>
                                         <option v-for="t in types" :key="t.id" :value="t.id">{{ t.name }} ({{ t.channel_count }} kênh)</option>
                                     </select>
                                 </div>
                                 <div class="cf-form-group">
                                     <label class="cf-label">Chuồng nuôi</label>
-                                    <select v-model="form.barn_id" class="cf-modal-select" required>
-                                        <option value="" disabled>-- Chọn chuồng --</option>
+                                    <select v-model="form.barn_id" class="cf-modal-select">
+                                        <option value="">— Không thuộc chuồng nào —</option>
                                         <option v-for="b in barns" :key="b.id" :value="b.id">{{ b.name }}</option>
                                     </select>
                                 </div>

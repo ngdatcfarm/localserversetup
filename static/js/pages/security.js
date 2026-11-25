@@ -19,7 +19,12 @@
  *
  * Conventions:
  *   - API.security.* (added to static/js/api.js)
- *   - fmtNum(), fmtDate(), showToast() — global from app.js, do not redefine
+ *   - fmtNum() defined locally in setup(); fmtTime() defined further below.
+ *     Vue 3's template compiler wraps render output in `with(_ctx)`, which under
+ *     ES-module strict mode does not resolve bare identifiers to window globals —
+ *     so app.js's top-level helpers aren't reachable from templates. (care.js
+ *     uses the same pattern.) showToast() is called from setup() bodies only,
+ *     where window scope still works.
  *   - Skeleton first load → spinner refresh
  *   - Vietnamese labels
  */
@@ -29,6 +34,14 @@ const { ref, computed, onMounted, onUnmounted, reactive, watch } = Vue;
 
 export default {
     setup() {
+        // ── Local helpers ──────────────────────────────────────
+        // fmtNum is needed in the template; mirror care.js's pattern.
+        // (fmtTime is defined further below and shadows nothing here.)
+        function fmtNum(n, dec = 0) {
+            if (n === null || n === undefined) return '-';
+            return Number(n).toLocaleString('vi-VN', { minimumFractionDigits: dec, maximumFractionDigits: dec });
+        }
+
         // ── State ─────────────────────────────────────────────
         const status = ref(null);
         const zones = ref([]);
@@ -168,11 +181,6 @@ export default {
         }
 
         // Light polling — events only when something is armed
-        watch(armedCount, (n) => {
-            if (n > 0) startEventPolling();
-            else stopEventPolling();
-        });
-
         function startStatusPolling() {
             stopStatusPolling();
             statusTimer = setInterval(pollStatus, 10000);
@@ -203,6 +211,13 @@ export default {
 
         // ── Computed ──────────────────────────────────────────
         const armedCount = computed(() => zones.value.filter(z => z.armed).length);
+
+        // Light polling — events only when something is armed.
+        // Declared after armedCount for readability; watch() doesn't deref eagerly.
+        watch(armedCount, (n) => {
+            if (n > 0) startEventPolling();
+            else stopEventPolling();
+        });
 
         const todayCount = computed(() => {
             const today = new Date().toISOString().slice(0, 10);
@@ -442,7 +457,9 @@ export default {
             }
             startStatusPolling();
             startZonePolling();
-            if (armedCount.value > 0) startEventPolling();
+            // Event polling is now driven by the watch(armedCount) above — initial
+            // fire (n=0) skips startEventPolling; the watcher will fire again when
+            // loadAll() populates zones.
             // Relay status refresh — 30s cadence, separate from event polling
             relayTimer = setInterval(loadRelay, 30000);
         });

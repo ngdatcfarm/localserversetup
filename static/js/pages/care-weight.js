@@ -65,6 +65,21 @@ export default {
         });
 
         // ── Page-specific helpers ───────────────────────
+        // care_weights stores GRAMS — every column of it: total_weight,
+        // min/max, and the GENERATED avg_weight = total_weight/sample_count.
+        // It is also what the server writes in both modes now. The operator
+        // types kg, so every number shown on this page is converted here
+        // rather than at each call site, where it was previously mixed up
+        // and a per-sample row displayed as 45500 kg.
+        function fmtKg(grams) {
+            if (grams == null || Number.isNaN(grams)) return '--';
+            return (grams / 1000).toFixed(2);
+        }
+        function fmtKgPerBird(w) {
+            if (!w || !w.sample_count) return '--';
+            return fmtKg(w.total_weight / w.sample_count);
+        }
+
         function resetWeightForm() {
             weightForm.mode = 'aggregate';
             weightForm.sample_count = '';
@@ -172,7 +187,7 @@ export default {
             askDelete: ctx.askDelete, doConfirmDelete: ctx.doConfirmDelete, cancelDelete: ctx.cancelDelete,
             // page-specific
             weightLogs, submitting,
-            weightForm, todayWeights, weightStats,
+            weightForm, todayWeights, weightStats, fmtKg, fmtKgPerBird,
             resetWeightForm, addSample, removeSample,
             submitWeight, deleteWeight,
         };
@@ -232,9 +247,9 @@ export default {
                         <div class="cf-care-log-main">
                             <div class="cf-care-log-info">
                                 <span class="cf-care-log-product">{{ w.sample_count }} mẫu</span>
-                                <span class="cf-care-log-time">TB {{ (w.total_weight / w.sample_count).toFixed(2) }} kg</span>
+                                <span class="cf-care-log-time">TB {{ fmtKgPerBird(w) }} kg/con</span>
                             </div>
-                            <span class="cf-care-log-qty">{{ fmtNum(w.total_weight, 1) }} kg</span>
+                            <span class="cf-care-log-qty">{{ fmtKg(w.total_weight) }} kg</span>
                         </div>
                         <div class="cf-care-log-footer">
                             <span v-if="w.uniformity" class="cf-care-log-id">ĐB: {{ w.uniformity.toFixed(0) }}%</span>
@@ -301,7 +316,7 @@ export default {
                     <template v-else>
                         <div class="cf-care-qty-row">
                             <div class="cf-care-qty-group" style="flex: 2;">
-                                <label class="cf-care-qty-label">Cân nặng (kg)</label>
+                                <label class="cf-care-qty-label">Cân nặng 1 con (kg)</label>
                                 <input v-model.number="weightForm.currentWeight" type="number" step="0.01" min="0"
                                     class="cf-care-qty-input" placeholder="VD: 1.52"
                                     @keyup.enter="addSample">
@@ -320,7 +335,7 @@ export default {
                         <div v-if="weightForm.samples.length" style="display: flex; flex-direction: column; gap: 0.25rem;">
                             <div v-for="(s, i) in weightForm.samples" :key="i" class="cf-care-weight-sample-row">
                                 <span class="cf-care-weight-sample-gender">{{ s.gender === 'male' ? '♂' : '♀' }}</span>
-                                <span class="cf-care-weight-sample-val">{{ (s.weight_g / 1000).toFixed(2) }} kg</span>
+                                <span class="cf-care-weight-sample-val">{{ fmtKg(s.weight_g) }} kg</span>
                                 <button @click="removeSample(i)" class="cf-care-weight-sample-del">✕</button>
                             </div>
                         </div>
@@ -352,10 +367,10 @@ export default {
                                 <span class="cf-care-log-product">{{ w.weigh_date }} · {{ w.day_age ? 'Ngày ' + w.day_age : '' }}</span>
                                 <span class="cf-care-log-time">{{ w.sample_count }} mẫu · ĐB {{ w.uniformity ? w.uniformity.toFixed(0) + '%' : '-' }}</span>
                             </div>
-                            <span class="cf-care-log-qty">{{ (w.total_weight / w.sample_count).toFixed(2) }} kg</span>
+                            <span class="cf-care-log-qty">{{ fmtKgPerBird(w) }} kg/con</span>
                         </div>
                         <div class="cf-care-log-footer">
-                            <span class="cf-care-log-id">Tổng {{ fmtNum(w.total_weight, 1) }} kg</span>
+                            <span class="cf-care-log-id">Tổng {{ fmtKg(w.total_weight) }} kg</span>
                             <button @click="deleteWeight(w.id)" class="cf-care-log-del">Xóa</button>
                         </div>
                     </div>
