@@ -63,6 +63,44 @@ SCRIPTS = [
     "069_brooder_profile_cycle_fk.sql",
     "070_brooder_telemetry_columns.sql",
     "071_seed_hill_chicken_standard.sql",
+    "072_dual_sensor_zones.sql",
+    "073_dual_sht40_device_type.sql",
+    "074_dual_sht40_mother_firmware.sql",
+    "075_dual_sht40_sub_sensor_health.sql",
+    "076_relax_brooder_device_code_not_null.sql",
+    "077_drop_sensor_latest_old_pkey.sql",
+    "078_fix_sensor_latest_trigger.sql",
+    "079_skip_trigger_for_dual_sht40.sql",
+    "080_brooder_power_history.sql",
+    "081_heater_first_pid.sql",
+    "082_heater_first_pid_backfill_fix.sql",
+    "083_zone_shared_sensor_flag.sql",
+    "084_brooder_device_state.sql",
+    "086_sensor_data_dedup_trigger.sql",
+    "087_cmd_ack_history_source.sql",
+    "088_brooder_power_history_boost_source.sql",
+    "089_cho_ga_standby_source.sql",
+    "090_dimmer_zones.sql",
+    "091_zone_49_pool.sql",
+    "092_backfill_is_shared.sql",
+    "093_pid_heartbeat_source.sql",
+    "094_plus_time_source.sql",
+    "095_plus_time_tuning.sql",
+    "096_plus_time_trim_rate.sql",
+    "097_plus_time_descent_scale.sql",
+    "098_plus_time_min_step.sql",
+    "099_manifest_anchor.sql",
+    "100_manifest_tuning.sql",
+    "101_manifest_observer.sql",
+    "102_manifest_tiered_slew.sql",
+    "103_manifest_far_gain.sql",
+    "104_ev_sensor.sql",
+    "105_manifest_ambient.sql",
+    "106_dimmer_schedule.sql",
+    "107_dimmer_lux_device.sql",
+    "108_dimmer_brain.sql",
+    "109_dimmer_firmware_101.sql",
+    "110_dimmer_ramp_and_presets.sql",
 ]
 
 SCRIPTS_DIR = Path(__file__).parent / "scripts"
@@ -85,13 +123,20 @@ async def run_migration(script_name: str, conn: asyncpg.Connection) -> tuple[boo
         # Check if it was successful by looking for the DO block notice
         return True, f"Successfully ran {script_name}"
     except Exception as e:
+        # Roll back before returning, otherwise the connection is stuck in an
+        # aborted-transaction state and every LATER script fails with
+        # "current transaction is aborted" instead of its own real error.
+        try:
+            await conn.execute("ROLLBACK")
+        except Exception:
+            pass
         return False, f"Error in {script_name}: {str(e)}"
 
 
 async def main():
     """Main entry point."""
     print("=" * 60)
-    print("Running Local Server Migrations (013-031 + 052 + 053-060)")
+    print("Running Local Server Migrations (013-031 + 052 + 053-084)")
     print("=" * 60)
     print()
 

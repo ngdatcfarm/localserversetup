@@ -106,7 +106,12 @@ DO $$
 DECLARE
     rec RECORD;
     new_zone_id INTEGER;
-    barn INTEGER;
+    -- barn_id is character varying in cycles/barns (e.g. 'barn-05'),
+    -- NOT an integer. Original migration had `barn INTEGER` which crashed
+    -- with `invalid input syntax for type integer: "barn-05"` on first run
+    -- if any brooder_node had a cycle whose barn_id was a string code.
+    -- Fixed 2026-09-19.
+    barn VARCHAR(50);
 BEGIN
     FOR rec IN
         SELECT device_code,
