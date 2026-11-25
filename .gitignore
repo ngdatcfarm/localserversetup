@@ -30,3 +30,22 @@ cloudflared/credentials.json
 tunnel.log
 tunnel-*.log
 cloudflared.exe
+
+# --- Scratch / diagnostic artifacts (2026-11-25 dọn nền) ---
+node_modules/
+cookies.txt
+*.pcapng
+# temp diag/export scripts & dumps (đề xuất về scripts/_archive/ nếu cần giữ)
+scripts/_*
+/_*
+/config/*.bak_*
+*.bak_2026*
+/s12.json
+/cycle12.json
+/cycles.json
+/schtasks_*.txt
+/start-claude.txt
+/guardian.inhibit
+/auto-restart
+/.claude/scheduled_tasks.lock
+/cycle_temp_export.json
