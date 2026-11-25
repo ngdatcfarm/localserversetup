@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -141,10 +140,15 @@ def _check_no_peer_src_server_main() -> None:
     still alive produces TWO MQTT subscribers → twin rows in
     brooder_power_history, oscillating heater commands.
 
-    Detection: query WMIC for any process whose CommandLine contains
-    'src.server.main' AND whose PID is not ours. If found, exit hard —
-    the cost of running dupes is data corruption, far worse than the
-    inconvenience of an explicit SystemExit.
+    Detection: walk the process table (psutil) for any process whose
+    command line contains 'src.server.main' AND whose PID is not ours.
+    If found, exit hard — the cost of running dupes is data corruption,
+    far worse than the inconvenience of an explicit SystemExit.
+
+    (was WMIC until 2026-11-25: Win11 26200 removed wmic.exe, so the old
+    path hit FileNotFoundError on EVERY start and fail-opens silently —
+    the guard was off for ~2 weeks. Ported to psutil like guardian.py
+    commit 4cb9bb1.)
 
     Allow override via CFARM_ALLOW_MULTI_INSTANCE=1 (dev escape hatch).
     """
@@ -156,58 +160,51 @@ def _check_no_peer_src_server_main() -> None:
         return
 
     my_pid = os.getpid()
+    peers = []
     try:
-        # WMIC: find all python processes whose command line references
-        # src.server.main. We deliberately do NOT filter by exe name —
-        # both `python` and `pythonw` are valid launchers.
-        result = subprocess.run(
-            [
-                "wmic", "process", "where",
-                "CommandLine like '%src.server.main%'",
-                "get", "ProcessId,Name,CommandLine", "/FORMAT:LIST",
-            ],
-            capture_output=True, text=True, timeout=10,
-            # CREATE_NO_WINDOW so Windows doesn't flash a console when
-            # this runs from a developer terminal. Mirrors the pattern
-            # used in guardian.py / guardian_watchdog.py.
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        # WMIC missing or hung — fail OPEN (allow startup). A misconfigured
-        # WMIC shouldn't take down the whole stack; the other 4 layers
-        # still protect against the duplicate-MQTT-subscriber failure
-        # mode. Log loudly so the operator notices.
+        import psutil
+    except ImportError as e:
+        # psutil missing — fail OPEN (allow startup), same policy as the
+        # old WMIC path: a missing dependency shouldn't take down the
+        # whole stack; the other 4 layers still protect the failure mode.
         logger.warning(
-            "src.server.main peer-check: WMIC unavailable (%s) — "
+            "src.server.main peer-check: psutil unavailable (%s) — "
             "allowing startup. Other single-instance layers still apply.",
-            type(e).__name__,
+            e,
         )
         return
+
+    try:
+        # Find all PYTHON processes whose command line references
+        # src.server.main. Both `python` and `pythonw` are valid launchers
+        # — but the name filter is mandatory: the old WMIC query matched
+        # ANY process (verified 25/11: bash shells whose command TEXT
+        # mentions src.server.main were listed as peers, which with
+        # SystemExit(2) would refuse a legitimate guardian restart).
+        # Name pattern follows guardian.py: python3.12 / pythonw3.12.
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                cmdline = proc.info["cmdline"] or []
+            except (psutil.NoSuchProcess, psutil.AccessDenied,
+                    psutil.ZombieProcess):
+                continue
+            if not (proc.info["name"] or "").lower().startswith("python"):
+                continue
+            # Match per-argument substring: `python -m uvicorn
+            # src.server.main:app` arrives as a distinct argv element,
+            # equivalent to the old `CommandLine like '%...%'` but immune
+            # to quoting differences.
+            if not any("src.server.main" in arg for arg in cmdline):
+                continue
+            if proc.info["pid"] != my_pid:
+                peers.append((
+                    proc.info["pid"],
+                    proc.info["name"] or "?",
+                    " ".join(cmdline),
+                ))
     except Exception as e:
         logger.warning("src.server.main peer-check error: %s — allowing startup", e)
         return
-
-    peers = []
-    pid_block = ""
-    cmd_block = ""
-    name_block = ""
-    for line in result.stdout.splitlines():
-        line = line.rstrip()
-        key, _, value = line.partition("=")
-        if key == "ProcessId":
-            pid_block = value.strip()
-        elif key == "Name":
-            name_block = value.strip()
-        elif key == "CommandLine":
-            cmd_block = value.strip()
-            # End of one process block — evaluate.
-            if pid_block and pid_block.isdigit():
-                pid = int(pid_block)
-                if pid != my_pid:
-                    peers.append((pid, name_block, cmd_block))
-            pid_block = ""
-            cmd_block = ""
-            name_block = ""
 
     if peers:
         peer_desc = "; ".join(
