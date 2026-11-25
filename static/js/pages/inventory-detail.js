@@ -756,7 +756,7 @@ const component = {
                 if (detailWh.value.warehouse_type === 'medication' && importForm.value.supplier) {
                     importData.supplier = importForm.value.supplier;
                 }
-                await API.inventory.importStock(importData);
+                await API.inventory.import(importData);
                 showToast('Đã nhập kho', 'success');
                 resetForm('import');
                 await Promise.all([loadStock(), loadTransactions()]);
@@ -787,7 +787,7 @@ const component = {
                     return;
                 }
 
-                await API.inventory.exportStock({
+                await API.inventory.export({
                     warehouse_id: props.warehouseId,
                     product_id, quantity: qty,
                     export_type: exportForm.value.export_type || undefined,

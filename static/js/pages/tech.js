@@ -1243,7 +1243,7 @@ setup() {
 
   // ============ AI LOGIC ============
   async function loadAiRules() {
-    try { const res = await API.ai_logic.listRules ? await API.ai_logic.listRules() : []; aiRules.value = Array.isArray(res) ? res : (res.rules || []); } catch { aiRules.value = []; }
+    try { const res = await API.ai_logic.list(); aiRules.value = Array.isArray(res) ? res : (res.rules || []); } catch { aiRules.value = []; }
   }
 
   function openRuleForm(r) {
@@ -1253,23 +1253,23 @@ setup() {
 
   async function saveRule() {
     try {
-      if (editingRule.value) { await API.ai_logic.updateCountRule(editingRule.value.id, ruleForm.value); }
-      else { await API.ai_logic.createCountRule(ruleForm.value); }
+      if (editingRule.value) { await API.ai_logic.update(editingRule.value.id, ruleForm.value); }
+      else { await API.ai_logic.create(ruleForm.value); }
       showRuleModal.value = false; await loadAiRules(); showToast('Đã lưu');
     } catch (e) { showToast(e.message, 'error'); }
   }
 
   async function deleteRule(r) {
     if (!confirm('Xóa rule?')) return;
-    try { await API.ai_logic.delCountRule(r.id); await loadAiRules(); showToast('Đã xóa'); } catch (e) { showToast(e.message, 'error'); }
+    try { await API.ai_logic.del(r.id); await loadAiRules(); showToast('Đã xóa'); } catch (e) { showToast(e.message, 'error'); }
   }
 
   async function toggleRule(r) {
-    try { await API.ai_logic.toggleCountRule(r.id, !r.enabled); await loadAiRules(); } catch (e) { showToast(e.message, 'error'); }
+    try { await API.ai_logic.toggle(r.id, !r.enabled); await loadAiRules(); } catch (e) { showToast(e.message, 'error'); }
   }
 
   async function executeRule(r) {
-    try { const res = await API.ai_logic.executeRule(r.id); showToast(`Executed: ${JSON.stringify(res)}`); } catch (e) { showToast(e.message, 'error'); }
+    try { const res = await API.ai_logic.execute(r.id); showToast(`Executed: ${JSON.stringify(res)}`); } catch (e) { showToast(e.message, 'error'); }
   }
 
   // ============ INIT ============

@@ -618,6 +618,7 @@ const API = {
     // ML Training
     ml_training: {
         status() { return API.get('/api/ml/training/status'); },
+        progress() { return API.get('/api/ml/training/progress'); },
         export() { return API.post('/api/ml/training/export'); },
         train(config) { return API.post('/api/ml/training/train', config); },
         modelInfo() { return API.get('/api/ml/training/model'); },
