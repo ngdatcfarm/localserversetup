@@ -13,7 +13,10 @@ from src.services.database.db import db
 logger = logging.getLogger(__name__)
 
 FIRMWARE_DIR = Path("data/firmwares")
-FIRMWARE_SOURCE_DIR = Path("firmware")  # Mother firmware source code
+# Mother firmware source code — resolve absolute relative to this file so the
+# path doesn't break when the server is launched from a non-project CWD
+# (uvicorn wrapper sets cwd=E:\cfarm, but be defensive against future wrappers).
+FIRMWARE_SOURCE_DIR = Path(__file__).resolve().parent.parent.parent / "firmware"
 
 
 class FirmwareService:
@@ -64,10 +67,20 @@ class FirmwareService:
         """Find the mother firmware source (.ino) file for a device type."""
         # Map device_type_code to folder name
         type_to_folder = {
-            "relay_4ch": "esp32_relay_4ch_hybrid",
-            "relay_8ch": "esp32_relay_8ch_hybrid",
+            "relay_4ch":  "esp32_relay_4ch_hybrid",
+            "relay_8ch":  "esp32_relay_8ch_hybrid",
+            "relay_1ch":  "relay_1ch",             # 1-channel relay (folder is lowercase)
+            "sensor":     "esp32_mother_sensor",   # 1× SHT40 + 2× MQ gas
+            "dual_sht40": "esp32_dual_sht40",      # 2× SHT40, no gas (added 2026-09-19)
+            "brooder":    "esp32_brooder",         # 2x SHT40 + DAC → SSR-LA (Phase-angle PID)
+            "ev_sensor":  "esp32_ev_sensor",       # outdoor ambient T/RH, no barn (added 2026-10-02)
+            "dimmer_brain": "esp32_lux_dimmer",    # 2ch PWM D4184 + BH1750, per barn (added 2026-10-09)
+            "pwr_watchdog": "esp32_pwr_watchdog",  # W5500 LAN/UDP power-loss monitor, standalone inventory (added 2026-11-16)
+            "pwr_receiver": "esp32_pwr_receiver",  # WiFi/UDP alarm receiver (buzzer+button), standalone inventory (added 2026-11-21)
         }
-        folder = type_to_folder.get(device_type_code)
+        # Case-insensitive lookup — DB may have 'relay_1CH' vs folder 'relay_1ch'
+        key = (device_type_code or "").lower()
+        folder = type_to_folder.get(key)
         if not folder:
             return None
 
@@ -75,10 +88,10 @@ class FirmwareService:
         if not source_dir.exists():
             return None
 
-        # Find the .ino file (main sketch file)
-        for f in source_dir.glob("*.ino"):
-            return f
-        return None
+        # Find the .ino file (main sketch file). Use sorted() so the result
+        # is deterministic when the folder ever grows multiple .ino files.
+        ino_files = sorted(source_dir.glob("*.ino"))
+        return ino_files[0] if ino_files else None
 
     async def generate_child_firmware(self, device: dict) -> Optional[dict]:
         """Generate customized firmware for a device from mother firmware.
@@ -124,14 +137,20 @@ class FirmwareService:
             'snprintf(CLOUD_ACK_TOPIC': f'// snprintf(CLOUD_ACK_TOPIC (auto)',
         }
 
-        # Also substitute hardcoded DEVICE_CODE in other places
+        # Also substitute hardcoded DEVICE_CODE / DEVICE_TYPE.
+        # Mother firmware files use column-aligned `=` signs (e.g.
+        # `const char* DEVICE_CODE   = "..."`) for visual alignment
+        # with sibling constants, so the regex must tolerate any amount
+        # of whitespace around `=`. Use `\s+` for the var name spacing
+        # (matches the required whitespace after `*`) and `\s*=\s*` for
+        # the assignment operator.
         source_code = re.sub(
-            r'const char\* DEVICE_CODE = "[^"]*"',
+            r'const char\*\s+DEVICE_CODE\s*=\s*"[^"]*"',
             f'const char* DEVICE_CODE = "{device_code}"',
             source_code
         )
         source_code = re.sub(
-            r'const char\* DEVICE_TYPE = "[^"]*"',
+            r'const char\*\s+DEVICE_TYPE\s*=\s*"[^"]*"',
             f'const char* DEVICE_TYPE = "{device_type_code}"',
             source_code
         )

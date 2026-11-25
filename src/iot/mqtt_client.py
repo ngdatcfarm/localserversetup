@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import threading
 import time
 from typing import Callable, Optional
@@ -93,8 +94,26 @@ class MqttClient:
             logger.warning("MQTT: No broker configured, skipping")
             return
 
+        # Layer 4 (single-instance guard 2026-09-26): prefer a stable
+        # client_id from env var set by guardian.py (e.g. "cfarm_app_8002")
+        # so the broker can dedup duplicate connections with rc=7. Without
+        # this, every uvicorn instance used id(self) as a suffix — unique
+        # per process, so the broker happily accepted each one and delivered
+        # every ESP32 telemetry to ALL subscribers → twin rows in
+        # brooder_power_history + oscillating power commands.
+        #
+        # Fallback when env var unset (manual `python -m uvicorn` dev runs):
+        # pid<NNN> is unique per process too, but at least it's
+        # recognizable in broker logs. id(self) is intentionally NOT used
+        # anymore because it changes every process spawn.
+        env_cid = os.environ.get("CFARM_MQTT_CLIENT_ID", "").strip()
+        if env_cid:
+            effective_client_id = env_cid
+        else:
+            effective_client_id = f"{self.client_id}_pid{os.getpid()}"
+
         self.client = mqtt.Client(
-            client_id=f"{self.client_id}_{id(self)}",
+            client_id=effective_client_id,
             protocol=mqtt.MQTTv311,
             clean_session=True,
         )

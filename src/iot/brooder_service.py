@@ -30,11 +30,15 @@ Database:
 import asyncio
 import json
 import logging
+import os
+import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional, Dict, List, Tuple
 
-from simple_pid import PID
+from src.iot.inverter_temp_controller import InverterTempController as PID  # noqa: F811  legacy alias
+from src.iot.inverter_temp_controller import IncrementalInverterController  # 2026-09-29: PLUS TIME mode
+from src.iot.inverter_temp_controller import ManifestController  # 2026-10-01: MANIFEST mode
 
 from src.iot.mqtt_client import mqtt_client
 from src.iot.device_state import EXPECTED_RESET_REASONS
@@ -116,6 +120,289 @@ async def _record_mode_change(node: "BrooderNode",
     )
 
 
+async def _maybe_record_pid_heartbeat(
+    h, *, temp: float, out_pct: int, source_label: str, source: str = "pid"
+) -> None:
+    """Write a heartbeat audit row if HEARTBEAT_AUDIT_S has elapsed
+    since the last heartbeat.
+
+    Used by both skip-gate and compute branches of _tick_device_heaters so
+    the operator can see the controller is reading temp vs setpoint during
+    long steady-state stretches (output % unchanged). Does NOT touch
+    h.last_power_pct_recorded — that's the real-change dedup key and must
+    stay independent so the next real-change audit row is still recorded.
+
+    `source` is the controller that actually owns the output this tick
+    ('pid' or 'plus_time'). It was previously hardcoded to 'pid_heartbeat',
+    which mislabelled every PLUS TIME heartbeat as positional PID — that
+    made the audit log look like two controllers were fighting when only
+    one was running. `source_label` ('skip' for the skip-gate branch,
+    'compute' for the compute branch with unchanged output) goes in `note`.
+    """
+    if h.last_pid_input_at is None:
+        return  # no PID has ever run for this heater — nothing to heartbeat
+    now = datetime.now(timezone.utc)
+    if h.last_heartbeat_at is not None and \
+       (now - h.last_heartbeat_at).total_seconds() < PID_HEARTBEAT_AUDIT_S:
+        return
+    h.last_heartbeat_at = now
+    idle_s = int((now - h.last_pid_input_at).total_seconds())
+    await _record_power_change(
+        zone_id=h.zone_id, heater_id=h.id,
+        device_code=h.device_code, channel=h.channel,
+        power_pct=out_pct,
+        setpoint_c=h.pid.setpoint,
+        pid_input_c=temp,
+        source=source,
+        note=f'{source_label} idle {idle_s}s',
+    )
+
+
+# ============================================================
+# CMD ACK TRACKER (Phase 1 of end-to-end cmd_id + cmd_ack plan)
+# ============================================================
+#
+# Server-side half of the ESP32 cmd_id round-trip (Phase 1 of 3).
+# Goal: prove "server SENT command X" actually reaches the device, not
+# just "server queued it on the broker". The current audit log only
+# captures the publish side; a WiFi flap, dropped QoS packet, or ESP32
+# mid-WDT-reset can swallow a command without leaving any trace.
+#
+# Phase 1 (server-only, 2026-09-27):
+#   - Every `/power` publish carries a monotonic `cmd_id` int in payload.
+#     Old firmware ignores unknown JSON keys (ArduinoJson tolerates them),
+#     so existing ESP32 keep working unchanged.
+#   - Subscribe `cfarm/+/cmd_ack` for Phase 2 firmware's ack messages.
+#     In Phase 1 this stays silent — the sweep will mark every command
+#     MISSING_ACK after 5s, which is the EXPECTED baseline we can grep
+#     against later.
+#   - Periodic sweep (1Hz) writes `cmd_ack_timeout` audit rows for any
+#     in-flight cmd_id older than CMD_ACK_TIMEOUT_S. Keepalive source
+#     is excluded to avoid audit-table flood (~14k rows/day/device).
+#
+# Phase 2 (firmware): ESP32 echoes {cmd_id} back on /cmd_ack after
+#   applying the power command. Server matches by cmd_id, writes
+#   `cmd_ack` audit row with measured latency.
+#
+# Phase 3 (rollout): flash firmware to one device at a time, verify,
+#   then proceed. See plan doc 2026-09-27.
+
+CMD_ACK_TIMEOUT_S = 5.0  # 5s = generous for QoS1 + worst-case broker latency
+CMD_ACK_KEEPALIVE_TIMEOUT_LOG = False  # keepalives skip timeout audit rows
+
+
+class _PendingCmd:
+    """In-flight command awaiting ack. Lightweight value object."""
+    __slots__ = (
+        "cmd_id", "device_code", "channel", "zone_id", "heater_id",
+        "power_pct", "setpoint_c", "pid_input_c", "source", "note",
+        "sent_at",
+    )
+    def __init__(self, *, cmd_id, device_code, channel, zone_id, heater_id,
+                 power_pct, setpoint_c, pid_input_c, source, note, sent_at):
+        self.cmd_id = cmd_id
+        self.device_code = device_code
+        self.channel = channel
+        self.zone_id = zone_id
+        self.heater_id = heater_id
+        self.power_pct = power_pct
+        self.setpoint_c = setpoint_c
+        self.pid_input_c = pid_input_c
+        self.source = source
+        self.note = note
+        self.sent_at = sent_at
+
+
+class CmdAckTracker:
+    """Server-side tracker for `cmd_id` ↔ `cmd_ack` round-trip on /power.
+
+    Thread-safety: register_send / mark_acked may be called from any
+    thread (MQTT callback runs on paho's IO thread; sweep runs on the
+    asyncio loop). A single threading.Lock guards the pending dict.
+
+    Lifecycle:
+      - __init__: subscribe MQTT (safe at import time — pattern used by
+        BrooderController / ZoneController / HeaterController).
+      - start(): create the asyncio sweep task. Call once from main.py
+        startup_event AFTER mqtt_client.connect() so the broker is up
+        before any acks arrive.
+    """
+
+    def __init__(self):
+        self._pending: Dict[int, _PendingCmd] = {}
+        self._lock = threading.Lock()
+        self._next_cmd_id = 0
+        self._sweep_task: Optional[asyncio.Task] = None
+        # Subscribe at construction time. mqtt_client is module-level
+        # singleton; broker may not be connected yet, but in-process
+        # dispatch is independent of broker connection.
+        mqtt_client.subscribe("cfarm/+/cmd_ack", self._on_cmd_ack)
+
+    def register_send(self, *, device_code: str, channel: int,
+                       zone_id: Optional[int], heater_id: Optional[int],
+                       power_pct: int, setpoint_c: Optional[float],
+                       pid_input_c: Optional[float], source: str,
+                       note: Optional[str] = None) -> int:
+        """Allocate next monotonic cmd_id, record in-flight metadata.
+
+        Caller MUST publish payload with the returned cmd_id. If the
+        corresponding ack doesn't arrive within CMD_ACK_TIMEOUT_S, the
+        sweep loop writes a `cmd_ack_timeout` audit row (skipping
+        source='keepalive' to avoid noise).
+        """
+        with self._lock:
+            self._next_cmd_id += 1
+            cid = self._next_cmd_id
+            self._pending[cid] = _PendingCmd(
+                cmd_id=cid, device_code=device_code, channel=channel,
+                zone_id=zone_id, heater_id=heater_id,
+                power_pct=power_pct, setpoint_c=setpoint_c,
+                pid_input_c=pid_input_c, source=source,
+                note=note or "", sent_at=datetime.now(timezone.utc),
+            )
+            return cid
+
+    def mark_acked(self, cmd_id: int) -> Optional[_PendingCmd]:
+        """Resolve an ack. Returns the pending entry (and removes it) or
+        None if cmd_id was unknown / already acked. Schedules an audit
+        row on the asyncio loop (this is called from the MQTT IO
+        thread, not async)."""
+        with self._lock:
+            entry = self._pending.pop(cmd_id, None)
+        if entry is None:
+            return None
+        latency_ms = (datetime.now(timezone.utc) - entry.sent_at).total_seconds() * 1000
+        # Schedule audit row on the captured asyncio loop. Phase 1 will
+        # rarely hit this branch (firmware doesn't ack yet); Phase 2+
+        # firmware will. Best-effort — if the loop has been torn down
+        # the audit row is dropped (not critical).
+        mqtt_client.schedule_coroutine(_record_power_change(
+            zone_id=entry.zone_id, heater_id=entry.heater_id,
+            device_code=entry.device_code, channel=entry.channel,
+            power_pct=entry.power_pct,
+            setpoint_c=entry.setpoint_c,
+            pid_input_c=entry.pid_input_c,
+            source='cmd_ack',
+            note=f"cmd_id={cmd_id} latency={latency_ms:.0f}ms",
+        ))
+        return entry
+
+    def _on_cmd_ack(self, topic: str, payload) -> None:
+        """MQTT callback for `cfarm/+/cmd_ack`. Runs on paho IO thread.
+
+        Phase 2 firmware publishes JSON: {cmd_id, device_code, status,
+        applied_pct, msg}. status="ignored" with msg="heater_disabled"
+        signals firmware v1.5.3+ rejected the /power because the
+        heaterEnabled gate is false — we then inhibit further publishes
+        to stop the PID integral wind-up loop.
+        """
+        if isinstance(payload, (bytes, bytearray)):
+            try:
+                payload = json.loads(payload.decode('utf-8'))
+            except Exception:
+                return
+        if not isinstance(payload, dict):
+            return
+        cmd_id = payload.get('cmd_id')
+        if cmd_id is None:
+            return
+        try:
+            entry = self.mark_acked(int(cmd_id))
+        except (TypeError, ValueError):
+            return
+        # Firmware v2.0.0 only emits status="applied" or "ignored" with
+        # msg="Cong suat khong nam trong 0..100" (out-of-range guard).
+        # The v1.5.4 "heater_disabled" ack is gone — firmware no longer
+        # carries the heaterEnabled gate (server is sole authority).
+        # mark_acked() above already recorded the entry for audit;
+        # any 'ignored' status is just one-off garbage from server-side
+        # bad payload and needs no special handling.
+
+    def start(self) -> None:
+        """Start the sweep task. Idempotent."""
+        if self._sweep_task is not None and not self._sweep_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            logger.warning("CmdAckTracker.start() called outside an event loop")
+            return
+        self._sweep_task = loop.create_task(self._sweep_loop())
+        logger.info("CmdAckTracker: sweep task started")
+
+    async def stop(self) -> None:
+        if self._sweep_task and not self._sweep_task.done():
+            self._sweep_task.cancel()
+            try:
+                await self._sweep_task
+            except asyncio.CancelledError:
+                pass
+
+    async def _sweep_loop(self) -> None:
+        """Scan pending dict every 1s. Mark entries older than timeout
+        as `cmd_ack_timeout` (skip keepalive source)."""
+        while True:
+            try:
+                await asyncio.sleep(1)
+                await self._sweep_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"CmdAckTracker sweep error: {e}", exc_info=True)
+
+    async def _sweep_once(self) -> None:
+        now = datetime.now(timezone.utc)
+        expired: List[_PendingCmd] = []
+        with self._lock:
+            for cid, entry in list(self._pending.items()):
+                age_s = (now - entry.sent_at).total_seconds()
+                if age_s > CMD_ACK_TIMEOUT_S:
+                    expired.append(entry)
+                    del self._pending[cid]
+        for entry in expired:
+            # Keepalive publishes every 6s per device — without this
+            # guard the audit table would balloon to ~28k rows/day/device.
+            # Phase 2 ack-matching gives us per-command coverage without
+            # the noise; missing keepalives only matter if telemetry also
+            # stops, which the existing staleness detector already catches.
+            if entry.source == 'keepalive':
+                continue
+            await _record_power_change(
+                zone_id=entry.zone_id, heater_id=entry.heater_id,
+                device_code=entry.device_code, channel=entry.channel,
+                power_pct=entry.power_pct,
+                setpoint_c=entry.setpoint_c,
+                pid_input_c=entry.pid_input_c,
+                source='cmd_ack_timeout',
+                note=f"cmd_id={entry.cmd_id} MISSING (no ack in {CMD_ACK_TIMEOUT_S:.0f}s)",
+            )
+            logger.warning(
+                f"CmdAckTracker: cmd_id={entry.cmd_id} {entry.device_code} "
+                f"ch{entry.channel} {entry.source} MISSING (no ack in "
+                f"{CMD_ACK_TIMEOUT_S:.0f}s)"
+            )
+
+    # ─── diagnostics ─────────────────────────────────────────
+
+    def stats(self) -> dict:
+        with self._lock:
+            pending = len(self._pending)
+            oldest_cid = min(self._pending) if self._pending else None
+        return {
+            "pending_count":    pending,
+            "next_cmd_id":      self._next_cmd_id,
+            "oldest_pending":   oldest_cid,
+            "timeout_s":        CMD_ACK_TIMEOUT_S,
+        }
+
+
+# ============================================================
+# Module-level singleton — imported wherever /power publishes happen.
+# ============================================================
+
+cmd_ack_tracker = CmdAckTracker()
+
+
 # ============================================================
 # SETPOINT TABLE (Vietnamese free-range tropical chickens)
 # Day-age (1-indexed) → setpoint °C
@@ -131,14 +418,22 @@ SETPOINT_TABLE: List[tuple] = [
 ]
 
 DEFAULT_SETPOINT_C    = 33.5
-# Max setpoint the firmware will accept from the server. Bumped down from 38.0°C
-# on 2026-09-18 — chicks cooked past 35°C start to show mortality spike in week
-# 1. This constant is published to ESP32 in every setpoint payload as
-# `max_safe`, and the firmware clamps incoming setpoints to this value.
-# Mirrors firmware EMERGENCY_MAX_TEMP_C in firmware/esp32_brooder/esp32_brooder.ino
-# (latch at 35.1°C, release at 34.6°C). The bimetal hardware thermostat at 38°C
-# is the FINAL mechanical backup if both this software limit and the firmware
-# emergency clamp fail.
+# Max setpoint the server will accept. Bumped down from 38.0°C on 2026-09-18 —
+# chicks cooked past 35°C start to show mortality spike in week 1.
+#
+# CẢNH BÁO 2026-09-30: comment cũ ở đây nói firmware có chốt nhiệt mềm
+# EMERGENCY_MAX_TEMP_C (latch 35.1°C / release 34.6°C) và bảo "firmware clamps
+# incoming setpoints". Điều đó KHÔNG còn đúng với firmware v2.0.1: node sưởi
+# là "pure actuator" — không đọc nhiệt độ và bỏ qua trường `setpoint` trong
+# payload. Xem firmware/esp32_brooder/esp32_brooder.ino dòng 24.
+#
+# Hệ quả: ô quá nhiệt PHẦN MỀM chỉ còn ở server side. Nếu server chết, chống
+# nóng duy nhất là rơ-le bimetal cơ khí 38°C trên dây L — mà đó là chống quá
+# nhiệt, KHÔNG phải chống quá setpoint. FAILSAFE_POWER_PCT của firmware chống
+# lạnh, không chống nóng.
+#
+# Người vận hành đã được thông báo rủi ro này và chọn không khôi phục chốt mềm
+# (2026-09-30). Xem docs/plus-time-discussion-log.md §11.6.
 MAX_SAFE_TEMPERATURE  = 34.6
 TELEMETRY_STALE_S     = 120    # Mark node as stale after 2 minutes no data
 SENSOR_TYPE_CODE      = "brooder_temp"   # entry in sensor_types table
@@ -224,24 +519,413 @@ ZONE_TEMP_SENSOR_TYPE = "temperature"  # sensor_latest.sensor_type for env senso
 # ZoneController._tick_zone_pid use this constant for the skip window.
 PID_HEARTBEAT_S       = 4
 
+# Brooder-power-history PID heartbeat (diagnostic audit row written by
+# _maybe_record_pid_heartbeat every HEARTBEAT_AUDIT_S seconds even when
+# power % doesn't change). Tells operator "PID is alive + reading SP/input"
+# during long steady-state stretches. Distinct from PID_HEARTBEAT_S above
+# (which is the MQTT-publish cadence to keep ESP32 FAILSAFE happy).
+PID_HEARTBEAT_AUDIT_S = float(os.environ.get("BROODER_PID_HEARTBEAT_S", "30"))
+
 # PID tuning — v1.4.1 spam-failsafe + temp-stability pack (2026-09-23):
-# - Kp 12 → 6:  was overshooting setpoint by 2-3°C then snapping to 0% on
-#               overshoot correction (user-reported "100% rồi tắt luôn"
-#               = visible 100→0 snap). Half as aggressive ramp-up.
-# - Slew clamp:  limits raw PID output to ±SLEW_PCT_PER_TICK per publish
+# - Kp 12 -> 6:  was overshooting setpoint by 2-3 degC then snapping to 0%
+#               on overshoot correction (user-reported "100% rồi tắt luôn"
+#               = visible 100->0 snap). Half as aggressive ramp-up.
+# - Slew clamp:  limits raw PID output to +-SLEW_PCT_PER_TICK per publish
 #               cycle. PID still computes true target; client only sees
 #               gradual change.
 # Matches the firmware local-PID so server and failsafe behave identically.
-PID_KP = 6.0
-PID_KI = 0.25
+# 2026-09-29: Kp 6 -> 8 + Ki 0.5 -> 1.0. Operator feedback: with sample_time
+# at 2s and slew 25%/s the PID was climbing only ~2%/tick on cold-start
+# ("vài % một rất lâu" — a few percent at a time is too slow for hot
+# weather response). With Kp=8 and Ki=1.0 + wall-clock dt:
+#   cold-start (err=+5 degC): first tick target = 8*5 + 1.0*5*5 = 65 %
+#   second tick target = 8*5 + 1.0*5*5*2 = 90 %
+#   third tick target = 100 % (clamped)
+# So cold-start reaches 100% in 3 ticks (was 30+ ticks). Near setpoint the
+# v1.5.7 inverter-spec behavior (holding power from I, soft-cutoff at +0.5)
+# still applies — only the cold-start ramp speed changed.
+PID_KP = 8.0
+# v1.5.7: Ki bumped 0.25 -> 0.5 per operator's inverter spec. Faster
+# integral accumulation matches the heat-loss rate of a chicken brooder
+# (~50-100W through insulation) so holding power stabilizes within
+# 100-200s of reaching setpoint instead of 5-10 minutes.
+# 2026-09-29: Ki 0.5 -> 1.0 (paired with Kp bump, see above).
+PID_KI = 1.0
 PID_KD = 25.0
 PID_OUTPUT_LIMITS = (0, 100)
 PID_SAMPLE_TIME_S  = 2.0
+# 2026-09-29: ramp ceiling for InverterTempController. With sample_time=2.0s
+# + slew 25%/s -> max 50% change per tick. Cold-start reaches 0->100 in ~2 ticks
+# (was 5+ ticks at the old 10%/s default). Stops being the bottleneck —
+# operator said the slow ramp made hot-weather response sluggish.
+PID_SLEW_RATE_PER_SEC = 25.0
+# 2026-09-29: per-tick min/max step. Operator feedback: PID was responding
+# only 2-5%/tick near setpoint — too slow to compensate when sun hits /
+# weather shifts, causing large thermal oscillation. With min_step=23 the
+# PID forces a real swing every direction change (e.g. 50% -> 73% or
+# 50% -> 27%) instead of crawling. max_step=70 caps the swing so we never
+# slam from 0 to 100 in one tick (which would stress the heater relay).
+# Min step only fires when delta != 0; at steady state the controller
+# sits quietly (no forced oscillation).
+PID_MIN_STEP_PCT  = 23.0
+PID_MAX_STEP_PCT  = 70.0
+
+# ── PLUS TIME controller (operator-approved 2026-09-29 spec) ────────
+# Velocity/incremental PID parameters used ONLY when PLUS TIME mode is
+# active for a zone. Distinct from the positional PID constants above —
+# the two algorithms are independent (IncrementalInverterController is
+# its own class). Operator-approved parameters for Zone 49 calibration.
+#
+# 2026-09-30: weights are no longer module-level constants — they're loaded
+# from the singleton row in brooder_plus_time_tuning (see migration 095) and
+# cached in _plus_time_tuning_cache. Hot-reloadable via
+# POST /api/brooder/plus-time/tuning. Defaults below are used when the DB
+# row is missing (first-run safety) and must match the seed in
+# scripts/095_plus_time_tuning.sql.
+
+# Operator-approved defaults (Zone 49 calibration, 2026-09-29).
+PLUS_TIME_TUNING_DEFAULTS: Dict[str, float] = {
+    "kp": 14.0, "ki": 0.03, "kd": 20.0,
+    "deadband_c": 0.20, "max_delta_per_cycle": 5.0,
+    "min_output_pct": 0.0, "max_output_pct": 95.0,
+    "t_band_c": 0.8, "t_over_c": 0.5, "ramp_rate_c_per_min": 0.4,
+    "trim_rate_pct": 2.0,
+    "descent_scale": 2.0, "min_step_pct": 12.0,
+}
+
+# Allowed ranges for operator-driven edits (Pydantic mirrors these in
+# src/server/routes/brooder.py:PlusTimeTuningRequest).
+PLUS_TIME_TUNING_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "kp": (0.0, 100.0), "ki": (0.0, 5.0), "kd": (0.0, 100.0),
+    "deadband_c": (0.0, 5.0), "max_delta_per_cycle": (0.0, 50.0),
+    "min_output_pct": (0.0, 100.0), "max_output_pct": (0.0, 100.0),
+    "t_band_c": (0.0, 10.0), "t_over_c": (0.0, 5.0),
+    "ramp_rate_c_per_min": (0.0, 5.0),
+    "trim_rate_pct": (0.0, 20.0),
+    "descent_scale": (1.0, 5.0), "min_step_pct": (0.0, 50.0),
+}
+
+# Module-level cache. Populated at server startup by
+# load_plus_time_tuning_from_db() and refreshed in-place by
+# update_plus_time_tuning(). Reads on every compute_power_plus_time call
+# are dict-get — safe under CPython GIL (single-bytecode assignment).
+_plus_time_tuning_cache: Dict[str, float] = {}
+
+
+def _tuning_hash(t: Dict[str, float]) -> str:
+    """Stable string hash for tuning dict — used by Heater.compute_power_plus_time
+    to detect tuning changes and recreate the IncrementalInverterController."""
+    return "|".join(f"{k}={t[k]:.6f}" for k in sorted(t))
+
+
+def _plus_time_tuning() -> Dict[str, float]:
+    """Return the current PLUS TIME tuning dict (cached).
+
+    Always returns a fresh dict so callers can't accidentally mutate the
+    cache. If the cache hasn't been populated yet (e.g. test isolation),
+    returns the operator-approved defaults as a safe fallback.
+    """
+    if not _plus_time_tuning_cache:
+        return dict(PLUS_TIME_TUNING_DEFAULTS)
+    return dict(_plus_time_tuning_cache)
+
+
+async def load_plus_time_tuning_from_db() -> Dict[str, float]:
+    """Load the singleton tuning row from brooder_plus_time_tuning into the
+    module-level cache. Called at server startup (after DB pool is ready)
+    and at the start of update_plus_time_tuning() for cache refresh.
+
+    First-run safety: if the row is missing (e.g. operator ran POST without
+    migration 095 having been applied), insert a defaults row, then re-read.
+    """
+    global _plus_time_tuning_cache
+    row = await db.fetchrow("SELECT * FROM brooder_plus_time_tuning WHERE id = 1")
+    if row is None:
+        # First-run safety — seed defaults so the row exists, then read.
+        seed = ", ".join(f"{k}={v}" for k, v in PLUS_TIME_TUNING_DEFAULTS.items())
+        try:
+            await db.execute(
+                f"INSERT INTO brooder_plus_time_tuning (id, {seed}) "
+                f"VALUES (1) ON CONFLICT (id) DO NOTHING"
+            )
+        except Exception as e:
+            logger.warning("PLUS TIME tuning seed INSERT failed (table missing?): %s", e)
+            _plus_time_tuning_cache = dict(PLUS_TIME_TUNING_DEFAULTS)
+            return _plus_time_tuning_cache
+        row = await db.fetchrow("SELECT * FROM brooder_plus_time_tuning WHERE id = 1")
+    if row is None:
+        _plus_time_tuning_cache = dict(PLUS_TIME_TUNING_DEFAULTS)
+    else:
+        # Strip metadata columns — only tuning weights go into the cache.
+        _plus_time_tuning_cache = {
+            k: float(v) for k, v in dict(row).items()
+            if k in PLUS_TIME_TUNING_DEFAULTS
+        }
+    logger.info(
+        "PLUS TIME tuning loaded: Kp=%s Ki=%s Kd=%s T_band=%s T_over=%s "
+        "ramp=%s slew_cap=%s deadband=%s trim=%s descent_x=%s",
+        _plus_time_tuning_cache.get("kp"),
+        _plus_time_tuning_cache.get("ki"),
+        _plus_time_tuning_cache.get("kd"),
+        _plus_time_tuning_cache.get("t_band_c"),
+        _plus_time_tuning_cache.get("t_over_c"),
+        _plus_time_tuning_cache.get("ramp_rate_c_per_min"),
+        _plus_time_tuning_cache.get("max_delta_per_cycle"),
+        _plus_time_tuning_cache.get("deadband_c"),
+        _plus_time_tuning_cache.get("trim_rate_pct"),
+        _plus_time_tuning_cache.get("descent_scale"),
+    )
+    return _plus_time_tuning_cache
+
+
+async def update_plus_time_tuning(new_values: Dict[str, float],
+                                  updated_by: str = "") -> Dict[str, float]:
+    """Persist new tuning values to DB, refresh cache. Validates ranges.
+
+    `new_values` is a partial dict — unspecified fields keep their current
+    values. Raises ValueError on out-of-range or unknown keys (the API
+    layer converts these to HTTP 422 via Pydantic).
+
+    Returns the post-update cache (always has all 10 keys).
+    """
+    global _plus_time_tuning_cache
+    # Build merged dict from current cache + new values
+    merged = dict(_plus_time_tuning_cache) if _plus_time_tuning_cache else dict(PLUS_TIME_TUNING_DEFAULTS)
+    # Validate every key the caller sent
+    for k, v in new_values.items():
+        if k not in PLUS_TIME_TUNING_BOUNDS:
+            raise ValueError(f"Unknown tuning field: {k}")
+        lo, hi = PLUS_TIME_TUNING_BOUNDS[k]
+        if not (lo <= float(v) <= hi):
+            raise ValueError(f"{k}={v} out of range [{lo}, {hi}]")
+        merged[k] = float(v)
+    # Persist full row via INSERT ... ON CONFLICT — mirrors sync_config pattern
+    cols = list(merged.keys())
+    placeholders = ", ".join(f"${i+1}" for i in range(len(cols)))
+    update_set = ", ".join(f"{k}=EXCLUDED.{k}" for k in cols)
+    args = list(merged.values()) + [updated_by or "anonymous"]
+    await db.execute(
+        f"INSERT INTO brooder_plus_time_tuning "
+        f"(id, {', '.join(cols)}, updated_at, updated_by) "
+        f"VALUES (1, {placeholders}, NOW(), ${len(cols)+1}) "
+        f"ON CONFLICT (id) DO UPDATE SET "
+        f"{update_set}, updated_at=NOW(), updated_by=EXCLUDED.updated_by",
+        *args,
+    )
+    # Atomic cache refresh (single dict assignment under GIL).
+    _plus_time_tuning_cache = merged
+    logger.info(
+        "PLUS TIME tuning updated by %s: %s",
+        updated_by or "anonymous",
+        ", ".join(f"{k}={v}" for k, v in new_values.items()),
+    )
+    return _plus_time_tuning_cache
+
+
+# ── MANIFEST tuning (2026-10-01) ────────────────────────────────────────
+# Same shape as the PLUS TIME block above: a singleton DB row, a module-level
+# cache, hot-reloadable without a restart. The seed in
+# scripts/100_manifest_tuning.sql MUST match these defaults.
+#
+# The estimation gates (min_r2, min_span_pct, min_mean_power_pct, window_min)
+# live here rather than in the estimator module so the operator can retune
+# them from the same screen as the control weights — the two are a matched
+# pair, and loosening one without the other is how a fit starts returning
+# noise.
+#
+# Note there is no ki here, and there never should be. See the class
+# docstring of ManifestController for why the anchor row already fills that
+# role and an integral term would only fight it.
+
+MANIFEST_TUNING_DEFAULTS: Dict[str, float] = {
+    # Control weights.
+    "kp_manifest": 12.0,        # % of power per °C of trimmed error, near target
+    # Far-from-setpoint gain, split at fast_err_c. One gain could not do
+    # both: at 12 a 0.5 °C error produced +4.3%, so a zone half a degree
+    # cold sat on its anchor and never recovered — and because the output
+    # was 0.3% from target, no slew cap was ever binding, so raising one
+    # would have changed nothing.
+    "kp_far": 40.0,
+    "deadband_c": 0.15,         # no trim inside this band; power holds P*
+    "corr_band_pct": 25.0,      # the trim may never leave ± this around P*
+    # Two-tier slew (2026-10-01). The single flat cap these replaced capped
+    # every tick at 5%, so reaching a 60% anchor took twelve ticks of the zone
+    # still being cold — the cap was the temperature swing, not a rail. Far
+    # from setpoint the step is large so the zone gets to the anchor promptly;
+    # close to setpoint it is small so it settles instead of overshooting.
+    "fast_err_c": 0.3,          # beyond this |error|, use fast_step_pct
+    "fast_step_pct": 20.0,      # slew cap per tick while off target
+    "slow_step_pct": 2.0,       # slew cap per tick while on target
+    "min_output_pct": 0.0,
+    "max_output_pct": 95.0,
+    "t_over_c": 0.5,            # over-temp cutoff — unchanged protection
+    "lambda_correction": 0.15,  # how fast an 'auto' anchor tracks P*
+    # Estimation gates.
+    "min_mean_power_pct": 20.0,  # reject daytime: no excitation, no fit
+    "min_r2": 0.30,
+    "min_span_pct": 40.0,
+    "window_min": 60.0,
+    # Observer (2026-10-01) — the anchor tuner that replaced the offline
+    # regression. These govern anchor += ki * (T_set - T) * dt, which is the
+    # operator's hand-trimming loop, closed.
+    #
+    # ki and the per-cycle cap were doubled on 2026-10-02: at ki=0.5 the
+    # anchor needed ~80 min to close the 19% gap between the hand-set 57%
+    # and the ~76% the night actually demanded. The ceiling on how fast this
+    # can go is not the loop gain but the measurement delay against the
+    # plant. Measured from the two clean power steps in zone 49 on
+    # 2026-10-01, the zone takes 180-295 min to answer a change in power,
+    # while the observer's own signal is the mean over obs_window_min —
+    # a margin of 12-20x. ki and cap share that margin, so doubling the
+    # step spends a quarter of it. Raising ki without shortening the
+    # window would raise loop gain against a fixed delay, which is how an
+    # integral tuner starts hunting.
+    #
+    # Note what this cannot fix: a faster anchor does not warm the zone
+    # faster. The plant is the slow part, and the response to a zone that
+    # is genuinely too cold belongs to kp_far, not to this integrator.
+    "obs_ki_pct_per_c_min": 1.0,   # integral gain, % per °C per minute
+    "obs_max_step_pct": 3.0,       # hard cap on one cycle's move
+    "obs_deadband_c": 0.15,        # inside this, hold — "already good"
+    "obs_window_min": 15.0,        # averaging window for temp + dT/dt
+    "obs_max_dev_c": 1.5,          # only tune while this close to setpoint
+    # Ambient feedforward (2026-10-02). % of power added to the anchor per
+    # °C that outdoor temperature sits below the 7-day reference. SHIPS
+    # AT 0.0, which means OFF: the bias is then exactly 0.0% and this
+    # round changed no power output anywhere in the system.
+    #
+    # The number it is NOT is 11.7, from the old `P* = 393.2 − 11.7·T_amb`
+    # formula. That coefficient was fit on 44 hourly points that were the
+    # same daily curve repeated three times, so hour-of-day and outdoor
+    # temperature were collinear and the fit could not separate heat loss
+    # from the time of day. The arithmetic also fails: 11.7 %/°C across an
+    # 8 °C night is +94%, nearly the whole power range, for an insulated
+    # barn. At the live 28.5 °C it predicts 59.7% where the zone holds
+    # 45–47%. See src/iot/ambient_feedforward.py and brooder_ambient_log.
+    "amb_gain_pct_per_c": 0.0,
+}
+
+MANIFEST_TUNING_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "kp_manifest": (0.0, 100.0),
+    "kp_far": (0.0, 200.0),
+    "deadband_c": (0.0, 5.0),
+    "corr_band_pct": (0.0, 60.0),
+    "fast_err_c": (0.0, 5.0),
+    "fast_step_pct": (0.0, 100.0),
+    "slow_step_pct": (0.0, 100.0),
+    "min_output_pct": (0.0, 100.0),
+    "max_output_pct": (0.0, 100.0),
+    "t_over_c": (0.0, 5.0),
+    "lambda_correction": (0.0, 1.0),
+    "min_mean_power_pct": (0.0, 100.0),
+    "min_r2": (0.0, 0.95),
+    "min_span_pct": (0.0, 100.0),
+    "window_min": (5.0, 240.0),
+    "obs_ki_pct_per_c_min": (0.0, 20.0),
+    "obs_max_step_pct": (0.0, 50.0),
+    "obs_deadband_c": (0.0, 2.0),
+    "obs_window_min": (5.0, 240.0),
+    "obs_max_dev_c": (0.0, 10.0),
+    # Zero is the shipped default and the disabled state. The upper bound
+    # of 4 %/°C is already a large correction: 10 °C below the reference
+    # would already hit the ±15% clamp in ambient_feedforward.
+    "amb_gain_pct_per_c": (0.0, 4.0),
+}
+
+_manifest_tuning_cache: Dict[str, float] = {}
+
+
+def _manifest_tuning() -> Dict[str, float]:
+    """Current MANIFEST tuning (cached copy; safe to mutate the result)."""
+    if not _manifest_tuning_cache:
+        return dict(MANIFEST_TUNING_DEFAULTS)
+    return dict(_manifest_tuning_cache)
+
+
+async def load_manifest_tuning_from_db() -> Dict[str, float]:
+    """Load the singleton tuning row into the module cache. Same first-run
+    safety as PLUS TIME: if the row is missing, seed it."""
+    global _manifest_tuning_cache
+    row = await db.fetchrow("SELECT * FROM brooder_manifest_tuning WHERE id = 1")
+    if row is None:
+        seed = ", ".join(f"{k}={v}" for k, v in MANIFEST_TUNING_DEFAULTS.items())
+        try:
+            await db.execute(
+                f"INSERT INTO brooder_manifest_tuning (id, {seed}) "
+                f"VALUES (1) ON CONFLICT (id) DO NOTHING"
+            )
+        except Exception as e:
+            logger.warning("MANIFEST tuning seed INSERT failed (table missing?): %s", e)
+            _manifest_tuning_cache = dict(MANIFEST_TUNING_DEFAULTS)
+            return _manifest_tuning_cache
+        row = await db.fetchrow("SELECT * FROM brooder_manifest_tuning WHERE id = 1")
+    _manifest_tuning_cache = (
+        {k: float(v) for k, v in dict(row).items()
+         if k in MANIFEST_TUNING_DEFAULTS}
+        if row is not None else dict(MANIFEST_TUNING_DEFAULTS)
+    )
+    logger.info(
+        "MANIFEST tuning loaded: kp=%s (near) / %s (far) deadband=%s "
+        "corr_band=%s slew=%s/%s (over %s°C) lambda=%s "
+        "gates(r2=%s span=%s meanP=%s window=%smin)",
+        *(_manifest_tuning_cache.get(k) for k in
+          ("kp_manifest", "kp_far", "deadband_c", "corr_band_pct",
+           "slow_step_pct", "fast_step_pct", "fast_err_c",
+           "lambda_correction", "min_r2",
+           "min_span_pct", "min_mean_power_pct", "window_min")),
+    )
+    return _manifest_tuning_cache
+
+
+async def update_manifest_tuning(new_values: Dict[str, float],
+                                 updated_by: str = "") -> Dict[str, float]:
+    """Persist a partial tuning update and refresh the cache in place."""
+    global _manifest_tuning_cache
+    merged = (dict(_manifest_tuning_cache) if _manifest_tuning_cache
+              else dict(MANIFEST_TUNING_DEFAULTS))
+    for k, v in new_values.items():
+        if k not in MANIFEST_TUNING_BOUNDS:
+            raise ValueError(f"Unknown MANIFEST tuning field: {k}")
+        lo, hi = MANIFEST_TUNING_BOUNDS[k]
+        if not (lo <= float(v) <= hi):
+            raise ValueError(f"{k}={v} out of range [{lo}, {hi}]")
+        merged[k] = float(v)
+    cols = list(merged.keys())
+    placeholders = ", ".join(f"${i+1}" for i in range(len(cols)))
+    update_set = ", ".join(f"{k}=EXCLUDED.{k}" for k in cols)
+    await db.execute(
+        f"INSERT INTO brooder_manifest_tuning "
+        f"(id, {', '.join(cols)}, updated_at, updated_by) "
+        f"VALUES (1, {placeholders}, NOW(), ${len(cols)+1}) "
+        f"ON CONFLICT (id) DO UPDATE SET "
+        f"{update_set}, updated_at=NOW(), updated_by=EXCLUDED.updated_by",
+        *list(merged.values()), updated_by or "anonymous",
+    )
+    _manifest_tuning_cache = merged
+    logger.info("MANIFEST tuning updated by %s: %s",
+                updated_by or "anonymous",
+                ", ".join(f"{k}={v}" for k, v in new_values.items()))
+    return _manifest_tuning_cache
+
 
 # Deadband — v1.4.1: 0.1°C → 0.5°C. Was too narrow — temp rounding caused
 # output flip across setpoint. Holding ±0.5°C eliminates that bump while
 # not adding meaningful static offset (chick comfort band is ±0.5-1°C).
 DEADBAND_C = 0.5
+
+# Approach band — 2026-09-28 (operator feedback from Zone 49): inside this
+# band around setpoint, drop integral contribution and use proportional-only
+# response. Prevents the "PID only knows how to increase, not decrease"
+# behavior caused by integral windup holding output high after a long
+# cold period — even when zone temp has crossed above setpoint. Slew-clamp
+# (SLEW_PCT_PER_TICK) still smooths the transition; proportional-only
+# naturally provides the gradient response the operator wants:
+#   |err|=0.2°C → P≈1.2% (just inside band)
+#   |err|=0.1°C → P≈0.6% (deep in band)
+#   |err|<0.05°C → 0% (settles)
+#   err<0 (above setpoint) → 0% (no heating)
+# Tunable per zone if needed; 0.2°C matches operator's stated preference.
+APPROACH_BAND_C = 0.2
 
 # Slew-rate limit (v1.4.1) — max % change per publish tick. Telemetry
 # cadence 5s; PID_HEARTBEAT_S=4s skip-gate → effective publish 5s. So
@@ -385,26 +1069,49 @@ class BrooderNode:
     zone_lpf_init: bool = False
 
     # Sent state
-    last_power_sent: int = 0
+    # 2026-09-27: default None (was 0) so the keepalive `is None` gate at
+    # line 942 actually trips for nodes that have never run PID. With the
+    # old int=0 default, a Split-Brain device (BrooderController node also
+    # owned by HeaterController) would publish {power: 0} every 4s because
+    # the is-None check passed. None trips the guard correctly.
+    last_power_sent: Optional[int] = None
     last_power_sent_recorded: Optional[int] = None  # last value written to brooder_power_history
     last_setpoint_sent: Optional[float] = None
     last_setpoint_sent_at: Optional[datetime] = None
+    # v1.5.4: set when firmware rejects /power with msg="heater_disabled".
+    # Skips both keepalive + main PID publish until zone sensors recover.
+    # Cleared in BrooderController._publish_zone_temps when sources > 0.
+    power_publish_inhibited: bool = False
+
+    # 2026-09-29: PLUS TIME mode controller (lazy-created). Independent of
+    # the positional `pid` above. See Heater.plus_time_pid for full rationale.
+    plus_time_pid: Optional["IncrementalInverterController"] = None
+    _was_plus_time: bool = False
 
     # Status
     mode: str = "unknown"     # normal | failsafe | offline | stale
     last_error: Optional[str] = None
 
     def __post_init__(self):
-        # v1.3.0: removed sample_time=PID_SAMPLE_TIME_S. simple_pid then uses
-        # real elapsed dt between calls — critical because _tick_pid is
-        # event-driven by telemetry (5s cadence) AND gated by zone_temp
-        # updates (20s cadence). With fixed sample_time=2.0s, the D-term
-        # would be calculated assuming dt=2s even when actual dt=20s →
-        # 10x larger derivative kick on every zone_temp payload arrival.
+        # 2026-09-29: re-introduce sample_time=PID_SAMPLE_TIME_S=2.0 after
+        # telemetry cadence dropped from 5s -> 2s. PID tick is driven ONLY by
+        # telemetry events (_tick_device_heaters -> mqtt_client.schedule_coroutine),
+        # not by zone_temp payloads (those only update current_temp cache).
+        # So dt is reliably 2.0 between calls; D-on-Measurement no longer sees
+        # 10x jitter kick when zone_temp arrives between telemetry events.
+        # Slew rate lifted from controller default 10%/s -> 25%/s (operator
+        # feedback 2026-09-29: cold-start ramp too slow at 2s tick).
+        # Min/max step (23/70) added: every direction change produces a real
+        # swing instead of 2-5% crawl (operator feedback 2026-09-29: large
+        # thermal oscillation because PID bù chậm).
         self.pid = PID(
             Kp=PID_KP, Ki=PID_KI, Kd=PID_KD,
             setpoint=self.current_setpoint(),
             output_limits=PID_OUTPUT_LIMITS,
+            sample_time=PID_SAMPLE_TIME_S,
+            slew_rate_per_sec=PID_SLEW_RATE_PER_SEC,
+            min_step_pct=PID_MIN_STEP_PCT,
+            max_step_pct=PID_MAX_STEP_PCT,
         )
         self.pid.auto_mode = True
 
@@ -438,39 +1145,70 @@ class BrooderNode:
             self.pid.setpoint = sp
             logger.info(f"Brooder {self.device_code}: setpoint → {sp:.2f}°C")
 
-    def compute_power(self, current_temp: float) -> int:
+    def compute_power(self, current_temp: float, *, skip_slew: bool = False) -> int:
+        """Compute the brooder-node power output.
+
+        skip_slew (v1.5.5, mirror of Heater.compute_power): bypass the
+        slew-rate clamp so an override→PID transition snaps in one tick
+        instead of slowly ramping. Not currently used by BrooderController
+        (no boost/standby override there) but kept for API symmetry with
+        Heater.compute_power.
+
+        2026-09-29: pass actual wall-clock dt to InverterTempController so
+        I/D terms use real elapsed time. sample_time=PID_SAMPLE_TIME_S=2.0
+        is now just the "expected nominal cadence" used for D-term init
+        only; the per-call dt comes from last_pid_input_at. This makes the
+        controller work correctly BOTH before firmware reflash (5s cadence)
+        AND after reflash (2s cadence) without code changes.
+        """
         self.update_pid_setpoint()
-        # v1.4.2 (server bug 2): ALWAYS call self.pid(current_temp) first so
-        # simple_pid's internal state updates (integral accumulates, derivative
-        # term gets a fresh reading). Previously we early-returned on deadband
-        # BEFORE calling self.pid → simple_pid._last_time never advanced, so
-        # on the next call dt = now - last = full elapsed wallclock (up to
-        # 600s of missed ticks). The integral then jumps by Ki*err*dt ≈
-        # 0.25 * 5°C * 600s = 750 units → way past saturation. v1.4.1 already
-        # added the slew clamp downstream so a 750-unit spike is rate-limited
-        # to 5%/publish tick, but the underlying integral stays poisoned until
-        # the controller bleeds it off (could take 30+s). Reordering: always
-        # tick PID, then apply deadband as a PUBLISHED-output hold only.
-        raw = self.pid(current_temp)
-        err = self.pid.setpoint - current_temp
-        if abs(err) < DEADBAND_C:
-            # Inside deadband → don't publish a new value, hold last output.
-            # Internal PID state already updated above (integral still grows
-            # slowly during long holds, which is correct).
-            return max(0, min(100, self.last_power_sent))
-        # v1.4.1: slew-rate clamp on published output. PID internally
-        # computes true target, but to ESP32 we publish only what's reachable
-        # in one tick (1%/s). Prevents user-visible 100→0 snaps caused by
-        # integral overshoot on saturation recovery.
-        last = self.last_power_sent if self.last_power_sent is not None else 0
-        delta = raw - last
-        if delta > SLEW_PCT_PER_TICK:
-            out = last + SLEW_PCT_PER_TICK
-        elif delta < -SLEW_PCT_PER_TICK:
-            out = last - SLEW_PCT_PER_TICK
-        else:
-            out = raw
-        return max(0, min(100, int(round(out))))
+        dt = None
+        if self.last_pid_input_at is not None:
+            dt = (datetime.now(timezone.utc) - self.last_pid_input_at).total_seconds()
+            # Clamp dt to a sane range so a long pause doesn't blow up the
+            # integral accumulator when telemetry resumes after a gap.
+            dt = max(0.1, min(dt, 30.0))
+        # v1.5.7: delegates to InverterTempController — handles P+I+D,
+        # integral clamp [0,100], D-on-Measurement, soft-cutoff at
+        # T_set + 0.5°C, and slew internally. Mirrors Heater.compute_power.
+        raw = self.pid(current_temp, dt=dt, skip_slew=skip_slew)
+        return int(round(raw))
+
+    def compute_power_plus_time(self, current_temp: float) -> int:
+        """Compute power via IncrementalInverterController (PLUS TIME mode).
+        Mirror of Heater.compute_power_plus_time for BrooderNode — same
+        lazy-create + seed-from-last_output + hot-reload semantics."""
+        self.update_pid_setpoint()
+        tuning = _plus_time_tuning()
+        tuning_hash = _tuning_hash(tuning)
+        if (self.plus_time_pid is None
+                or getattr(self.plus_time_pid, "_init_tuning_hash", None) != tuning_hash):
+            self.plus_time_pid = IncrementalInverterController(
+                setpoint=self.current_setpoint(),
+                Kp=tuning["kp"], Ki=tuning["ki"], Kd=tuning["kd"],
+                deadband_c=tuning["deadband_c"],
+                max_delta_per_cycle=tuning["max_delta_per_cycle"],
+                min_output_pct=tuning["min_output_pct"],
+                max_output_pct=tuning["max_output_pct"],
+                t_band_c=tuning["t_band_c"],
+                t_over_c=tuning["t_over_c"],
+                ramp_rate_c_per_min=tuning["ramp_rate_c_per_min"],
+                trim_rate_pct=tuning["trim_rate_pct"],
+                descent_scale=tuning["descent_scale"],
+            min_step_pct=tuning["min_step_pct"],
+            )
+            self.plus_time_pid._init_tuning_hash = tuning_hash
+            if self.last_power_sent is not None:
+                self.plus_time_pid._current_output = float(self.last_power_sent)
+        target_sp = self.current_setpoint()
+        if abs(self.plus_time_pid.setpoint - target_sp) > 0.001:
+            self.plus_time_pid.set_setpoint(target_sp)
+        dt = None
+        if self.last_pid_input_at is not None:
+            dt = (datetime.now(timezone.utc) - self.last_pid_input_at).total_seconds()
+            dt = max(0.1, min(dt, 30.0))
+        raw = self.plus_time_pid(current_temp, dt=dt)
+        return int(round(raw))
 
     def reset_pid_bumpless(self, last_output_pct: Optional[int] = None) -> None:
         """Reset PID for clean handoff (cycle change, manual clear, etc.)."""
@@ -675,20 +1413,53 @@ class BrooderController:
 
     async def _publish_keepalive_power(self) -> None:
         for code, node in self.nodes.items():
+            # 2026-09-27: Split-Brain guard. Mirror of _tick_pid gate at
+            # line 1265 — if HeaterController owns this device, surrender
+            # the keepalive path entirely. Without this, the legacy
+            # BrooderController keepalive publishes {power: 0} every 4s
+            # (BrooderNode.last_power_sent defaults to 0 and _tick_pid
+            # never sets it because the gate skips it). The firmware then
+            # applies 0% to both channels until the next HeaterController
+            # PID tick overwrites it. HeaterController has its own keepalive
+            # (every 6s, _publish_keepalive_power at line 3745) so the
+            # firmware's FAILSAFE_TIMEOUT_MS=60000 is safely under-run.
+            if code in heater_controller.heaters_by_device:
+                continue
             if not node.enabled:
+                continue
+            # v1.5.4: skip when firmware has signaled heater_disabled via
+            # cmd_ack (e.g. admin removed the last zone sensor mid-cycle).
+            # Cleared in _publish_zone_temps when sensors come back.
+            # (We deliberately do NOT gate on zone_sensors_count here —
+            # in the heater-first model that count reflects zone-pool sensors
+            # only, NOT heater-specific sensors, so it would incorrectly
+            # block devices that heat from per-heater rows. The firmware
+            # gate is authoritative for "is this device allowed to heat".)
+            if node.power_publish_inhibited:
                 continue
             # Skip if we never sent a power value yet (no PID has run).
             # First PID run is gated on telemetry arrival.
             if node.last_power_sent is None:
                 continue
             topic = f"cfarm/brooder-{code}/power"
+            payload = {
+                "power":    node.last_power_sent,
+                "setpoint": round(node.pid.setpoint, 2),
+                "ts":       datetime.now(timezone.utc).isoformat(),
+                "keepalive": True,
+            }
+            # Phase 1 (2026-09-27): attach cmd_id so Phase 2 firmware can
+            # ack. Old firmware ignores unknown keys — no behavior change.
+            payload["cmd_id"] = cmd_ack_tracker.register_send(
+                device_code=code, channel=1,
+                zone_id=None, heater_id=None,
+                power_pct=node.last_power_sent,
+                setpoint_c=node.pid.setpoint,
+                pid_input_c=node.last_temp_min,
+                source='keepalive',
+            )
             try:
-                mqtt_client.publish(topic, {
-                    "power":    node.last_power_sent,
-                    "setpoint": round(node.pid.setpoint, 2),
-                    "ts":       datetime.now(timezone.utc).isoformat(),
-                    "keepalive": True,
-                }, qos=1)
+                mqtt_client.publish(topic, payload, qos=1)
             except Exception as e:
                 logger.debug(f"Brooder {code}: keepalive publish failed: {e}")
 
@@ -727,13 +1498,21 @@ class BrooderController:
                         d.barn_id     AS sensor_barn_id,
                         d.name        AS sensor_name
                     FROM brooder_zone_sensors bzs
+                    -- v2.0.0 fix: JOIN through brooder_zone_devices to find the
+                    -- zone for this brooder, instead of filtering directly on
+                    -- bzs.brooder_device_code (which is NULL for wizard-created
+                    -- per-heater bindings). Works for BOTH legacy per-brooder
+                    -- bindings (brooder_device_code set) AND wizard-created
+                    -- bindings (brooder_device_code NULL but zone_id set).
+                    JOIN brooder_zone_devices bzd
+                         ON bzd.zone_id = bzs.zone_id
                     JOIN devices d
                          ON d.device_code = bzs.sensor_device_code
                     LEFT JOIN sensor_latest sl
                          ON sl.device_id = d.id
                         AND sl.sensor_type = $2
                         AND sl.sub_sensor  = bzs.sub_sensor
-                    WHERE bzs.brooder_device_code = $1
+                    WHERE bzd.brooder_device_code = $1
                     ORDER BY bzs.id
                     """,
                     code, ZONE_TEMP_SENSOR_TYPE,
@@ -780,6 +1559,15 @@ class BrooderController:
             node.last_zone_temp = zone_temp
             node.last_zone_temp_at = now
             self._send_zone_temp(code, zone_temp, fresh_count)
+            # v1.5.4: zone sensors recovered → un-inhibit /power publishes.
+            # Without this, an admin who briefly removed the last sensor
+            # would have the heater stay OFF forever even after re-attaching.
+            if node.power_publish_inhibited:
+                node.power_publish_inhibited = False
+                logger.info(
+                    f"Brooder {code}: zone sensors recovered ({fresh_count} "
+                    f"fresh sources) → resuming /power publishes"
+                )
 
     def _send_zone_temp(self, code: str,
                         value: Optional[float], source_count: int) -> None:
@@ -966,8 +1754,14 @@ class BrooderController:
         # oscillation is partly this race. Node state updates above still
         # run so ZoneController.member_nodes stays populated for Tier-2
         # fallback and dashboards keep showing live temperature.
+        # v2.0.0 firmware: telemetry payload has no temp_min (pure actuator).
+        # Allow tick when EITHER firmware local temp OR server-side zone_temp
+        # is available — _tick_pid's Tier-1 (sensor_latest) path doesn't need
+        # either, this gate is purely a "do we have any temperature signal"
+        # check to avoid spinning the PID with no input.
         if (node.enabled
-                and node.last_temp_min is not None
+                and (node.last_temp_min is not None
+                     or node.last_zone_temp is not None)
                 and device_code not in heater_controller.heaters_by_device):
             # NOTE: must schedule on main asyncio loop, not via
             # asyncio.create_task — this handler is invoked from paho-mqtt's
@@ -1011,6 +1805,13 @@ class BrooderController:
         accumulate 4× the stale error per real measurement.
         """
         try:
+            # v1.5.4: skip when firmware signaled heater_disabled via cmd_ack.
+            # Cleared in _publish_zone_temps when zone sensors recover.
+            # (We do NOT gate on zone_sensors_count — same reasoning as in
+            # _publish_keepalive_power above.)
+            if node.power_publish_inhibited:
+                return
+
             now = datetime.now(timezone.utc)
             # Tier 1: zone reference sensors alone (no 50/50 blend) when fresh
             zone_age_s = None
@@ -1074,11 +1875,21 @@ class BrooderController:
             sp = node.pid.setpoint
 
             topic = f"cfarm/brooder-{node.device_code}/power"
-            ok = mqtt_client.publish(topic, {
+            payload = {
                 "power":    power_pct,
                 "setpoint": round(sp, 2),
                 "ts":       datetime.now(timezone.utc).isoformat(),
-            }, qos=1)
+            }
+            # Phase 1 (2026-09-27): attach cmd_id for round-trip ack.
+            payload["cmd_id"] = cmd_ack_tracker.register_send(
+                device_code=node.device_code, channel=1,
+                zone_id=None, heater_id=None,
+                power_pct=power_pct,
+                setpoint_c=sp,
+                pid_input_c=node.last_temp_min,
+                source='pid',
+            )
+            ok = mqtt_client.publish(topic, payload, qos=1)
             node.last_power_sent = power_pct
 
             # Audit trail — only record when power % actually changes. PID
@@ -1694,11 +2505,42 @@ class Heater:
     pid: Optional[PID] = field(default=None, init=False)  # NEW: own PID
     last_power_pct: int = 0         # cached from last MQTT publish
     last_power_pct_recorded: Optional[int] = None  # last value written to brooder_power_history
+    last_heartbeat_at: Optional[datetime] = None  # last pid_heartbeat audit write (2026-09-28)
     last_published_at: Optional[datetime] = None
     last_pid_input: Optional[float] = None       # NEW: Tier-1 cache (skip-gate)
     last_pid_input_at: Optional[datetime] = None # NEW: skip-gate timestamp
     last_pid_input_lpf: Optional[float] = None  # NEW: Tier-1 low-pass filter (α=0.3)
     last_pid_input_lpf_init: bool = False       # NEW: LPF init flag
+    # v1.5.4: set when firmware rejects /power with msg="heater_disabled".
+    # Skips per-heater PID publish until zone sensors recover for the zone.
+    power_publish_inhibited: bool = False
+    # v1.5.5 (operator feedback boost→PID ramp-down): track previous-tick
+    # boost/standby override state. When boost (or standby) just ended, the
+    # next tick MUST snap last_power_pct to the PID-computed target instead
+    # of slewing slowly down from boost_pct — operator: "PID chỉ biết tăng
+    # mà không biết giảm" because the slew from 80% → 5% took ~16 ticks.
+    # Set by _force_boost_publish / _force_standby_publish on activation,
+    # updated each tick by _tick_device_heaters. Volatile (not persisted,
+    # not part of _load_heaters reload).
+    _was_boosting: bool = field(default=False, init=False)
+    _was_standby: bool = field(default=False, init=False)
+    # 2026-09-29: PLUS TIME mode (operator-toggleable "super smooth PID").
+    # Lazy-created on first PLUS TIME tick for this heater. Independent
+    # from `pid` (positional) so the two algorithms don't share state —
+    # switching between modes resets cleanly without stale-error carry-over.
+    # Volatile — not persisted in _load_heaters reload.
+    plus_time_pid: Optional["IncrementalInverterController"] = field(default=None, init=False)
+    # Track previous-tick PLUS TIME state — when PLUS TIME just ended, the
+    # next tick MUST snap last_power_pct to the positional PID raw target
+    # instead of slewing from plus_time_pid's last value. Mirrors the
+    # _was_boosting/_was_standby pattern.
+    _was_plus_time: bool = field(default=False, init=False)
+    # 2026-10-01: MANIFEST mode (feedforward around the balanced-power
+    # anchor). Separate from plus_time_pid so the two algorithms share no
+    # state — enabling and disabling MANIFEST never disturbs the PLUS TIME
+    # controller that resumes underneath it.
+    manifest_pid: Optional["ManifestController"] = field(default=None, init=False)
+    _was_manifest: bool = field(default=False, init=False)
 
     # Profile cache (Phase 1+2): mirrored from zone (or first member cycle).
     # Per-heater profile override is a future enhancement — for now each
@@ -1717,12 +2559,19 @@ class Heater:
     def __post_init__(self):
         # Mirrors BrooderNode.__post_init__: own PID with Kp/Ki/Kd that
         # match firmware local-PID so server and failsafe behave identically.
-        # Removed sample_time=PID_SAMPLE_TIME_S — simple_pid uses real
-        # elapsed dt between calls.
+        # 2026-09-29: re-introduce sample_time=PID_SAMPLE_TIME_S=2.0 to match
+        # the new telemetry cadence (firmware esp32_brooder.ino dropped 5s -> 2s).
+        # Slew 25%/s + min_step=23/max_step=70 for decisive PID response
+        # (operator feedback: 2-5%/tick crawl caused large thermal oscillation
+        # in hot weather).
         self.pid = PID(
             Kp=PID_KP, Ki=PID_KI, Kd=PID_KD,
             setpoint=self.current_setpoint(),
             output_limits=PID_OUTPUT_LIMITS,
+            sample_time=PID_SAMPLE_TIME_S,
+            slew_rate_per_sec=PID_SLEW_RATE_PER_SEC,
+            min_step_pct=PID_MIN_STEP_PCT,
+            max_step_pct=PID_MAX_STEP_PCT,
         )
         self.pid.auto_mode = True
 
@@ -1753,31 +2602,154 @@ class Heater:
             self.pid.setpoint = sp
             logger.info(f"Heater {self.id} ({self.device_code}/ch{self.channel}): setpoint → {sp:.2f}°C")
 
-    # ─── PID compute (mirrors BrooderNode.compute_power) ─────────────
+    # v1.5.4: Mirror of BrooderNode.reset_pid_bumpless — used by
+    # CmdAckTracker._handle_firmware_heater_disabled when firmware rejects
+    # /power (so the PID integral doesn't wind up against an absent actuator).
+    def reset_pid_bumpless(self, last_output_pct: Optional[int] = None) -> None:
+        if last_output_pct is not None and self.pid is not None:
+            self.pid.set_auto_mode(True, last_output_pct)
+        elif self.pid is not None:
+            self.pid.reset()
 
-    def compute_power(self, current_temp: float) -> int:
+    # ─── PID compute (v1.5.7 inverter-style) ──────────────────────
+
+    def compute_power(self, current_temp: float, *, skip_slew: bool = False) -> int:
+        """Compute the per-heater power output.
+
+        v1.5.7: delegates to InverterTempController — handles P+I+D,
+        integral clamp [0,100], D-on-Measurement, soft-cutoff at
+        T_set + 0.5°C, and slew internally. This wrapper just
+        keeps setpoint in sync and rounds to int.
+
+        skip_slew (v1.5.5): when True, bypass InverterTempController's
+        internal slew clamp. Used by _tick_device_heaters when boost or
+        standby just ended — last_power_pct was overwritten to boost_pct /
+        standby_pct during the override, so without skip_slew the first
+        post-override tick would slowly slew from boost_pct toward PID
+        target. With skip_slew, the snap happens in a single tick so
+        PID "biết giảm" right away.
+
+        2026-09-29: pass actual wall-clock dt so I/D terms use real elapsed
+        time. Operator feedback: at 2s sample_time + 5s telemetry, I was
+        accumulating 2.5x too slowly → output climbed only ~2%/tick. With
+        wall-clock dt, I grows correctly at the configured Ki rate and the
+        PID can demand jumps up to whatever the slew ceiling allows.
+        """
         self.update_pid_setpoint()
-        # v1.4.2 (server bug 2): see BrooderNode.compute_power for the
-        # rationale — always call self.pid(current_temp) first so internal
-        # PID state advances (simple_pid._last_time ticks). The deadband
-        # only gates the PUBLISHED output, not the PID tick itself.
-        raw = self.pid(current_temp)
-        err = self.pid.setpoint - current_temp
-        if abs(err) < DEADBAND_C:
-            return max(0, min(100, self.last_power_pct))
-        # v1.4.1: slew-rate clamp on published output (mirrors BrooderNode).
-        # PID still computes true target; ESP32 only sees what's reachable in
-        # one publish tick (~1%/s). Prevents user-visible 100→0 snaps caused
-        # by integral overshoot on saturation recovery.
-        last = self.last_power_pct if self.last_power_pct is not None else 0
-        delta = raw - last
-        if delta > SLEW_PCT_PER_TICK:
-            out = last + SLEW_PCT_PER_TICK
-        elif delta < -SLEW_PCT_PER_TICK:
-            out = last - SLEW_PCT_PER_TICK
-        else:
-            out = raw
-        return max(0, min(100, int(round(out))))
+        dt = None
+        if self.last_pid_input_at is not None:
+            dt = (datetime.now(timezone.utc) - self.last_pid_input_at).total_seconds()
+            dt = max(0.1, min(dt, 30.0))
+        raw = self.pid(current_temp, dt=dt, skip_slew=skip_slew)
+        return int(round(raw))
+
+    def compute_power_plus_time(self, current_temp: float) -> int:
+        """Compute power using IncrementalInverterController (PLUS TIME mode).
+
+        Used only when operator has activated PLUS TIME for the heater's
+        zone. Lazy-creates `self.plus_time_pid` on first call, seeding it
+        with the current `last_power_pct` so the controller doesn't snap
+        to an arbitrary bootstrap value mid-stream. Setpoint stays in
+        sync with current_setpoint() (same logic as positional PID).
+
+        2026-09-30: hot-reloadable tuning. Reads weights from the
+        _plus_time_tuning() cache on every call; if the cache hash differs
+        from the controller's stored hash, recreate the controller (seeded
+        from last_power_pct for bumpless transfer). No server restart or
+        zone toggle required when the operator edits a weight.
+
+        Wall-clock dt comes from last_pid_input_at (same as compute_power).
+        When called for the first time after a long gap, dt is large but
+        IncrementalInverterController clamps internally to [0.1, 30.0].
+        """
+        self.update_pid_setpoint()
+        tuning = _plus_time_tuning()
+        tuning_hash = _tuning_hash(tuning)
+        # Recreate controller if it's missing OR tuning weights changed
+        if (self.plus_time_pid is None
+                or getattr(self.plus_time_pid, "_init_tuning_hash", None) != tuning_hash):
+            old_hash = getattr(self.plus_time_pid, "_init_tuning_hash", None) if self.plus_time_pid else None
+            self.plus_time_pid = IncrementalInverterController(
+                setpoint=self.current_setpoint(),
+                Kp=tuning["kp"],
+                Ki=tuning["ki"],
+                Kd=tuning["kd"],
+                deadband_c=tuning["deadband_c"],
+                max_delta_per_cycle=tuning["max_delta_per_cycle"],
+                min_output_pct=tuning["min_output_pct"],
+                max_output_pct=tuning["max_output_pct"],
+                t_band_c=tuning["t_band_c"],
+                t_over_c=tuning["t_over_c"],
+                ramp_rate_c_per_min=tuning["ramp_rate_c_per_min"],
+                trim_rate_pct=tuning["trim_rate_pct"],
+                descent_scale=tuning["descent_scale"],
+            min_step_pct=tuning["min_step_pct"],
+            )
+            self.plus_time_pid._init_tuning_hash = tuning_hash
+            # Seed _current_output from last published value so first call
+            # doesn't snap to 47.5% (midpoint bootstrap) or max/min based
+            # on error sign. This is the "bumpless transfer" from whatever
+            # the positional PID was doing right before PLUS TIME engaged.
+            if self.last_power_pct is not None:
+                self.plus_time_pid._current_output = float(self.last_power_pct)
+            if old_hash is not None:
+                logger.info(
+                    "Heater %s zone %s: PLUS TIME tuning changed, "
+                    "recreated controller (old hash=%s new hash=%s)",
+                    self.id, self.zone_id, old_hash[:24], tuning_hash[:24],
+                )
+        # Sync setpoint — operator may have changed zone setpoint while
+        # PLUS TIME was active. The internal SP will ramp on next call.
+        target_sp = self.current_setpoint()
+        if abs(self.plus_time_pid.setpoint - target_sp) > 0.001:
+            self.plus_time_pid.set_setpoint(target_sp)
+        dt = None
+        if self.last_pid_input_at is not None:
+            dt = (datetime.now(timezone.utc) - self.last_pid_input_at).total_seconds()
+            dt = max(0.1, min(dt, 30.0))
+        raw = self.plus_time_pid(current_temp, dt=dt)
+        return int(round(raw))
+
+    def compute_power_manifest(self, current_temp: float,
+                               p_star_pct: float) -> int:
+        """Compute power via ManifestController (MANIFEST mode).
+
+        The anchor `p_star_pct` is passed in per call rather than baked into
+        the controller: it lives in brooder_zone_anchor and the operator can
+        change it at any time, and a controller holding a copy would keep
+        running the old power level.
+
+        Recreated when the tuning weights change (same hash check as
+        compute_power_plus_time), seeded from last_power_pct for a bumpless
+        entry. Disabling MANIFEST leaves this controller intact so the zone
+        returns to PLUS TIME without a cold start next time.
+        """
+        self.update_pid_setpoint()
+        tuning = _manifest_tuning()
+        tuning_hash = _tuning_hash(tuning)
+        if (self.manifest_pid is None
+                or getattr(self.manifest_pid, "_init_tuning_hash", None) != tuning_hash):
+            self.manifest_pid = ManifestController(
+                setpoint=self.current_setpoint(),
+                p_star_pct=p_star_pct,
+                kp_manifest=tuning["kp_manifest"],
+                kp_far=tuning["kp_far"],
+                deadband_c=tuning["deadband_c"],
+                corr_band_pct=tuning["corr_band_pct"],
+                fast_err_c=tuning["fast_err_c"],
+                fast_step_pct=tuning["fast_step_pct"],
+                slow_step_pct=tuning["slow_step_pct"],
+                min_output_pct=tuning["min_output_pct"],
+                max_output_pct=tuning["max_output_pct"],
+                t_over_c=tuning["t_over_c"],
+            )
+            self.manifest_pid._init_tuning_hash = tuning_hash
+            if self.last_power_pct is not None:
+                self.manifest_pid._current_output = float(self.last_power_pct)
+        target_sp = self.current_setpoint()
+        if abs(self.manifest_pid.setpoint - target_sp) > 0.001:
+            self.manifest_pid.set_setpoint(target_sp)
+        return int(round(self.manifest_pid(current_temp, p_star_pct)))
 
     def to_dict(self) -> dict:
         return {
@@ -2051,24 +3023,13 @@ class ZoneController:
         for z in self.zones.values():
             z.heaters = {}
 
-        # Preserve last_power_pct if heater already loaded
-        for r in heater_rows:
-            z = self.zones.get(r["zone_id"])
-            if z is None:
-                continue
-            hid = r["id"]
-            old = z.heaters.get(hid)
-            z.heaters[hid] = Heater(
-                id=hid,
-                zone_id=r["zone_id"],
-                device_code=r["device_code"],
-                channel=r["channel"],
-                label=r["label"],
-                max_power_w=float(r["max_power_w"] or 1500.0),
-                enabled=r["enabled"],
-                last_power_pct=old.last_power_pct if old else 0,
-                last_published_at=old.last_published_at if old else None,
-            )
+        # Heater objects are owned by HeaterController. ZoneController just
+        # adopts references via _adopt_heater_refs() at the end of _load_zones
+        # AND after HeaterController.start() in main.py. This is Fix B —
+        # eliminates the dual-Heater-instance bug where set_zone_setpoint()
+        # updated ZoneController's copy but HeaterController's PID kept the
+        # stale setpoint until the next 60s reload.
+        self._adopt_heater_refs()
 
     # ─── MQTT subscription ─────────────────────────────────
     #
@@ -2076,6 +3037,37 @@ class ZoneController:
     # because paho-mqtt allows multiple subscribers on a topic; both
     # controllers just observe the same messages. ZoneController filters
     # for `cfarm/brooder-*/telemetry` etc.
+
+    def _adopt_heater_refs(self) -> None:
+        """Sync z.heaters[hid] references from heater_controller.heaters.
+
+        Pure ref-binding — never creates or modifies Heater instances.
+        HeaterController is the source of truth (Fix B 2026-09-28).
+        Called from:
+          - end of _load_zones() (60s periodic reload)
+          - main.py after heater_controller.start() (initial bootstrap)
+          - end of heater_controller._load_heaters() (lifecycle sync when
+            heaters are added/removed)
+
+        Idempotent: safe to call multiple times per cycle. Replaces all
+        z.heaters with fresh references from heater_controller — stale
+        references are dropped because ZoneController's _load_zones()
+        already clears z.heaters to {} at the top.
+        """
+        # Drop stale refs first. _load_zones cleared z.heaters to {} so
+        # this is a no-op there, but if called from heater_controller
+        # mid-cycle we want a clean rebind.
+        for z in self.zones.values():
+            z.heaters = {}
+        for hid, h in heater_controller.heaters.items():
+            z = self.zones.get(h.zone_id)
+            if z is None:
+                # Heater's zone isn't active (e.g. zone just disabled, or
+                # heater created before its zone was loaded). Skip — the
+                # heater stays in heater_controller.heaters and will be
+                # adopted on the next _load_zones cycle.
+                continue
+            z.heaters[hid] = h
 
     def _subscribe_mqtt(self) -> None:
         mqtt_client.subscribe("cfarm/+/telemetry", self._on_telemetry)
@@ -2144,7 +3136,13 @@ class ZoneController:
         old_mode = node.mode
         new_mode = payload.get('mode', node.mode)
         node.mode = new_mode
-        zone.mode = new_mode  # mirror
+        # zone.mode is an AGGREGATE — never mirror a single member's status.
+        # One member reporting 'offline' or 'failsafe' must not flip the
+        # whole zone into offline (bug 2026-09-27: caused recurring
+        # 'zone startup→offline' alerts whenever any member transiently
+        # flipped modes). Only transition zone.mode when ALL members agree
+        # — same rule as _on_lwt() and _mark_stale_zones().
+        self._recompute_zone_mode(zone)
         # Audit — record only when telemetry reports a mode transition.
         # Sync MQTT handler — schedule coroutine on the captured asyncio loop.
         if new_mode != old_mode:
@@ -2180,12 +3178,57 @@ class ZoneController:
         old_mode = node.mode
         new_mode = payload.get('status', node.mode)
         node.mode = new_mode
-        zone.mode = new_mode
+        # zone.mode is an AGGREGATE — see _on_telemetry for the rationale.
+        self._recompute_zone_mode(zone)
         # Audit — record only on actual mode change (sync handler).
         if new_mode != old_mode:
             mqtt_client.schedule_coroutine(
                 _record_mode_change(node, old_mode, new_mode)
             )
+
+    def _recompute_zone_mode(self, zone: "Zone") -> None:
+        """Aggregate zone.mode from member node states.
+
+        Rule (single source of truth, called from _on_telemetry, _on_status,
+        and _on_lwt):
+          - If ALL members are offline/unknown AND zone.mode != 'offline':
+              → flip zone.mode = 'offline', record one audit row per heater.
+          - Otherwise: leave zone.mode unchanged. A single member reporting
+            'offline', 'failsafe', or 'normal' must NOT flip the whole zone.
+
+        Why not transition AWAY from 'offline' automatically? — The stale
+        detector (_mark_stale_zones) already handles zone.mode='stale', and
+        members coming back online report via telemetry which now flows
+        through this helper. If all members are alive, the 'all offline'
+        branch is False → zone.mode stays at whatever it was. Operators
+        who need to force-clear a sticky 'offline' zone can restart the
+        server or use a future manual override endpoint.
+        """
+        if not zone.member_nodes:
+            return
+        all_offline = all(
+            (n.mode in ('offline', 'unknown') or n.last_telemetry_at is None)
+            for n in zone.member_nodes.values()
+        )
+        if not all_offline:
+            return
+        if zone.mode == 'offline':
+            return
+        old_zone_mode = zone.mode
+        zone.mode = 'offline'
+        # Record one audit row per heater in the zone so the offline
+        # transition is visible per heater (not just per zone).
+        setpoint_repr = zone.current_setpoint()
+        for h in zone.heaters.values():
+            mqtt_client.schedule_coroutine(_record_power_change(
+                zone_id=zone.id, heater_id=h.id,
+                device_code=h.device_code, channel=h.channel,
+                power_pct=h.last_power_pct or 0,
+                setpoint_c=setpoint_repr,
+                pid_input_c=None,
+                source='mode_change',
+                note=f"zone {old_zone_mode}→offline (all members offline)",
+            ))
 
     def _on_lwt(self, topic: str, payload) -> None:
         device_code = extract_device_code(topic)
@@ -2204,27 +3247,8 @@ class ZoneController:
                 mqtt_client.schedule_coroutine(
                     _record_mode_change(node, old_mode, 'offline', note="LWT")
                 )
-        # Zone mode becomes offline only if ALL members offline
-        if all((n.mode in ('offline', 'unknown') or n.last_telemetry_at is None)
-               for n in zone.member_nodes.values()):
-            if zone.mode != 'offline':
-                # Record one audit row per heater in the zone so the offline
-                # transition is visible per heater (not just per zone).
-                old_zone_mode = zone.mode
-                zone.mode = 'offline'
-                # Compute a representative setpoint for the audit row —
-                # average across the zone's heaters, fall back to current_setpoint.
-                setpoint_repr = zone.current_setpoint()
-                for h in zone.heaters.values():
-                    mqtt_client.schedule_coroutine(_record_power_change(
-                        zone_id=zone.id, heater_id=h.id,
-                        device_code=h.device_code, channel=h.channel,
-                        power_pct=h.last_power_pct or 0,
-                        setpoint_c=setpoint_repr,
-                        pid_input_c=None,
-                        source='mode_change',
-                        note=f"zone {old_zone_mode}→offline (all members offline)",
-                    ))
+        # Zone mode aggregate — see _recompute_zone_mode for the rule.
+        self._recompute_zone_mode(zone)
 
     # ─── zone_temp publishing (one per zone) ───────────────
 
@@ -2285,6 +3309,22 @@ class ZoneController:
             # (see MEMORY.md asyncpg-pitfalls).
             payload = [dict(r) for r in rows]
             value, fresh_count = blend_zone_temp(payload, now=now)
+
+            # v1.5.4: zone sensors recovered → un-inhibit heaters + brooder node.
+            # Mirrors BrooderController._publish_zone_temps. Only fires when
+            # we have at least 1 fresh source (not just configured sensors).
+            if fresh_count > 0:
+                any_was_inhibited = False
+                for hid, h in z.heaters.items():
+                    if h.power_publish_inhibited:
+                        h.power_publish_inhibited = False
+                        any_was_inhibited = True
+                if any_was_inhibited:
+                    logger.info(
+                        f"Zone {z.id} ({z.name}): zone sensors recovered "
+                        f"({fresh_count} fresh sources) → resuming /power "
+                        f"publishes for {len(z.heaters)} heater(s)"
+                    )
 
             if value is None:
                 z.last_zone_temp = None
@@ -2833,6 +3873,46 @@ class HeaterController:
         # Per-heater profile cache dirty flag — flipped when a profile test
         # assignment is applied/cleared or when cycle_id changes.
         self._profile_cache_dirty: bool = False
+        # One-shot preheat boost state (per zone): activate_boost() sets
+        # zone_id → {until, power_pct}; both _tick_device_heaters and
+        # _publish_keepalive_power read this dict to force the override
+        # output for the duration. Auto-clears when now() >= until. In-memory
+        # only — if the server restarts mid-boost, the boost is lost (which
+        # is safe: heaters fall back to PID, not to 95% forever).
+        self._boost: Dict[int, Dict] = {}
+        # Persistent low-power standby state (per zone): "chờ gà" mode.
+        # activate_standby() sets zone_id → {since, power_pct}; stays active
+        # indefinitely until cancelled or boost takes over. Unlike boost,
+        # there's no auto-expiry — the operator's intent is "hold low until
+        # I switch back to normal". Priority: boost > standby > PID.
+        # In-memory only; restart = standby lost (heaters fall back to PID,
+        # which is the safe direction — they'll reheat if cold).
+        self._standby: Dict[int, Dict] = {}
+        # MANIFEST state (per zone): activate_manifest() sets zone_id →
+        # {since, p_star_pct}. Unlike boost and standby the anchor itself
+        # lives in the DB (brooder_zone_anchor) because it is tuned over
+        # days, not seconds; this dict only records that the mode is ON for
+        # the zone, plus a cache of the anchor so the 4s tick does not
+        # re-read the table on every heater. It is never auto-cleared: the
+        # operator turns it on and it stays on.
+        #
+        # Priority chain: boost > standby > MANIFEST > PLUS TIME.
+        # In-memory only; a restart drops the mode and the zone returns to
+        # PLUS TIME, which is the safe direction (it is a working
+        # controller) and is why the toggle is never restored silently.
+        self._manifest: Dict[int, Dict] = {}
+        # Latest outdoor reading, pushed in by the ambient_loop task in
+        # main.py every 120 s. The 4 s tick cannot fetch it: the feedforward
+        # bias is a plain synchronous add inside a non-awaitable
+        # per-heater read, and making the tick await a DB query to get one
+        # number would put database latency in the control path. The value
+        # only has to be fresh to the scale of the weather — minutes, not
+        # milliseconds — so a 2-minute poll is ample.
+        self._ambient: Optional[Dict] = None
+        # PLUS TIME used to be a per-zone in-memory toggle here, which meant a
+        # server restart silently dropped every zone back to the positional
+        # PID. As of 2026-09-30 it is the always-on default controller, so
+        # there is no toggle and no state to keep — the dict is gone with it.
 
     # ─── lifecycle ─────────────────────────────────────────
 
@@ -2900,7 +3980,21 @@ class HeaterController:
     # ─── DB loading ────────────────────────────────────────
 
     async def _load_heaters(self) -> None:
-        """Load all enabled heaters from DB + rebuild heaters_by_device."""
+        """Load all enabled heaters from DB. Mutate existing Heater
+        instances in place — never replace the object or re-construct
+        the simple_pid.PID (Fix B 2026-09-28, see docs/...spec.md §8.1).
+
+        Only DB-derived config fields are touched. Volatile state
+        (PID integral/last_error/last_output, last_pid_input*,
+        last_power_pct, last_power_pct_recorded, last_heartbeat_at,
+        profile_cache*, _zone_member_nodes, power_publish_inhibited,
+        _was_boosting, _was_standby)
+        is preserved.
+
+        After mutation, calls zone_controller._adopt_heater_refs() so
+        z.heaters references stay in sync with heater_controller.heaters
+        (Lifecycle Sync §8.2).
+        """
         try:
             rows = await db.fetch(
                 """
@@ -2915,56 +4009,62 @@ class HeaterController:
             logger.error(f"HeaterController: load heaters failed: {e}")
             return
 
-        # Preserve last_power_pct / last_published_at if heater already loaded.
-        loaded_ids = set()
+        seen: set[int] = set()
         for r in rows:
             hid = r["id"]
-            loaded_ids.add(hid)
-            old = self.heaters.get(hid)
-            new_pid_setpoint = old.pid.setpoint if (old and old.pid) else None
-            self.heaters[hid] = Heater(
-                id=hid,
-                zone_id=r["zone_id"],
-                device_code=r["device_code"],
-                channel=r["channel"],
-                label=r["label"],
-                max_power_w=float(r["max_power_w"] or 1500.0),
-                enabled=r["enabled"],
-                manual_setpoint=r["manual_setpoint"],
-                fallback_delta_c=float(r["fallback_delta_c"] or 0.0),
-                last_power_pct=old.last_power_pct if old else 0,
-                last_published_at=old.last_published_at if old else None,
-            )
-            # Restore last_pid_input cache (skip-gate state)
-            if old:
-                self.heaters[hid].last_pid_input = old.last_pid_input
-                self.heaters[hid].last_pid_input_at = old.last_pid_input_at
-                self.heaters[hid].last_pid_input_lpf = old.last_pid_input_lpf
-                self.heaters[hid].last_pid_input_lpf_init = old.last_pid_input_lpf_init
-                self.heaters[hid].last_power_pct_recorded = old.last_power_pct_recorded
-                self.heaters[hid].profile_cache = old.profile_cache
-                self.heaters[hid].profile_cache_cycle_date = old.profile_cache_cycle_date
-                self.heaters[hid].profile_cache_night_flag = old.profile_cache_night_flag
-                self.heaters[hid]._zone_member_nodes = old._zone_member_nodes
-            # v1.4.2 (server bug 5): update_pid_setpoint() moved to start()
-            # AFTER _refresh_member_nodes populates _zone_member_nodes.
-            # Previously called here while field was still empty → fall
-            # through to DEFAULT_SETPOINT_C=33.5 ignoring brooding_start_date.
-            # If we had a PID setpoint cached from before and current matches
-            # within 0.05°C, keep it (avoids a one-shot bump on reload).
-            if (new_pid_setpoint is not None
-                    and abs(new_pid_setpoint - 0) > 0.01):  # only if real cached
-                self.heaters[hid].pid.setpoint = new_pid_setpoint
+            seen.add(hid)
+            h = self.heaters.get(hid)
+            if h is None:
+                # New heater (first time we see it). Create with __post_init__
+                # wiring up the PID. After this, NEVER replace h.
+                h = Heater(
+                    id=hid,
+                    zone_id=r["zone_id"],
+                    device_code=r["device_code"],
+                    channel=r["channel"],
+                    label=r["label"],
+                    max_power_w=float(r["max_power_w"] or 1500.0),
+                    enabled=r["enabled"],
+                    manual_setpoint=r["manual_setpoint"],
+                    fallback_delta_c=float(r["fallback_delta_c"] or 0.0),
+                )
+                self.heaters[hid] = h
+                continue
+            # Existing heater — mutate DB-derived config in place. Do NOT
+            # touch: pid (carries integral/last_error/last_output/d_state),
+            # last_pid_input*, last_pid_input_lpf*, last_power_pct,
+            # last_power_pct_recorded, last_heartbeat_at, last_published_at,
+            # profile_cache*, _zone_member_nodes, power_publish_inhibited,
+            # _was_boosting, _was_standby.
+            old_manual_setpoint = h.manual_setpoint
+            h.zone_id          = r["zone_id"]
+            h.device_code      = r["device_code"]
+            h.channel          = r["channel"]
+            h.label            = r["label"]
+            h.max_power_w      = float(r["max_power_w"] or 1500.0)
+            h.enabled          = r["enabled"]
+            h.manual_setpoint  = r["manual_setpoint"]
+            h.fallback_delta_c = float(r["fallback_delta_c"] or 0.0)
+            # Only re-seed PID setpoint when manual_setpoint actually
+            # changed in DB. update_pid_setpoint() reads current_setpoint()
+            # which falls through manual → profile → day-age. This is the
+            # ONLY legitimate reason to touch h.pid from _load_heaters().
+            if h.manual_setpoint != old_manual_setpoint:
+                h.update_pid_setpoint()
 
         # Drop heaters that no longer exist / were soft-deleted
         for hid in list(self.heaters.keys()):
-            if hid not in loaded_ids:
+            if hid not in seen:
                 del self.heaters[hid]
 
-        # Rebuild heaters_by_device
+        # Rebuild heaters_by_device (cheap, single pass)
         self.heaters_by_device = {}
         for h in self.heaters.values():
             self.heaters_by_device.setdefault(h.device_code, []).append(h)
+
+        # Lifecycle Sync §8.2: tell ZoneController to re-adopt references
+        # so any newly-created/removed heaters show up in z.heaters.
+        zone_controller._adopt_heater_refs()
 
     async def _refresh_member_nodes(self) -> None:
         """Mirror ZoneController's member_nodes per zone. Used by Heater
@@ -3051,6 +4151,20 @@ class HeaterController:
         per-zone.
         """
         try:
+            # v1.5.4: skip when firmware has signaled heater_disabled via
+            # cmd_ack on ANY heater for this device (cmd_ack handler sets
+            # power_publish_inhibited on the matching Heater). Cleared in
+            # ZoneController._publish_zone_temps when fresh sensors return.
+            # We do NOT gate on zone.zone_sensors_count — that count reflects
+            # zone-pool sensors only; in the heater-first model per-heater
+            # sensors are linked via bzs.heater_id and don't increment the
+            # zone-pool count, so the gate would incorrectly suppress
+            # healthy per-heater heating.
+            zone_heaters = self.heaters_by_device.get(device_code) or []
+            if not zone_heaters:
+                return
+            if any(h.power_publish_inhibited for h in zone_heaters):
+                return
             now = datetime.now(timezone.utc)
             temp1 = payload.get('temp1')
             temp2 = payload.get('temp2')
@@ -3067,11 +4181,15 @@ class HeaterController:
                     temp_min = min(float(temp1), float(temp2))
                 elif temp1 is not None:
                     temp_min = float(temp1)
-            if temp_min is None:
-                return
+            # v2.0.0 firmware: telemetry payload carries NO temperature fields
+            # (pure actuator, no SHT40). Don't gate the PID tick on temp_min —
+            # _compute_pid_input Tier-1 (sensor_latest table) and Tier-2
+            # (zone.member_nodes) work without it. If both tiers fail to
+            # produce a reading, _compute_pid_input returns (None, "no-input")
+            # and the per-heater loop below naturally skips the tick.
 
             # Zone this device belongs to (for Tier-2 fallback + profile cache)
-            zone_heaters = self.heaters_by_device.get(device_code) or []
+            # Note: zone_heaters was already fetched above for the v1.5.4 gate.
             zone_id = zone_heaters[0].zone_id if zone_heaters else None
 
             per_heater_output: Dict[int, int] = {}
@@ -3090,16 +4208,184 @@ class HeaterController:
                 if temp is None:
                     continue
 
+                # v1.5.5 (operator feedback): capture override state BEFORE
+                # deciding skip-vs-compute. was_boosting/was_standby reflect
+                # last tick's override state — used to detect transition
+                # (boost/standby just ended) and snap last_power_pct to the
+                # raw PID target via compute_power(skip_slew=True) instead of
+                # slowly slewing down from boost_pct/standby_pct.
+                boost_pct = self._boost_active_for_heater(h)
+                standby_pct = self._standby_active_for_heater(h) if boost_pct is None else None
+                # 2026-10-01: MANIFEST holds power around the measured
+                # balanced-power anchor instead of hunting for a setpoint.
+                # It sits BELOW boost and standby in the chain and ABOVE
+                # PLUS TIME, so turning it on really does take PLUS TIME out
+                # of the loop for that zone — the operator asked for one
+                # controller issuing commands, not two.
+                #
+                # Priority chain: boost > standby > MANIFEST > PLUS TIME.
+                #
+                # Heater.compute_power() / InverterTempController still exist
+                # for BrooderNode (member-node actuator path, ~line 1670) —
+                # that is a separate code path and is not affected here.
+                manifest_pct = (self._manifest_active_for_heater(h)
+                                if boost_pct is None and standby_pct is None
+                                else None)
+                plus_time_active = (
+                    boost_pct is None and standby_pct is None
+                    and manifest_pct is None
+                )
+                is_boosting = boost_pct is not None
+                is_standby = standby_pct is not None
+                is_manifest = manifest_pct is not None
+                is_plus_time = plus_time_active
+                was_boosting = h._was_boosting
+                was_standby = h._was_standby
+                was_plus_time = h._was_plus_time
+                was_manifest = h._was_manifest
+                # No override can "just end" into a different controller any
+                # more — every non-override tick has exactly one owner, and
+                # both override paths sync it before releasing. Kept as a
+                # named flag so the skip-gate below reads clearly.
+                override_just_ended = False
+
+                # Boost end transition: was active last tick, now None.
+                # When PLUS TIME is also active, reset PLUS TIME PID errors so it starts
+                # clean (no stale error memory accumulated while Boost was dominating).
+                # _sp_internal stays at current_temp (last synced during boost), so PID
+                # will naturally ramp from "currently here" toward setpoint via the
+                # internal setpoint smoother (ramp_rate_c_per_min).
+                boost_just_ended = (
+                    h._was_boosting and boost_pct is None
+                )
+                if boost_just_ended and h.plus_time_pid is not None and is_plus_time:
+                    h.plus_time_pid._reset_errors(temp)
+                    # _sp_internal already = current_temp from last sync_state_to_dispatched
+
                 # Skip-gate: don't re-run PID when input hasn't changed.
+                # EXCEPT when override just ended — we MUST recompute to snap
+                # last_power_pct from the override value to the PID target.
                 if (h.last_pid_input == temp
                         and h.last_pid_input_at is not None
-                        and (now - h.last_pid_input_at).total_seconds() < PID_HEARTBEAT_S):
+                        and (now - h.last_pid_input_at).total_seconds() < PID_HEARTBEAT_S
+                        and not override_just_ended):
+                    # If zone has active boost/standby, override last_power_pct
+                    # so the published value reflects the override even when
+                    # input hasn't ticked. Keeps it visible during long
+                    # telemetry gaps without re-running PID compute.
+                    if boost_pct is not None and h.last_power_pct != boost_pct:
+                        h.last_power_pct = boost_pct
+                        h.last_published_at = now
+                    elif standby_pct is not None and h.last_power_pct != standby_pct:
+                        h.last_power_pct = standby_pct
+                        h.last_published_at = now
                     per_heater_output[h.id] = h.last_power_pct
                     per_heater_input[h.id] = temp
                     per_heater_sp[h.id] = h.pid.setpoint
+                    # Heartbeat — audit row even when output stable, so the
+                    # operator can see the controller is reading temp vs
+                    # setpoint during long steady-state stretches
+                    # (PID_HEARTBEAT_AUDIT_S throttle inside helper).
+                    # `source` reflects whoever owns the output right now:
+                    # on the skip path `source` is not computed yet, so derive
+                    # it from the same priority chain the compute path uses.
+                    if boost_pct is not None:
+                        hb_source = 'boost'
+                    elif standby_pct is not None:
+                        hb_source = 'standby'
+                    elif is_manifest:
+                        hb_source = 'manifest'
+                    else:
+                        hb_source = 'plus_time'
+                    await _maybe_record_pid_heartbeat(
+                        h, temp=temp, out_pct=h.last_power_pct,
+                        source_label='skip', source=hb_source,
+                    )
+                    # Update tracking flags for next tick
+                    h._was_boosting = is_boosting
+                    h._was_standby = is_standby
+                    h._was_plus_time = is_plus_time
+                    h._was_manifest = is_manifest
                     continue
 
-                out_pct = h.compute_power(temp)
+                # Dispatch — priority chain with Boost+PLUS TIME+MANIFEST:
+                #   - Boost + Standby: priority chain (Boost > Standby > ...). Standby unchanged.
+                #   - Boost + controller: max-arbitration. Compute both,
+                #     dispatch = max(boost_pct, controller_out). Sync the
+                #     controller state to the dispatched level so when Boost
+                #     ends it continues smoothly.
+                #   - Standby + controller: standby wins, controller state
+                #     still advanced and synced.
+                #   - MANIFEST: direct ManifestController around the anchor.
+                #   - PLUS TIME only: unchanged — direct Incremental PID.
+                #
+                # During boost/standby, the OPPOSITE controller still gets state-advanced
+                # so exit is a clean snap. For PLUS TIME specifically: state sync happens
+                # every tick (sync_state_to_dispatched) so error accumulator stays valid.
+                #
+                # `controller` is whichever of MANIFEST / PLUS TIME currently owns
+                # the zone. Both are advanced under an override, so switching a
+                # zone between them is a bookkeeping change, not a control
+                # transient.
+                controller = 'manifest' if is_manifest else 'plus_time'
+
+                def _compute_controller(t: float) -> int:
+                    if is_manifest:
+                        return h.compute_power_manifest(t, manifest_pct)
+                    return h.compute_power_plus_time(t)
+
+                def _sync_controller(dispatched: float, t: float) -> None:
+                    if is_manifest:
+                        if h.manifest_pid is not None:
+                            h.manifest_pid.sync_state_to_dispatched(dispatched, t)
+                    elif h.plus_time_pid is not None:
+                        h.plus_time_pid.sync_state_to_dispatched(dispatched, t)
+
+                if boost_pct is not None:
+                    # Boost + controller coordination: both compute, dispatch =
+                    # max(boost, controller). Sync the controller's state to the
+                    # dispatched level so the Boost exit is not a snap.
+                    ctrl_out = _compute_controller(temp)
+                    out_pct = max(boost_pct, ctrl_out)
+                    _sync_controller(out_pct, temp)
+                    # Source label: whichever contributed the dispatched value
+                    if out_pct == boost_pct:
+                        source = 'boost'
+                        note = f'boost coordinated with {controller} PID'
+                    else:
+                        source = controller
+                        note = f'{controller} above boost level'
+                elif standby_pct is not None:
+                    # Chờ gà — low-power override. Advance and sync the
+                    # controller state so that when standby ends it resumes
+                    # from the standby level rather than snapping.
+                    _compute_controller(temp)
+                    _sync_controller(standby_pct, temp)
+                    out_pct = standby_pct
+                    source = 'standby'
+                    note = 'chờ gà - low-power standby'
+                elif is_manifest:
+                    out_pct = _compute_controller(temp)
+                    source = 'manifest'
+                    # The anchor, not the anchor-plus-bias. `manifest_pct`
+                    # is what the controller dispatched from; quoting it
+                    # here would write a feedforward-corrected number into
+                    # the audit trail under a heading that says P*, and
+                    # with the shipped gain of 0 they happen to be equal —
+                    # which is exactly why the difference has to be pinned
+                    # down now, before the gain is ever raised.
+                    anchor_pct = self._manifest_anchor_for_heater(h)
+                    shown = anchor_pct if anchor_pct is not None else manifest_pct
+                    note = f'MANIFEST — giữ quanh P*={shown:.0f}%'
+                else:
+                    out_pct = _compute_controller(temp)
+                    source = 'plus_time'
+                    note = 'plus_time mode active'
+                # Update tracking flags for next tick
+                h._was_boosting = is_boosting
+                h._was_standby = is_standby
+                h._was_plus_time = is_plus_time
+                h._was_manifest = is_manifest
                 h.last_pid_input = temp
                 h.last_pid_input_at = now
                 h.last_power_pct = out_pct
@@ -3117,7 +4403,16 @@ class HeaterController:
                         power_pct=out_pct,
                         setpoint_c=h.pid.setpoint,
                         pid_input_c=temp,
-                        source='pid',
+                        source=source,
+                        note=note,
+                    )
+                else:
+                    # Controller ran but output unchanged (e.g. clamped to the
+                    # same %). Still record a heartbeat so the operator can see
+                    # it is reading SP/input even when no action is taken.
+                    await _maybe_record_pid_heartbeat(
+                        h, temp=temp, out_pct=out_pct,
+                        source_label='compute', source=source,
                     )
 
             if not per_heater_output:
@@ -3148,6 +4443,15 @@ class HeaterController:
                 "setpoint": round(avg_sp, 2),
                 "ts":       now.isoformat(),
             }
+            # Phase 1 (2026-09-27): cmd_id for ack round-trip.
+            payload_out["cmd_id"] = cmd_ack_tracker.register_send(
+                device_code=device_code, channel=0,  # multi-heater: 0 = all channels
+                zone_id=zone_id, heater_id=None,
+                power_pct=int(avg),
+                setpoint_c=avg_sp,
+                pid_input_c=next(iter(per_heater_input.values()), None),
+                source='pid',
+            )
             topic = f"cfarm/brooder-{device_code}/power"
             mqtt_client.publish(topic, payload_out, qos=1)
 
@@ -3350,6 +4654,13 @@ class HeaterController:
         for code, hs in self.heaters_by_device.items():
             if not hs:
                 continue
+            # v1.5.4: skip when firmware has signaled heater_disabled via
+            # cmd_ack (any heater on this device). Mirrors the gate in
+            # _tick_device_heaters — without this, keepalive would keep
+            # publishing forever and wind up the PID integral against
+            # an absent actuator.
+            if any(h.power_publish_inhibited for h in hs):
+                continue
             # Skip if no PID has run yet on any heater — first publish is
             # gated on telemetry arrival and there'd be no payload to keep
             # alive.
@@ -3360,8 +4671,27 @@ class HeaterController:
             # have to learn two formats).
             channels: Dict[str, int] = {}
             setpoints: List[float] = []
+            any_boost = False
+            any_standby = False
+            any_manifest = False
             for h in hs:
-                channels[f"ch{h.channel}"] = int(h.last_power_pct)
+                # Priority: boost > standby > last_power_pct (the owning
+                # controller — MANIFEST or PLUS TIME). The keepalive must
+                # know about every override that can change what the
+                # controller last published, or it will fight the dispatch
+                # every 4 seconds.
+                boost_pct = self._boost_active_for_heater(h)
+                standby_pct = self._standby_active_for_heater(h) if boost_pct is None else None
+                if boost_pct is not None:
+                    channels[f"ch{h.channel}"] = boost_pct
+                    any_boost = True
+                elif standby_pct is not None:
+                    channels[f"ch{h.channel}"] = standby_pct
+                    any_standby = True
+                else:
+                    channels[f"ch{h.channel}"] = int(h.last_power_pct)
+                    if h.zone_id in self._manifest:
+                        any_manifest = True
                 if h.pid is not None:
                     setpoints.append(h.pid.setpoint)
             max_sp = max(setpoints) if setpoints else DEFAULT_SETPOINT_C
@@ -3372,6 +4702,22 @@ class HeaterController:
                 "ts":       datetime.now(timezone.utc).isoformat(),
                 "keepalive": True,
             }
+            if any_boost:
+                payload_out["boost"] = True
+            elif any_standby:
+                payload_out["standby"] = True
+            elif any_manifest:
+                payload_out["manifest"] = True
+            # Phase 1 (2026-09-27): cmd_id for ack round-trip.
+            payload_out["cmd_id"] = cmd_ack_tracker.register_send(
+                device_code=code, channel=0,
+                zone_id=hs[0].zone_id if hs else None,
+                heater_id=None,
+                power_pct=int(sum(channels.values()) / max(len(channels), 1)),
+                setpoint_c=max_sp,
+                pid_input_c=None,
+                source='keepalive',
+            )
             topic = f"cfarm/brooder-{code}/power"
             try:
                 mqtt_client.publish(topic, payload_out, qos=1)
@@ -3401,6 +4747,615 @@ class HeaterController:
         after mutations.
         """
         self._profile_cache_dirty = True
+
+    # ─── one-shot preheat boost ─────────────────────────────
+    #
+    # Forces all enabled heaters in a zone to a fixed power_pct for a
+    # bounded duration (≤60s), bypassing PID and slew clamp. Designed
+    # for pre-chick preheat (sấy trấu). The PID integral keeps tracking
+    # under the hood (we still call Heater.compute_power to advance
+    # _last_time + _integral), but the published output is the boost
+    # value. After expiry, the next PID tick resumes normal control.
+    # ESP32 firmware's built-in 60s no-/power failsafe (FAILSAFE_POWER_PCT=40)
+    # is the failsafe for the worst case (server crash mid-boost).
+
+    async def activate_boost(self, zone_id: int, duration_s: int,
+                              power_pct: int) -> Dict:
+        """Set or clear a zone-level boost.
+
+        duration_s == 0 → cancel immediately.
+        duration_s ∈ [1, 60] → override all enabled heaters in zone to
+                                 power_pct for that duration.
+        Activating a boost implicitly cancels any active standby (boost
+        is the operator's "ignore the standby, preheat now" intent).
+        """
+        if duration_s < 0 or duration_s > 60:
+            raise ValueError("duration_s must be 0..60")
+        if power_pct < 1 or power_pct > 100:
+            raise ValueError("power_pct must be 1..100")
+        if duration_s == 0:
+            self._boost.pop(zone_id, None)
+            return {
+                "zone_id":         zone_id,
+                "boost_active":    False,
+                "boost_until":     None,
+                "boost_power_pct": None,
+                "seconds_remaining": 0,
+            }
+        # boost supersedes standby
+        self._standby.pop(zone_id, None)
+        until = datetime.now(timezone.utc) + timedelta(seconds=duration_s)
+        self._boost[zone_id] = {
+            "until":     until,
+            "power_pct": int(power_pct),
+        }
+        logger.info(
+            f"HeaterController boost: zone={zone_id} until={until.isoformat()} "
+            f"power={power_pct}% duration={duration_s}s"
+        )
+        return {
+            "zone_id":         zone_id,
+            "boost_active":    True,
+            "boost_until":     until.isoformat(),
+            "boost_power_pct": int(power_pct),
+            "seconds_remaining": duration_s,
+        }
+
+    def get_boost_state(self, zone_id: int) -> Dict:
+        """Returns current boost state; auto-cleans expired entries."""
+        info = self._boost.get(zone_id)
+        if info is None:
+            return {
+                "zone_id":          zone_id,
+                "boost_active":     False,
+                "boost_until":      None,
+                "boost_power_pct":  None,
+                "seconds_remaining": 0,
+            }
+        now = datetime.now(timezone.utc)
+        if info["until"] <= now:
+            self._boost.pop(zone_id, None)
+            return {
+                "zone_id":          zone_id,
+                "boost_active":     False,
+                "boost_until":      None,
+                "boost_power_pct":  None,
+                "seconds_remaining": 0,
+            }
+        return {
+            "zone_id":          zone_id,
+            "boost_active":     True,
+            "boost_until":      info["until"].isoformat(),
+            "boost_power_pct":  int(info["power_pct"]),
+            "seconds_remaining": int((info["until"] - now).total_seconds()),
+        }
+
+    def _boost_active_for_heater(self, h: Heater) -> Optional[int]:
+        """If zone h.zone_id has an active boost, returns the override pct;
+        else None. Auto-cleans expired entries. Pure helper — never mutates
+        heater state.
+        """
+        info = self._boost.get(h.zone_id)
+        if info is None:
+            return None
+        if info["until"] <= datetime.now(timezone.utc):
+            self._boost.pop(h.zone_id, None)
+            return None
+        return int(info["power_pct"])
+
+    async def _force_boost_publish(self, zone_id: int) -> None:
+        """Push the boost power to ESP32 immediately, without waiting for
+        the next telemetry-driven tick (which can be up to 5s away). Also
+        updates each heater's last_power_pct so the 4s keepalive loop
+        doesn't snap back to the pre-boost PID value.
+        """
+        info = self._boost.get(zone_id)
+        if info is None:
+            return
+        now = datetime.now(timezone.utc)
+        boost_pct = int(info["power_pct"])
+        # Group by device so we publish one MQTT message per ESP32
+        by_device: Dict[str, List[Heater]] = {}
+        for h in self.heaters.values():
+            if h.zone_id != zone_id or not h.enabled:
+                continue
+            by_device.setdefault(h.device_code, []).append(h)
+        for code, hs in by_device.items():
+            channels = {f"ch{h.channel}": boost_pct for h in hs}
+            avg = int(sum(channels.values()) / max(len(channels), 1))
+            max_sp = max(
+                (h.pid.setpoint for h in hs if h.pid),
+                default=DEFAULT_SETPOINT_C,
+            )
+            payload_out = {
+                **channels,
+                "power":    avg,
+                "setpoint": round(max_sp, 2),
+                "ts":       now.isoformat(),
+                "boost":    True,
+            }
+            payload_out["cmd_id"] = cmd_ack_tracker.register_send(
+                device_code=code, channel=0,
+                zone_id=zone_id, heater_id=None,
+                power_pct=avg, setpoint_c=max_sp,
+                pid_input_c=None, source='boost',
+            )
+            topic = f"cfarm/brooder-{code}/power"
+            try:
+                mqtt_client.publish(topic, payload_out, qos=1)
+            except Exception as e:
+                logger.debug(f"HeaterController boost publish {code} failed: {e}")
+            # Mirror last_power_pct so keepalive doesn't snap back; record
+            # audit row so the operator sees source='boost' in the timeline.
+            # v1.5.5: also mark _was_boosting so the next tick detects the
+            # boost→PID transition and snaps (no slew ramp-down).
+            for h in hs:
+                h.last_power_pct = boost_pct
+                h.last_published_at = now
+                h._was_boosting = True
+                h._was_standby = False
+                h._was_manifest = False
+                try:
+                    await _record_power_change(
+                        zone_id=h.zone_id, heater_id=h.id,
+                        device_code=h.device_code, channel=h.channel,
+                        power_pct=boost_pct,
+                        setpoint_c=h.pid.setpoint if h.pid else None,
+                        pid_input_c=None,
+                        source='boost',
+                        note='one-shot preheat boost',
+                    )
+                    h.last_power_pct_recorded = boost_pct
+                except Exception as e:
+                    logger.debug(f"boost audit insert failed: {e}")
+
+    # ─── persistent low-power standby (chờ gà) ────────────────
+    # Mirror of boost without auto-expiry. Default power 10% keeps the
+    # heater-zone warm enough to prevent equipment freeze / condensation
+    # but well below the brooding setpoint. Priority: boost > standby >
+    # PID — when both standby and boost are set, boost wins; activating
+    # one implicitly cancels the other.
+
+    async def activate_standby(self, zone_id: int, enabled: bool,
+                               power_pct: int) -> Dict:
+        """Set or clear a zone-level standby.
+
+        enabled=True  → override all enabled heaters in zone to power_pct
+                        until cancelled or boost takes over.
+        enabled=False → cancel standby; PID resumes on next tick.
+        """
+        if power_pct < 1 or power_pct > 100:
+            raise ValueError("power_pct must be 1..100")
+        if not enabled:
+            was_active = self._standby.pop(zone_id, None) is not None
+            if was_active:
+                logger.info(f"HeaterController standby: zone={zone_id} cancelled")
+            return {
+                "zone_id":            zone_id,
+                "standby_active":     False,
+                "since":              None,
+                "standby_power_pct":  None,
+            }
+        # standby supersedes boost (mutual exclusion)
+        self._boost.pop(zone_id, None)
+        now = datetime.now(timezone.utc)
+        self._standby[zone_id] = {
+            "since":     now,
+            "power_pct": int(power_pct),
+        }
+        logger.info(
+            f"HeaterController standby: zone={zone_id} power={power_pct}% "
+            f"(cancelled any active boost)"
+        )
+        return {
+            "zone_id":            zone_id,
+            "standby_active":     True,
+            "since":              now.isoformat(),
+            "standby_power_pct":  int(power_pct),
+        }
+
+    def get_standby_state(self, zone_id: int) -> Dict:
+        info = self._standby.get(zone_id)
+        if info is None:
+            return {
+                "zone_id":            zone_id,
+                "standby_active":     False,
+                "since":              None,
+                "standby_power_pct":  None,
+            }
+        return {
+            "zone_id":            zone_id,
+            "standby_active":     True,
+            "since":              info["since"].isoformat(),
+            "standby_power_pct":  int(info["power_pct"]),
+        }
+
+    def _standby_active_for_heater(self, h: Heater) -> Optional[int]:
+        """If zone h.zone_id has an active standby, returns the override pct;
+        else None. Pure helper — never mutates heater state.
+        """
+        info = self._standby.get(h.zone_id)
+        if info is None:
+            return None
+        return int(info["power_pct"])
+
+    # ── MANIFEST ─────────────────────────────────────────────────────
+    #
+    # Unlike boost and standby, activating MANIFEST does NOT cancel
+    # anything and no other mode cancels it. The chain is
+    #     boost > standby > MANIFEST > PLUS TIME
+    # so boost and standby still win while they run, and MANIFEST resumes
+    # on the tick after they release — with its state synced, so the
+    # handover is not a snap.
+
+    async def activate_manifest(self, zone_id: int, enabled: bool,
+                                p_star_pct: Optional[float] = None,
+                                *, updated_by: str = "operator") -> Dict:
+        """Enable or disable MANIFEST for a zone.
+
+        Enabling requires an anchor. If the caller supplies `p_star_pct`,
+        that becomes the anchor (source='manual'). Otherwise the existing
+        DB row is used, and if there is none this raises ValueError — the
+        API turns that into a 400 with the reason spelled out. Running
+        without a known balance point is exactly the failure MANIFEST was
+        built to remove, so it is not a state the mode is allowed to enter.
+
+        Disabling leaves the anchor row in place; re-enabling picks it back
+        up rather than making the operator re-enter a number.
+        """
+        if not enabled:
+            self._manifest.pop(zone_id, None)
+            logger.info("MANIFEST disabled for zone %s", zone_id)
+            return await self.get_manifest_state(zone_id)
+
+        from src.iot import manifest_estimator as me
+
+        setpoint = await me.zone_setpoint(zone_id)
+        if p_star_pct is not None:
+            p_star_pct = float(p_star_pct)
+            if not (0.0 <= p_star_pct <= 100.0):
+                raise ValueError("p_star_pct phải nằm trong khoảng 0-100")
+            await me.set_anchor_manual(
+                zone_id, p_star_pct, setpoint, by=updated_by,
+                notes="đặt tay khi bật chế độ",
+            )
+        else:
+            anchor = await me.get_anchor(zone_id)
+            if anchor is None:
+                raise ValueError(
+                    "Zone chưa có điểm công suất cân bằng (P*). "
+                    "Hãy nhập P* khi bật chế độ, hoặc đặt trước trong tab "
+                    "MANIFEST — không có P* thì không bật được."
+                )
+            p_star_pct = float(anchor["p_star_pct"])
+            # An anchor carried over from a different setpoint is a prior,
+            # not a measurement. Say so in the notes rather than silently
+            # controlling on it.
+            if await me.is_stale(anchor, setpoint):
+                logger.warning(
+                    "MANIFEST: zone %s anchor was set at %s°C but the zone is "
+                    "now at %s°C — P* is temperature-dependent, treat this "
+                    "value as a starting point, not a measurement",
+                    zone_id, anchor.get("setpoint_at_anchor"), setpoint,
+                )
+
+        self._manifest[zone_id] = {
+            "since":       datetime.now(timezone.utc),
+            "p_star_pct":  p_star_pct,
+        }
+        logger.info("MANIFEST enabled for zone %s at P*=%.1f%% by %s",
+                    zone_id, p_star_pct, updated_by)
+        return await self.get_manifest_state(zone_id)
+
+    async def get_manifest_state(self, zone_id: int) -> Dict:
+        """Full MANIFEST state for the zone: mode, anchor, and what the
+        observer currently sees.
+
+        `observed` is the temperature rate the observer last measured. It
+        replaces the estimator's regression output, which read ~27 points
+        high on zone 49 and drove the zone 1 °C above setpoint. The rate is
+        the evidence behind the anchor rather than a rival number for it:
+        ~0 °C/min means the anchor is holding, a persistent climb means it
+        is too low and the observer is walking it up.
+        """
+        from src.iot import manifest_estimator as me
+
+        info = self._manifest.get(zone_id)
+        anchor = await me.get_anchor(zone_id)
+        setpoint = await me.zone_setpoint(zone_id)
+        stale = await me.is_stale(anchor, setpoint)
+        observed = None
+        if anchor is not None:
+            rate = anchor.get("d_rate_c_min")
+            if rate is not None:
+                observed = {
+                    "rate_c_min":  float(rate),
+                    "measured_at": anchor["measured_at"],
+                    "holding":     abs(float(rate)) < 0.02,
+                }
+        return {
+            "zone_id":          zone_id,
+            "manifest_active":  info is not None,
+            "since":            info["since"].isoformat() if info else None,
+            "p_star_pct":       float(anchor["p_star_pct"]) if anchor else None,
+            "source":           anchor["source"] if anchor else None,
+            "setpoint_at_anchor": anchor.get("setpoint_at_anchor") if anchor else None,
+            "current_setpoint_c": setpoint,
+            "stale_setpoint":   stale,
+            "observed":         observed,
+            "observer_owned":   bool(anchor) and anchor["source"] != "manual",
+            "updated_at":       anchor.get("updated_at") if anchor else None,
+            "notes":            anchor.get("notes") if anchor else None,
+            "ambient":          self.ambient_state(),
+        }
+
+    def _manifest_active_for_heater(self, h: Heater) -> Optional[float]:
+        """If zone h.zone_id has MANIFEST on, returns the anchor pct plus
+        the ambient bias; else None. Pure helper — never mutates heater
+        state.
+
+        The anchor and the bias are kept apart by `_manifest_anchor_for_
+        heater` because they answer different questions. This one answers
+        "what does the controller dispatch from", which includes the
+        feedforward; the other answers "what did the operator set", which
+        does not. Mixing them is how an audit row ends up quoting a number
+        the operator never chose and cannot recognise.
+        """
+        info = self._manifest.get(h.zone_id)
+        if info is None:
+            return None
+        return float(info["p_star_pct"]) + self._ambient_bias_pct()
+
+    def _manifest_anchor_for_heater(self, h: Heater) -> Optional[float]:
+        """The anchor alone, with no ambient bias — the number the operator
+        actually set. Used for audit notes so the timeline never quotes a
+        feedforward-corrected value as though it were the anchor.
+        """
+        info = self._manifest.get(h.zone_id)
+        if info is None:
+            return None
+        return float(info["p_star_pct"])
+
+    def set_ambient(self, ambient: Optional[Dict]) -> None:
+        """Publish the latest outdoor reading to the control loop.
+
+        `None` is a normal value, not an error: the EV node may be dead,
+        missing, or not yet installed. It means "no correction", which is
+        the safe direction — the zone simply runs on its anchor alone.
+        """
+        self._ambient = ambient
+
+    def _ambient_bias_pct(self) -> float:
+        """Percent to add to every anchor this tick, or 0.0.
+
+        Synchronous and database-free on purpose — it is called once per
+        heater on the 4 s tick, and the 7-day reference average lives in
+        the dict published by `set_ambient` rather than being queried
+        here. The reference itself is only computed when the gain is
+        non-zero; with the shipped gain of 0.0 the whole term collapses to
+        zero before it looks at anything, and `P*_eff == P*_anchor`.
+        """
+        from src.iot.ambient_feedforward import compute_bias
+
+        gain = float(_manifest_tuning().get("amb_gain_pct_per_c", 0.0))
+        if not gain:
+            return 0.0
+        a = self._ambient
+        if not a:
+            return 0.0
+        return compute_bias(
+            a.get("temperature_c"), a.get("t_ref_c"), gain,
+        )
+
+    def ambient_state(self) -> Dict:
+        """What the feedforward currently sees, for the UI. Carries the
+        ambient reading even when the gain is 0, because the whole point
+        of the disabled state is that the operator can watch what it would
+        be acting on before switching it on.
+        """
+        a = self._ambient or {}
+        return {
+            "t_ambient_c":  a.get("temperature_c"),
+            "stale":        bool(a.get("stale")),
+            "age_seconds":  a.get("age_seconds"),
+            "gain":         float(_manifest_tuning().get("amb_gain_pct_per_c", 0.0)),
+            "offset_pct":   self._ambient_bias_pct(),
+        }
+
+    async def restore_manifest_from_db(self) -> None:
+        """Re-arm MANIFEST for every zone that has an anchor, after restart.
+
+        The anchor itself is durable — it is tuned over days and lives in
+        `brooder_zone_anchor`. The flag saying "this zone is on MANIFEST"
+        was not, so a server restart silently dropped every zone to PLUS
+        TIME. That was deliberate at the time: the toggle was restored by
+        nothing, and re-enabling silently would mean a restart could change
+        dispatch without anyone asking.
+
+        It is no longer a risk, and the reason is that P* is now a stored,
+        operator-owned number rather than a fitted one. Restoring reproduces
+        exactly what the operator configured before the restart; it cannot
+        invent a control decision.
+
+        `since` comes from the anchor's `updated_at`, NOT from now(). The
+        field is shown in the UI as when the mode was turned on, and
+        stamping it with the restart time would tell the operator the zone
+        was enabled a moment ago when it has been holding for a week. That
+        is why this does not simply call `activate_manifest()` — that
+        function sets `since = now()` by construction, which is right when
+        an operator presses the button and wrong here.
+        """
+        if not db.pool:
+            return
+        rows = await db.fetch(
+            "SELECT zone_id, p_star_pct, updated_at "
+            "FROM brooder_zone_anchor ORDER BY zone_id"
+        )
+        for r in rows:
+            zid = int(r["zone_id"])
+            since = r["updated_at"]
+            if not isinstance(since, datetime):
+                since = datetime.now(timezone.utc)
+            elif since.tzinfo is None:
+                since = since.replace(tzinfo=timezone.utc)
+            self._manifest[zid] = {
+                "since": since,
+                "p_star_pct": float(r["p_star_pct"]),
+            }
+            logger.info("MANIFEST restored for zone %s at P*=%.1f%% "
+                        "(since %s)", zid, float(r["p_star_pct"]),
+                        since.isoformat())
+        if rows:
+            logger.info("MANIFEST restored for %d zone(s) from "
+                        "brooder_zone_anchor", len(rows))
+
+    def manifest_active_for_zone(self, zone_id: int) -> bool:
+        """Whether MANIFEST is currently on for a zone.
+
+        Used by the observer, which tunes the anchor only while MANIFEST
+        actually owns the zone — otherwise it would walk a number that
+        nothing is acting on, chasing a temperature that the anchor is not
+        responsible for.
+        """
+        return zone_id in self._manifest
+
+    def set_manifest_anchor(self, zone_id: int, p_star_pct: float) -> None:
+        """Push a newly tuned anchor into the live controller state.
+
+        Without this the observer tunes the row in brooder_zone_anchor, the UI
+        shows the number moving, and the control loop keeps dispatching the
+        value captured when MANIFEST was switched on — forever. The anchor is
+        read per call from `_manifest_active_for_heater`, which reads this
+        dict, so a row edit alone is invisible to the loop.
+        """
+        info = self._manifest.get(zone_id)
+        if info is None:
+            return
+        old = info.get("p_star_pct")
+        info["p_star_pct"] = float(p_star_pct)
+        if old is not None and abs(float(old) - float(p_star_pct)) > 1e-9:
+            logger.info("MANIFEST zone %s: anchor %.1f%% -> %.1f%% (observer)",
+                        zone_id, float(old), float(p_star_pct))
+
+    async def _force_standby_publish(self, zone_id: int) -> None:
+        """Push the standby power to ESP32 immediately. Also updates each
+        heater's last_power_pct so the 4s keepalive loop doesn't snap back
+        to the pre-standby PID value.
+        """
+        info = self._standby.get(zone_id)
+        if info is None:
+            return
+        now = datetime.now(timezone.utc)
+        standby_pct = int(info["power_pct"])
+        by_device: Dict[str, List[Heater]] = {}
+        for h in self.heaters.values():
+            if h.zone_id != zone_id or not h.enabled:
+                continue
+            by_device.setdefault(h.device_code, []).append(h)
+        for code, hs in by_device.items():
+            channels = {f"ch{h.channel}": standby_pct for h in hs}
+            avg = int(sum(channels.values()) / max(len(channels), 1))
+            max_sp = max(
+                (h.pid.setpoint for h in hs if h.pid),
+                default=DEFAULT_SETPOINT_C,
+            )
+            payload_out = {
+                **channels,
+                "power":    avg,
+                "setpoint": round(max_sp, 2),
+                "ts":       now.isoformat(),
+                "standby":  True,
+            }
+            payload_out["cmd_id"] = cmd_ack_tracker.register_send(
+                device_code=code, channel=0,
+                zone_id=zone_id, heater_id=None,
+                power_pct=avg, setpoint_c=max_sp,
+                pid_input_c=None, source='standby',
+            )
+            topic = f"cfarm/brooder-{code}/power"
+            try:
+                mqtt_client.publish(topic, payload_out, qos=1)
+            except Exception as e:
+                logger.debug(f"HeaterController standby publish {code} failed: {e}")
+            for h in hs:
+                h.last_power_pct = standby_pct
+                h.last_published_at = now
+                # v1.5.5: mark so the next tick detects standby→PID transition
+                # and snaps (no slew ramp-up from standby_pct to PID target).
+                h._was_standby = True
+                h._was_boosting = False
+                h._was_manifest = False
+                try:
+                    await _record_power_change(
+                        zone_id=h.zone_id, heater_id=h.id,
+                        device_code=h.device_code, channel=h.channel,
+                        power_pct=standby_pct,
+                        setpoint_c=h.pid.setpoint if h.pid else None,
+                        pid_input_c=None,
+                        source='standby',
+                        note='chờ gà - low-power standby',
+                    )
+                    h.last_power_pct_recorded = standby_pct
+                except Exception as e:
+                    logger.debug(f"standby audit insert failed: {e}")
+
+    # ── PLUS TIME — always on (2026-09-30) ──────────────────────────
+    # Operator decision: PLUS TIME (IncrementalInverterController) is the
+    # ONLY temperature controller for zone heaters. The positional PID that
+    # used to be the default was removed from _tick_device_heaters — it saw-
+    # toothed ±23%/tick because of PID_MIN_STEP_PCT=23, which on zone 49
+    # drove 6%↔29% every 5s and never settled.
+    #
+    # Boost (preheat) and standby (chờ gà) remain as overrides on top of it.
+    #
+    # activate_plus_time() is kept as a no-op for API compatibility: the
+    # detail page still POSTs the toggle, and the old endpoint is referenced
+    # from static/js/api.js. It now just reports the fixed always-on state.
+    async def activate_plus_time(self, zone_id: int, enabled: bool) -> Dict:
+        """No-op retained for API compatibility.
+
+        `enabled` is ignored. PLUS TIME is always active for zone heaters, so
+        there is nothing to toggle and no state that a server restart can
+        lose. Returns the fixed state so existing callers keep working.
+        """
+        if not enabled:
+            logger.info(
+                f"HeaterController plus_time: zone={zone_id} disable request "
+                f"ignored — PLUS TIME is the default controller (2026-09-30)"
+            )
+        t = _plus_time_tuning()
+        return {
+            "zone_id":        zone_id,
+            "plus_time_active": True,
+            "since":          None,
+            "note":           "PLUS TIME is always on; boost and chờ gà override it",
+            "tuning": {
+                "kp": t["kp"], "ki": t["ki"], "kd": t["kd"],
+                "t_band_c": t["t_band_c"], "t_over_c": t["t_over_c"],
+                "descent_scale": t["descent_scale"],
+            },
+        }
+
+    def get_plus_time_state(self, zone_id: int) -> Dict:
+        t = _plus_time_tuning()
+        return {
+            "zone_id":        zone_id,
+            "plus_time_active": True,
+            "since":          None,
+            "note":           "PLUS TIME is always on; boost and chờ gà override it",
+            "tuning": {
+                "kp": t["kp"], "ki": t["ki"], "kd": t["kd"],
+                "t_band_c": t["t_band_c"], "t_over_c": t["t_over_c"],
+                "descent_scale": t["descent_scale"],
+            },
+        }
+
+    def _plus_time_active_for_heater(self, h: Heater) -> bool:
+        """Always True — PLUS TIME owns every non-override tick. Kept as a
+        method so call sites read clearly and so a future per-zone opt-out
+        has an obvious home. Pure helper, never mutates heater state.
+        """
+        return True
 
     async def _sweep_test_assignments(self) -> None:
         """Mirror BrooderController._sweep_test_assignments — auto-expire

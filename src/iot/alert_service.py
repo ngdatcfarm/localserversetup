@@ -32,9 +32,136 @@ class AlertService:
         while self._running:
             try:
                 await self._check_alerts()
+                # State-driven sub-sensor alerts run on the same cadence.
+                # No alert_rules row needed — the rule is encoded here
+                # because the heart of it is "BAD for > 1h" which
+                # depends on the timestamp transitions managed by
+                # _store_heartbeat in mqtt_listener.
+                await self._check_sub_sensor_degradation()
             except Exception as e:
                 logger.error(f"Alert check error: {e}")
             await asyncio.sleep(30)
+
+    async def _check_sub_sensor_degradation(self):
+        """Alert when a dual_sht40 sub-sensor has been BAD for > 1 hour.
+
+        Distinct from `_check_alerts` (which is threshold-based and reads
+        sensor_data / alert_rules). This one reads the persisted health
+        columns written by mqtt_listener._store_heartbeat (migration 075).
+
+        Rule (per sub-sensor a/b):
+          - state='BAD' AND bad_since <= NOW() - 1h  → alert once per 6h
+          - state='DEGRADED' is intentionally NOT alerted here — devices.js
+            shows it as a yellow badge, and DEV is not dangerous yet.
+
+        Cooldown: reuses the `alerts` table — re-queries for the most
+        recent `sub_sensor_X_bad` alert on this device. No new cooldown
+        store needed; survives server restarts.
+        """
+        if not db.pool:
+            return
+
+        # Only flag BAD sub-sensors that have been bad for > 1h.
+        # bad_since is set on transition INTO BAD (mqtt_listener CASE)
+        # and cleared on transition OUT, so an old timestamp means a
+        # sustained outage — exactly what we want to be alerted on.
+        one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+        cooldown = timedelta(hours=6)
+
+        rows = await db.fetch(
+            """SELECT d.id, d.device_code, d.name, d.barn_id,
+                      d.sub_sensor_a_state, d.sub_sensor_a_bad_since, d.sub_sensor_a_fails,
+                      d.sub_sensor_b_state, d.sub_sensor_b_bad_since, d.sub_sensor_b_fails,
+                      dt.code AS type_code
+                 FROM devices d
+                 JOIN device_types dt ON dt.id = d.device_type_id
+                WHERE dt.code = 'dual_sht40'
+                  AND (
+                      (d.sub_sensor_a_state = 'BAD'
+                       AND d.sub_sensor_a_bad_since IS NOT NULL
+                       AND d.sub_sensor_a_bad_since <= $1)
+                      OR
+                      (d.sub_sensor_b_state = 'BAD'
+                       AND d.sub_sensor_b_bad_since IS NOT NULL
+                       AND d.sub_sensor_b_bad_since <= $1)
+                  )""",
+            one_hour_ago,
+        )
+
+        for r in rows:
+            for sub in ("a", "b"):
+                state = r[f"sub_sensor_{sub}_state"]
+                since = r[f"sub_sensor_{sub}_bad_since"]
+                fails = r[f"sub_sensor_{sub}_fails"] or 0
+                if state != "BAD" or since is None:
+                    continue
+
+                # Cooldown — most-recent alert for THIS (device, sub).
+                # Sensor_type 'sub_sensor_a_bad' / 'sub_sensor_b_bad' is
+                # unique to this rule so we don't collide with
+                # user-created alert_rules.
+                recent = await db.fetchval(
+                    """SELECT 1 FROM alerts
+                        WHERE device_id = $1
+                          AND sensor_type = $2
+                          AND created_at > NOW() - $3::interval
+                        LIMIT 1""",
+                    r["id"], f"sub_sensor_{sub}_bad", cooldown,
+                )
+                if recent:
+                    continue
+
+                if since.tzinfo is None:
+                    since = since.replace(tzinfo=timezone.utc)
+                duration_h = (datetime.now(timezone.utc) - since).total_seconds() / 3600
+
+                await self._create_sub_sensor_alert(r, sub, fails, duration_h)
+
+    async def _create_sub_sensor_alert(self, device, sub: str, fails: int, duration_h: float):
+        """Insert a state-driven alert + notify via cf_relay (Telegram).
+
+        We deliberately don't reuse `_create_alert`: that helper requires
+        an `alert_rule_id` (FK), and this is a rule-less state check.
+        The `alerts` row is purely for the audit/cooldown trail.
+        """
+        device_label = device["name"] or device["device_code"]
+        message = (
+            f"⚠️ Sub-sensor {sub.upper()} trên device '{device_label}' "
+            f"({device['device_code']}) đã BAD {duration_h:.1f}h "
+            f"({fails} lần fail liên tiếp). Kiểm tra I²C wiring và "
+            f"vật lý sub-sensor."
+        )
+
+        # alert_rule_id NULL = state-driven (no matching alert_rules row).
+        # threshold=10 = the firmware's BAD threshold (informational only).
+        async with db.transaction() as conn:
+            await conn.execute(
+                """INSERT INTO alerts
+                (alert_rule_id, device_id, barn_id, sensor_type, value, threshold,
+                 direction, severity, message)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)""",
+                None, device["id"], device["barn_id"],
+                f"sub_sensor_{sub}_bad",
+                int(fails), 10,
+                "above", "warning", message,
+            )
+
+        logger.warning(f"SUB-SENSOR ALERT: {message}")
+
+        # Fire-and-forget notification via Cloudflare Worker (Telegram).
+        # Same pattern as `_create_alert`: try/except so a relay outage
+        # doesn't block the alert loop.
+        try:
+            from src.iot.cf_relay import cf_relay
+            await cf_relay.relay(
+                alert_type="SUB_SENSOR_BAD",
+                title="⚠️ Sub-sensor xuống cấp",
+                body=message,
+                severity="warning",
+                url=f"/devices/{device['id']}",
+            )
+        except Exception as e:
+            logger.debug(f"CfRelay skipped: {e}")
 
     async def _check_alerts(self):
         """Evaluate all alert rules against latest sensor data."""

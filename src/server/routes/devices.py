@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from typing import Optional
 
 from src.iot.device_service import device_service
+from src.iot.mqtt_listener import mqtt_listener
 from src.sync.sync_service import sync_service
 from src.server.auth import require_auth
 
@@ -108,6 +109,11 @@ async def create_device(req: DeviceCreateRequest):
     result = await device_service.create(req.model_dump())
     if not result["ok"]:
         raise HTTPException(status_code=400, detail=result["message"])
+    # A new EV-Sensor must be routable on its very first reading.
+    await mqtt_listener.refresh_ev_topic_cache()
+    # Same for a lighting brain — its lux and dispatch ack ride a
+    # different ingest branch than an ordinary sensor.
+    await mqtt_listener.refresh_dimmer_topic_cache()
     # Sync to cloud for remote device control
     if sync_service.config.get("cloud_url"):
         asyncio.create_task(sync_service.sync_barns_and_devices())
@@ -174,6 +180,12 @@ async def update_device(device_id: int, req: DeviceUpdateRequest):
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
     result = await device_service.update(device_id, req.model_dump(exclude_none=True))
+    # Type or mqtt_topic may have just changed (e.g. sensor → EV-Sensor,
+    # or an ordinary sensor retyped to dimmer_brain). This is the most
+    # likely moment for a device to enter one of the special ingest
+    # branches, so neither cache may go stale here.
+    await mqtt_listener.refresh_ev_topic_cache()
+    await mqtt_listener.refresh_dimmer_topic_cache()
     # Sync to cloud for remote device control
     if sync_service.config.get("cloud_url"):
         asyncio.create_task(sync_service.sync_barns_and_devices())

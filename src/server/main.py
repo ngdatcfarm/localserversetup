@@ -2,6 +2,9 @@
 
 import asyncio
 import logging
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -16,6 +19,7 @@ from src.server.routes.iot import router as iot_router
 from src.server.routes.snapshots import router as snapshots_router
 from src.server.routes.devices import router as devices_router
 from src.server.routes.sensors import router as sensors_router
+from src.server.routes.ev_sensors import router as ev_sensors_router
 from src.server.routes.automation import router as automation_router
 from src.server.routes.firmware import router as firmware_router
 from src.server.routes.farm import router as farm_router
@@ -47,7 +51,7 @@ from src.iot.weight_notification_service import weight_notification_service
 from src.iot.ai_logic_service import ai_logic_service
 from src.iot.inverter_service import inverter_service
 from src.iot.cf_relay import cf_relay
-from src.iot.brooder_service import brooder_controller, zone_controller
+from src.iot.brooder_service import brooder_controller, zone_controller, heater_controller
 from src.server.routes.ml import router as ml_router
 from src.server.routes.ai_logic import router as ai_logic_router
 from src.server.routes.ml_dataset import router as ml_dataset_router
@@ -63,6 +67,7 @@ from src.server.routes.terminal import router as terminal_router
 from src.server.routes.inverter import router as inverter_router
 from src.server.routes.brooder import router as brooder_router
 from src.server.routes.brooder_profiles import router as brooder_profiles_router
+from src.server.routes.dimmer import router as dimmer_router
 from src.server.routes.security import router as security_router
 from src.server.routes.relay_bind import router as relay_bind_router
 from src.security.security_service import security_service, set_main_event_loop
@@ -81,6 +86,14 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 config_service = ConfigService(str(BASE_DIR / "config" / "cameras.yaml"))
 
+# Daily rotating ERROR-only log file (logs/errors_YYYY-MM-DD.log).
+# Attached after BASE_DIR is defined so the path is computed from the
+# project root rather than the current working directory.
+from src.utils.error_log import attach_daily_error_log
+LOG_DIR = BASE_DIR / "logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+attach_daily_error_log(logging.getLogger(), LOG_DIR)
+
 app = FastAPI(
     title="CFarm Local Server",
     description="Local-first IoT hub for camera, sensor, and device management",
@@ -90,6 +103,16 @@ app = FastAPI(
 # Background task handle
 _offline_check_task = None
 _snapshot_task = None
+_manifest_estimator_task = None
+_ambient_feed_task = None
+_dimmer_task = None
+
+#: How often the outdoor EV-Sensor is polled and published to the MANIFEST
+#: feedforward. Deliberately far slower than the 4 s heater tick — the
+#: quantity being tracked is weather, not a setpoint, and polling the
+#: database from inside the control loop would be the only way to make it
+#: faster, which is not a trade worth making.
+AMBIENT_POLL_S = 120
 
 
 async def _offline_check_loop():
@@ -109,10 +132,114 @@ async def _offline_check_loop():
             logger.error(f"Offline check error: {e}")
 
 
+def _check_no_peer_src_server_main() -> None:
+    """Layer 5 of the 5-layer single-instance guard (2026-09-26).
+
+    Refuse to start if any OTHER process is already running this app
+    module. Without this, a developer running `python -m uvicorn
+    src.server.main:app --port 8002` while guardian.py's uvicorn is
+    still alive produces TWO MQTT subscribers → twin rows in
+    brooder_power_history, oscillating heater commands.
+
+    Detection: query WMIC for any process whose CommandLine contains
+    'src.server.main' AND whose PID is not ours. If found, exit hard —
+    the cost of running dupes is data corruption, far worse than the
+    inconvenience of an explicit SystemExit.
+
+    Allow override via CFARM_ALLOW_MULTI_INSTANCE=1 (dev escape hatch).
+    """
+    if os.environ.get("CFARM_ALLOW_MULTI_INSTANCE", "").strip() in ("1", "true", "yes"):
+        logger.warning(
+            "CFARM_ALLOW_MULTI_INSTANCE=1 set — skipping src.server.main "
+            "peer-check. DO NOT use this in production."
+        )
+        return
+
+    my_pid = os.getpid()
+    try:
+        # WMIC: find all python processes whose command line references
+        # src.server.main. We deliberately do NOT filter by exe name —
+        # both `python` and `pythonw` are valid launchers.
+        result = subprocess.run(
+            [
+                "wmic", "process", "where",
+                "CommandLine like '%src.server.main%'",
+                "get", "ProcessId,Name,CommandLine", "/FORMAT:LIST",
+            ],
+            capture_output=True, text=True, timeout=10,
+            # CREATE_NO_WINDOW so Windows doesn't flash a console when
+            # this runs from a developer terminal. Mirrors the pattern
+            # used in guardian.py / guardian_watchdog.py.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+        # WMIC missing or hung — fail OPEN (allow startup). A misconfigured
+        # WMIC shouldn't take down the whole stack; the other 4 layers
+        # still protect against the duplicate-MQTT-subscriber failure
+        # mode. Log loudly so the operator notices.
+        logger.warning(
+            "src.server.main peer-check: WMIC unavailable (%s) — "
+            "allowing startup. Other single-instance layers still apply.",
+            type(e).__name__,
+        )
+        return
+    except Exception as e:
+        logger.warning("src.server.main peer-check error: %s — allowing startup", e)
+        return
+
+    peers = []
+    pid_block = ""
+    cmd_block = ""
+    name_block = ""
+    for line in result.stdout.splitlines():
+        line = line.rstrip()
+        key, _, value = line.partition("=")
+        if key == "ProcessId":
+            pid_block = value.strip()
+        elif key == "Name":
+            name_block = value.strip()
+        elif key == "CommandLine":
+            cmd_block = value.strip()
+            # End of one process block — evaluate.
+            if pid_block and pid_block.isdigit():
+                pid = int(pid_block)
+                if pid != my_pid:
+                    peers.append((pid, name_block, cmd_block))
+            pid_block = ""
+            cmd_block = ""
+            name_block = ""
+
+    if peers:
+        peer_desc = "; ".join(
+            f"PID={pid} name={name} cmd={cmd[:120]}..."
+            for pid, name, cmd in peers[:5]
+        )
+        logger.critical(
+            "STARTUP REFUSED: %d other src.server.main process(es) already "
+            "running (%s). The cost of duplicates is data corruption "
+            "(twin rows in brooder_power_history + oscillating heater "
+            "commands). Refusing to start. Stop the peer process(es) "
+            "first, or set CFARM_ALLOW_MULTI_INSTANCE=1 for a dev "
+            "override.",
+            len(peers), peer_desc,
+        )
+        # Hard exit — data corruption is worse than the inconvenience of
+        # a refused startup. SystemExit is caught by uvicorn and surfaces
+        # cleanly in supervisor logs.
+        raise SystemExit(2)
+
+
 @app.on_event("startup")
 async def startup_event():
     """Startup: connect DB, MQTT, then start cameras."""
     global _offline_check_task
+
+    # Layer 5: refuse startup if a peer src.server.main process is alive.
+    # Must run BEFORE we touch DB / MQTT / cameras — by the time MQTT
+    # connects, the broker has already delivered every telemetry to the
+    # peer and our handlers will write twin rows.
+    _check_no_peer_src_server_main()
+
     config = config_service.load_config()
 
     # 1. Connect to TimescaleDB (retry up to 60 times, 5s apart — DB in Docker may need ~2min)
@@ -133,21 +260,142 @@ async def startup_event():
     if db.pool is None:
         logger.error("DB connection failed after 60 attempts — app running WITHOUT database")
 
+    # 1b. Load PLUS TIME tuning weights from DB (hot-reloadable singleton,
+    #     migration 095). Must come BEFORE brooder_controller.start() so the
+    #     first compute_power_plus_time call sees the operator-approved values
+    #     instead of falling back to module defaults.
+    try:
+        from src.iot.brooder_service import load_plus_time_tuning_from_db
+        await load_plus_time_tuning_from_db()
+    except Exception as e:
+        logger.error("PLUS TIME tuning load failed (using module defaults): %s", e)
+
+    # 1c. Load MANIFEST tuning weights from DB (singleton, migration 100).
+    #     Same ordering constraint as PLUS TIME above — the first
+    #     compute_power_manifest call must see the operator's values, not
+    #     module defaults.
+    try:
+        from src.iot.brooder_service import load_manifest_tuning_from_db
+        await load_manifest_tuning_from_db()
+    except Exception as e:
+        logger.error("MANIFEST tuning load failed (using module defaults): %s", e)
+
     # 2. Connect to local MQTT broker
     mqtt_config = config.get("mqtt", {})
     if mqtt_config:
         mqtt_client.configure(mqtt_config)
     else:
         mqtt_client.configure_local_default()
+    # Capture the running event loop BEFORE connect() so MQTT sync callbacks
+    # can schedule coroutines on it via mqtt_client.schedule_coroutine().
+    # Without this, BrooderController._tick_pid / _tick_zone_pid (which are
+    # scheduled via asyncio.create_task inside sync _on_telemetry handlers
+    # invoked by paho-mqtt's IO thread) silently fail with "no running
+    # event loop" and the PID never runs.
+    mqtt_client.set_main_loop(asyncio.get_running_loop())
     mqtt_client.connect()
 
     # 3. Start MQTT listener (processes ESP32 messages → DB)
     mqtt_listener.start()
     mqtt_listener.start_queue_processor()
+    # Outdoor EV-Sensor topics must be known before the first reading
+    # arrives, otherwise the opening packets fall into the `sensor_data`
+    # write path. Refreshed again on every device create/edit.
+    await mqtt_listener.refresh_ev_topic_cache()
+    # Lighting brains route their /sensor payload to a separate ingest
+    # branch (_store_dimmer_reading), so their topics need the same
+    # treatment. Refreshed again on every device create/edit.
+    await mqtt_listener.refresh_dimmer_topic_cache()
 
     # 4. Start background services
     _offline_check_task = asyncio.create_task(_offline_check_loop())
     logger.info("Device offline detection started (every 60s)")
+
+    # 4z. MANIFEST anchor observer (every 5 min).
+    #     Walks each zone's anchor toward its real balance point using
+    #     observed temperature error — the operator's hand-trimming loop,
+    #     closed. It replaces the offline estimator that ran here until
+    #     2026-10-01: that one regressed dT/dt over recorded history and
+    #     reported 79% for zone 49, where the operator's own trimming found
+    #     ~52%, and 79% drove the zone to 33.4 °C against a 32.4 setpoint.
+    #     The regression's slope averaged day with night and PLUS TIME with
+    #     MANIFEST, so it described no real operating regime.
+    #
+    #     It writes only brooder_zone_anchor, never a manual anchor, and
+    #     only while MANIFEST actually owns the zone. It never touches
+    #     heater output directly — the control law does that.
+    global _manifest_estimator_task
+    from src.iot.brooder_service import _manifest_tuning
+    from src.iot.manifest_observer import observer_loop
+    _manifest_estimator_task = asyncio.create_task(
+        observer_loop(_manifest_tuning)
+    )
+    logger.info("MANIFEST estimator started (every 5 min, anchor only)")
+
+    # 4z-1. Outdoor ambient feed (every 2 min). Feeds the MANIFEST
+    #      anchor's feedforward bias — and, right now, nothing else,
+    #      because amb_gain_pct_per_c ships at 0.0. The pipe exists so
+    #      brooder_ambient_log can accumulate 2-4 weeks of matched-hour
+    #      evidence for deciding whether the gain is ever worth turning
+    #      on; the old `P* = 393.2 - 11.7*T_ambient` coefficient was fit
+    #      on 44 points that were one daily curve repeated three times
+    #      and is rejected (see src/iot/ambient_feedforward.py).
+    #
+    #      Kept out of the 4 s control tick on purpose. The bias is a
+    #      plain synchronous add inside a non-awaitable per-heater read,
+    #      so the only way to feed it from the tick would be to await a DB
+    #      query there — putting database latency in the control path for a
+    #      number that changes on the scale of the weather. 120 s is far
+    #      finer than the process it measures.
+    async def ambient_loop():
+        from src.iot.ev_sensor_service import ev_sensor_service
+        from src.iot.brooder_service import _manifest_tuning
+        while True:
+            try:
+                await asyncio.sleep(AMBIENT_POLL_S)
+                a = await ev_sensor_service.get_current_ambient()
+                if a is None:
+                    # A dead or absent EV node is normal, not an error.
+                    # Publishing None means "no correction", which is the
+                    # safe direction: zones run on their anchor alone.
+                    heater_controller.set_ambient(None)
+                    continue
+                # The 7-day reference is only worth its query once the
+                # gain is non-zero. At the shipped 0.0 the bias collapses
+                # to zero before it looks at t_ref, so asking the database
+                # for a 7-day average every 2 minutes would be pure waste.
+                gain = float(_manifest_tuning().get("amb_gain_pct_per_c", 0.0))
+                if gain:
+                    a["t_ref_c"] = await ev_sensor_service.get_ambient_reference()
+                heater_controller.set_ambient(a)
+            except asyncio.CancelledError:
+                logger.info("Ambient feed loop stopped")
+                raise
+            except Exception as e:
+                logger.warning("Ambient feed cycle failed: %s", e)
+
+    global _ambient_feed_task
+    _ambient_feed_task = asyncio.create_task(ambient_loop())
+    logger.info("Ambient feed started (every %ds, gain=%s)", AMBIENT_POLL_S,
+                _manifest_tuning().get("amb_gain_pct_per_c", 0.0))
+
+    # 4y. Lighting dispatch (every 15s).
+    #     Without this, dimmer_schedules is a table the UI renders and
+    #     nothing obeys — the schedule had no reader at all until now.
+    #     The server computes the target percentage; the ESP32 brain only
+    #     writes a duty cycle, so a dead loop leaves barns at whatever
+    #     brightness they were last left at, which nobody notices until
+    #     they walk in.
+    global _dimmer_task
+    try:
+        from src.iot.dimmer_service import dimmer_loop
+        _dimmer_task = asyncio.create_task(dimmer_loop())
+        logger.info("Dimmer dispatch scheduler started")
+    except Exception as e:
+        # Do NOT take the app down. Lighting is not life support; the rest
+        # of the server must stay up to serve the page that shows an
+        # operator that dispatch is not running.
+        logger.error("Dimmer dispatch failed to start: %s", e)
 
     # 4a. Start cycle_daily_snapshots scheduler (daily 00:30 VN + backfill on startup).
     #     Replaces the old "manual CLI only" workflow that left snapshot table empty
@@ -233,6 +481,52 @@ async def startup_event():
         await zone_controller.start()
     except Exception as e:
         logger.error("Zone controller start failed: %s", e)
+
+    # 5b-4. Start HeaterController (Phase C — heater-first PID refactor
+    #        2026-09-21). Each heater runs its own PID with its own setpoint
+    #        (manual override OR zone profile OR cycle day-age default).
+    #        Multiple sensors assigned per heater via brooder_zone_sensors.heater_id
+    #        form a weighted-avg PID input. Replaces zone-level PID logic.
+    #        Must come AFTER zone_controller.start() so member_nodes are
+    #        populated for Tier-2 fallback.
+    try:
+        await heater_controller.start()
+    except Exception as e:
+        logger.error("Heater controller start failed: %s", e)
+
+    # 5b-4a. Re-arm MANIFEST from brooder_zone_anchor (2026-10-02).
+    #         The anchor is durable and operator-owned, so a restart
+    #         should not silently drop every zone back to PLUS TIME. Must
+    #         come AFTER heater_controller.start() (which clears/reloads
+    #         state) and after the tuning load, since the restored anchor
+    #         is dispatched through the tuning-weighted controller.
+    try:
+        await heater_controller.restore_manifest_from_db()
+    except Exception as e:
+        logger.error("MANIFEST restore failed (zones fall back to PLUS TIME): %s", e)
+
+    # 5b-4b. Fix B (2026-09-28): bind ZoneController's z.heaters[*] to
+    #         HeaterController's self.heaters[*] so they're the single
+    #         source of truth. Subsequent _load_zones / _load_heaters
+    #         reloads re-call _adopt_heater_refs() internally to keep
+    #         the binding in sync (Lifecycle Sync §8.2).
+    try:
+        zone_controller._adopt_heater_refs()
+    except Exception as e:
+        logger.error("Heater ref adopt failed: %s", e)
+
+    # 5b-5. Start CmdAckTracker (Phase 1 of end-to-end cmd_id + cmd_ack
+    #        plan, 2026-09-27). Owns the in-flight cmd_id tracker, the
+    #        1Hz sweep loop that marks MISSING_ACK after 5s, and the
+    #        cfarm/+/cmd_ack subscriber. Must come AFTER all 3 controllers
+    #        because they call cmd_ack_tracker.register_send() on every
+    #        /power publish. Sweep loop is best-effort — if it fails the
+    #        controllers still publish normally.
+    try:
+        from src.iot.brooder_service import cmd_ack_tracker
+        cmd_ack_tracker.start()
+    except Exception as e:
+        logger.error("CmdAckTracker start failed: %s", e)
 
     # 5c. Configure + start security service (motion + YOLO person detection).
     #     MUST come BEFORE camera frame-callback registration so the worker is
@@ -330,9 +624,15 @@ async def startup_event():
 @app.on_event("shutdown")
 async def shutdown_event():
     """Shutdown: stop all services cleanly."""
-    global _offline_check_task, _snapshot_task
+    global _offline_check_task, _snapshot_task, _dimmer_task
     if _offline_check_task:
         _offline_check_task.cancel()
+    if _dimmer_task:
+        _dimmer_task.cancel()
+        try:
+            await _dimmer_task
+        except asyncio.CancelledError:
+            pass
     if _snapshot_task:
         _snapshot_task.cancel()
         try:
@@ -361,6 +661,10 @@ async def shutdown_event():
         await zone_controller.stop()
     except Exception as e:
         logger.warning("Zone controller stop error: %s", e)
+    try:
+        await heater_controller.stop()
+    except Exception as e:
+        logger.warning("Heater controller stop error: %s", e)
     recording_service.stop_all()
     for camera_id in list(camera_manager.get_all_cameras().keys()):
         camera_manager.stop_camera(camera_id)
@@ -452,6 +756,7 @@ app.include_router(recording_router)
 app.include_router(iot_router)
 app.include_router(devices_router)
 app.include_router(sensors_router)
+app.include_router(ev_sensors_router)
 app.include_router(automation_router)
 app.include_router(firmware_router)
 app.include_router(farm_router)
@@ -477,6 +782,7 @@ app.include_router(terminal_router)
 app.include_router(inverter_router)
 app.include_router(brooder_router)
 app.include_router(brooder_profiles_router)
+app.include_router(dimmer_router)
 app.include_router(security_router)
 app.include_router(relay_bind_router)
 

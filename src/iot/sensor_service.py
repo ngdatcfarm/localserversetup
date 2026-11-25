@@ -174,5 +174,81 @@ class SensorService:
         )
         return [dict(r) for r in rows]
 
+    async def export_barn_data(
+        self,
+        barn_id: str,
+        since: datetime,
+        until: datetime,
+        bucket: str = "30 minutes",
+        raw: bool = False,
+    ) -> dict:
+        """Build a CSV-ready dataset for one barn between [since, until].
+
+        Returns:
+          {
+            "device_name": str,            # primary device for the barn
+            "rows": list[dict],             # one row per bucket OR per raw reading
+            "since": datetime, "until": datetime, "bucket": str, "raw": bool,
+          }
+
+        Columns in aggregated mode:
+          timestamp_VN, temp_avg, temp_min, temp_max, hum_avg, hum_min, hum_max, samples
+        Columns in raw mode:
+          timestamp_VN, sensor_type, value, unit, device_name
+
+        For aggregated mode we use PostgreSQL FILTER to split temp/humidity
+        aggregates per bucket in a single scan (one pass over the chunk).
+        """
+        device_row = await db.fetchrow(
+            "SELECT d.name FROM devices d "
+            "JOIN device_types dt ON d.device_type_id = dt.id "
+            "WHERE d.barn_id = $1 AND dt.code = 'sensor' "
+            "ORDER BY d.id LIMIT 1",
+            barn_id,
+        )
+        device_name = device_row["name"] if device_row else barn_id
+
+        if raw:
+            # Raw mode: one row per MQTT reading. No aggregation. Useful for
+            # post-hoc analysis (spikes, dropouts). Files can be large — caller
+            # should cap with `until - since` ≤ a few days.
+            rows = await db.fetch(
+                """SELECT time, sensor_type, value, unit
+                     FROM sensor_data
+                    WHERE barn_id = $1
+                      AND sensor_type IN ('temperature', 'humidity')
+                      AND time >= $2 AND time <= $3
+                    ORDER BY time""",
+                barn_id, since, until,
+            )
+        else:
+            # Aggregated mode: temp + hum split per bucket via FILTER.
+            rows = await db.fetch(
+                f"""SELECT time_bucket('{bucket}', time) AS bucket,
+                           AVG(value) FILTER (WHERE sensor_type = 'temperature')::float AS temp_avg,
+                           MIN(value) FILTER (WHERE sensor_type = 'temperature')::float AS temp_min,
+                           MAX(value) FILTER (WHERE sensor_type = 'temperature')::float AS temp_max,
+                           AVG(value) FILTER (WHERE sensor_type = 'humidity')::float    AS hum_avg,
+                           MIN(value) FILTER (WHERE sensor_type = 'humidity')::float    AS hum_min,
+                           MAX(value) FILTER (WHERE sensor_type = 'humidity')::float    AS hum_max,
+                           COUNT(*) AS samples
+                      FROM sensor_data
+                     WHERE barn_id = $1
+                       AND sensor_type IN ('temperature', 'humidity')
+                       AND time >= $2 AND time <= $3
+                     GROUP BY bucket
+                     ORDER BY bucket""",
+                barn_id, since, until,
+            )
+
+        return {
+            "device_name": device_name,
+            "rows": [dict(r) for r in rows],
+            "since": since,
+            "until": until,
+            "bucket": bucket,
+            "raw": raw,
+        }
+
 
 sensor_service = SensorService()

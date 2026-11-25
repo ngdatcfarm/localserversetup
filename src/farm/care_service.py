@@ -167,7 +167,7 @@ class CareService:
         counts as canonical in queries — prevents free-text drift.
         """
         async with db.transaction() as conn:
-            row = await conn.fetchrow(
+            row = dict(await conn.fetchrow(
                 """INSERT INTO care_medications
                 (cycle_id, barn_id, med_date, med_type, product_id, quantity,
                  method, warehouse_id, purpose, notes, unit, custom_name, shift)
@@ -178,7 +178,7 @@ class CareService:
                 data.get("method"), data.get("warehouse_id"),
                 data.get("purpose"), data.get("notes"),
                 data.get("unit"), data.get("custom_name"), data.get("shift"),
-            )
+            ))
 
             # Save-time alias normalization (skip if product_id already set)
             custom_name = (data.get("custom_name") or "").strip()
@@ -290,7 +290,17 @@ class CareService:
                 else:
                     uniformity = 0
             else:
-                total_weight = data.get("total_weight", 0)
+                # Aggregate mode: the operator types a total in KILOGRAMS
+                # (the form says so), but everything this table stores is in
+                # GRAMS — `weight_g`, `total_weight_male/female`, and the
+                # samples branch above all of them. Storing the kg value
+                # verbatim put two different units in one column: an
+                # aggregate row read 45.5 while a sample row for the same
+                # 30 birds read 45500, and every consumer that divides by
+                # 1000 to show kg was then wrong by 1000x for sample rows.
+                # `avg_weight` is GENERATED as total_weight/sample_count,
+                # so it follows automatically.
+                total_weight = data.get("total_weight", 0) * 1000
                 sample_count = data.get("sample_count", 0)
                 min_weight = data.get("min_weight")
                 max_weight = data.get("max_weight")
@@ -315,10 +325,18 @@ class CareService:
             weight_id = row["id"]
 
             # Insert individual samples if provided
+            #
+            # `session_id`, not `weight_id`: migration 018 created the table
+            # and 020's `CREATE TABLE IF NOT EXISTS` was a no-op on top of it,
+            # so the column `weight_id` from 020's definition has never
+            # existed. Writing it raised UndefinedColumnError and — because
+            # this runs inside the transaction that also inserted the
+            # care_weights row — rolled the whole weighing session back,
+            # so nothing saved and the UI showed a bare 500.
             if samples:
                 for s in samples:
                     await conn.execute(
-                        """INSERT INTO weight_samples (weight_id, weight_g, gender)
+                        """INSERT INTO weight_samples (session_id, weight_g, gender)
                         VALUES ($1, $2, $3)""",
                         weight_id, s["weight_g"], s.get("gender"),
                     )
@@ -374,7 +392,7 @@ class CareService:
             w = dict(r)
             # Get individual samples if any
             samples = await db.fetch(
-                "SELECT * FROM weight_samples WHERE weight_id = $1 ORDER BY id", r["id"]
+                "SELECT * FROM weight_samples WHERE session_id = $1 ORDER BY id", r["id"]
             )
             w["samples"] = [dict(s) for s in samples]
             weights.append(w)
@@ -502,7 +520,7 @@ class CareService:
             return {"ok": False, "message": "Weight log not found"}
 
         async with db.transaction() as conn:
-            await conn.execute("DELETE FROM weight_samples WHERE weight_id = $1", weight_id)
+            await conn.execute("DELETE FROM weight_samples WHERE session_id = $1", weight_id)
             await conn.execute("DELETE FROM care_weights WHERE id = $1", weight_id)
         return {"ok": True, "message": "Weight log deleted"}
 

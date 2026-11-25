@@ -32,6 +32,20 @@ class MqttListener:
         # enough to stay ahead of the 180s staleness sweep.
         self._last_heartbeat_bump: dict[str, float] = {}
 
+        # Outdoor EV-Sensor topics (cfarm/{code}). These must NOT reach
+        # the `sensor_data` write path: EV devices have barn_id = NULL and
+        # live in their own tables (ev_sensor_data / ev_sensor_latest).
+        # Populated at startup and refreshed after any device create/edit
+        # so no restart is needed.
+        self._ev_topics: set[str] = set()
+
+        # Lighting-brain topics (cfarm/{code}). Same shape as _ev_topics and
+        # for the same reason: the ingest branch below needs a fast set
+        # membership test, and the authoritative source is device_types.
+        # Loaded at startup, refreshed on device create/edit, and seeded
+        # when a device is first auto-discovered by heartbeat.
+        self._dimmer_topics: set[str] = set()
+
     def start(self):
         """Register all MQTT topic handlers."""
         mqtt_client.subscribe("cfarm/+/heartbeat", self._handle_heartbeat)
@@ -292,8 +306,20 @@ class MqttListener:
                 # (status/sensor) look up device_id by mqtt_topic. Without
                 # this swap, the first status/sensor message after the fix
                 # would still hit the stale entry and miss the row.
-                self._device_cache[device_topic] = existing["id"]
+                #
+                # The entry must be the (id, type_code) TUPLE that every
+                # reader unpacks — `_store_sensor_data` does
+                # `device_id, _type_code = found`, and a bare int here
+                # raised ValueError inside the ingest queue worker.
+                type_code = await db.fetchval(
+                    """SELECT dt.code FROM devices d
+                         JOIN device_types dt ON dt.id = d.device_type_id
+                       WHERE d.id = $1""",
+                    existing["id"],
+                )
+                self._device_cache[device_topic] = (existing["id"], type_code)
                 self._device_cache.pop(old_topic, None)
+                self._seed_topic_cache(device_topic, type_code, existing["id"])
                 # Retry the heartbeat UPDATE — it should now match.
                 # Sub-sensor transition logic is best-effort on this retry
                 # (prev was fetched before the topic swap); the next 60s
@@ -335,7 +361,23 @@ class MqttListener:
                         "SELECT id FROM device_types WHERE code = $1 LIMIT 1",
                         key,
                     )
-                    device_type_id = row["id"] if row else 4  # mixed fallback
+                    if row:
+                        device_type_id = row["id"]
+                    else:
+                        # Falling back to 4 ('mixed') is SILENT — the device
+                        # goes online looking healthy with the wrong type.
+                        # For an EV-Sensor that means its outdoor readings
+                        # land in `sensor_data` with barn_id=NULL and
+                        # corrupt the sensor_hourly aggregate. A typo'd
+                        # device_type, or a missing migration (104 not run
+                        # yet), must be loud. See scripts/104_ev_sensor.sql.
+                        logger.warning(
+                            "Unknown device_type %r from %s — falling back to "
+                            "type 4 (mixed). If this is an EV-Sensor, run "
+                            "migration 104_ev_sensor.sql before deploying it.",
+                            key, device_topic,
+                        )
+                        device_type_id = 4
             else:
                 device_type_id = 4
 
@@ -365,7 +407,7 @@ class MqttListener:
                 # INSERT column order stays in lockstep with the UPDATE path
                 # and DeviceStateCounters. asdict() preserves field order.
                 ds = asdict(device_state)
-                await db.execute(
+                new_id = await db.fetchval(
                     """INSERT INTO devices (device_code, name, device_type_id, barn_id, mqtt_topic, is_online,
                         last_heartbeat_at, first_heartbeat_at, wifi_rssi, ip_address, uptime_seconds, free_heap_bytes,
                         firmware_version,
@@ -387,7 +429,8 @@ class MqttListener:
                             $25, $26, $27,
                             $28, $29,
                             $30, $31,
-                            $6, $6)""",
+                            $6, $6)
+                    RETURNING id""",
                     device_code, device_name, device_type_id, barn_id, device_topic,
                     now, wifi_rssi, ip_address, uptime, free_heap, firmware,
                     sub_sensor_health_json, sub_present_bitmask,
@@ -403,6 +446,26 @@ class MqttListener:
                     ds["sensor_state"], ds["heap_min"],
                 )
                 logger.info(f"Auto-discovered new device via MQTT: {device_topic} ({device_code})")
+
+                # A device first seen via heartbeat was, by definition, not
+                # in the EV topic cache — it was built at startup or by an
+                # operator editing /devices. Without seeding it here, the
+                # very next /sensor packet takes the `sensor_data` path
+                # and the outdoor reading lands with barn_id=NULL. Seed
+                # both caches so the FIRST reading is routed correctly.
+                if isinstance(device_type, str) and device_type.lower() == "ev_sensor":
+                    self._ev_topics.add(device_topic)
+                    self._device_cache[device_topic] = (new_id, "ev_sensor")
+                    logger.info(
+                        f"MqttListener: auto-discovered EV-Sensor {device_topic} "
+                        f"(id={new_id}) — ingest routed to ev_sensor_data"
+                    )
+
+                # Same trap, same fix, for the lighting brain. A brain that
+                # first appears via heartbeat was by definition not in the
+                # startup cache, so without seeding, its very next /sensor
+                # packet takes the wrong ingest branch.
+                self._seed_topic_cache(device_topic, device_type, new_id)
             except Exception as e:
                 # Race condition - another request might have created it first.
                 # Most common cause: pre-created row has different mqtt_topic
@@ -755,13 +818,14 @@ class MqttListener:
         now = datetime.now(timezone.utc)
 
         # Get device_id from cache or DB
-        device_id = await self._get_device_id(device_topic)
-        if not device_id:
+        found = await self._get_device_id(device_topic)
+        if not found:
             logger.warning(f"Status: Unknown device {device_topic}, triggering auto-discovery")
             # Try to get device_id again after potential auto-creation from heartbeat
-            device_id = await self._get_device_id(device_topic)
-            if not device_id:
+            found = await self._get_device_id(device_topic)
+            if not found:
                 return
+        device_id = found[0]
 
         channel = payload.get("channel")
         state = payload.get("state")
@@ -836,13 +900,14 @@ class MqttListener:
             return
 
         now = datetime.now(timezone.utc)
-        device_id = await self._get_device_id(device_topic)
-        if not device_id:
+        found = await self._get_device_id(device_topic)
+        if not found:
             logger.warning(f"Sensor: Unknown device {device_topic}, triggering auto-discovery")
             # Trigger heartbeat check to auto-create device
-            device_id = await self._get_device_id(device_topic)
-            if not device_id:
+            found = await self._get_device_id(device_topic)
+            if not found:
                 return
+        device_id, _type_code = found
 
         # ── Heartbeat fallback ───────────────────────────────────────────
         # Some ESP32 firmwares ship telemetry more often than heartbeats
@@ -869,6 +934,30 @@ class MqttListener:
                 # Non-fatal — the next /heartbeat will repair this.
                 logger.debug(f"sensor-fallback heartbeat bump failed for "
                              f"{device_topic}: {e}")
+
+        # ── EV-Sensor branch ────────────────────────────────────────────
+        # Placed here on purpose:
+        #   AFTER the heartbeat fallback (above) so an EV node that stops
+        #     sending /heartbeat still keeps is_online honest;
+        #   BEFORE the barn_id lookup below, which is meaningless for EV
+        #     (barn_id is NULL by design) — saves one query per reading.
+        # Note `device_topic in self._ev_topics` rather than
+        # `type_code == 'ev_sensor'`: the set is the fast path, and it is
+        # populated by _get_device_id / refresh_ev_topic_cache, both of
+        # which read the same authoritative type_code.
+        if device_topic in self._ev_topics:
+            await self._store_ev_reading(device_id, payload, now)
+            return
+
+        # ── Lighting-brain branch ──────────────────────────────────────
+        # Same placement rationale as the EV branch above: after the
+        # heartbeat fallback so a brain that stopped sending /heartbeat
+        # still keeps is_online honest, before the barn_id lookup below
+        # (which this path does not need — _store_dimmer_reading fetches
+        # it itself, together with the rest of its writes).
+        if device_topic in self._dimmer_topics:
+            await self._store_dimmer_reading(device_topic, device_id, payload, now)
+            return
 
         # Get barn_id for this device
         barn_id = await db.fetchval(
@@ -921,7 +1010,7 @@ class MqttListener:
 
     async def _insert_sensor_reading(
         self, time, device_id, sensor_type, value, unit, barn_id, cycle_id,
-        sub_sensor: str = "a",
+        sub_sensor: str = "a", conn=None,
     ):
         """Insert a single sensor reading.
 
@@ -930,9 +1019,18 @@ class MqttListener:
                           would force re-partitioning. Whichever sub-sensor wrote
                           last is what's in the history.)
           - sensor_latest (snapshot; one row per (device_id, sensor_type, sub_sensor))
+
+        `conn` lets a caller that is already inside db.transaction() pass
+        its connection so both halves of the dual-write join that
+        transaction. Left as None, the two writes use independent pool
+        connections — which is fine for a plain reading, but for the
+        dimmer ingest it means sensor_data could commit while the
+        dispatch-ack half rolls back.
         """
+        run = conn.execute if conn is not None else db.execute
+
         # 1. Full time-series (no sub_sensor column on hypertable).
-        await db.execute(
+        await run(
             """INSERT INTO sensor_data (time, device_id, sensor_type, value, unit, barn_id, cycle_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7)""",
             time, device_id, sensor_type, float(value), unit, barn_id, cycle_id,
@@ -940,7 +1038,7 @@ class MqttListener:
 
         # 2. Snapshot — keep separate rows per sub_sensor so the join
         #    in brooder_service.py (`sl.sub_sensor = bzs.sub_sensor`) works.
-        await db.execute(
+        await run(
             """INSERT INTO sensor_latest (device_id, sensor_type, sub_sensor, value, unit, time, barn_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT (device_id, sensor_type, sub_sensor)
@@ -949,17 +1047,350 @@ class MqttListener:
             device_id, sensor_type, sub_sensor, float(value), unit, time, barn_id,
         )
 
-    async def _get_device_id(self, device_topic: str) -> int | None:
-        """Get device ID from topic, with cache."""
-        if device_topic in self._device_cache:
-            return self._device_cache[device_topic]
+    async def _store_dimmer_reading(
+        self, device_topic: str, device_id: int, payload: dict, now
+    ) -> None:
+        """Ingest one /sensor packet from a lighting brain.
 
-        device_id = await db.fetchval(
-            "SELECT id FROM devices WHERE mqtt_topic = $1", device_topic
+        Lux goes to the SHARED sensor tables as sensor_type='light',
+        unit='lux' — unlike EV-Sensor, a brain lives inside a barn and has
+        a real barn_id, so there is no aggregate to poison and the
+        /sensors page gets lux for free. (The EV tables exist because
+        barn_id was NULL there, not because sensors need a private home.)
+
+        `applied_pct` — what the device says its output actually is — is
+        recorded SEPARATELY from the server's `planned_pct`. Merging them
+        would recreate the "28 phút trước" bug: one number standing in
+        for two different claims about the world.
+
+        Everything below is one transaction. A sensor_data row that
+        commits while its dispatch-ack half rolls back leaves the UI
+        showing live lux next to a dispatch stuck at "chưa phản hồi"
+        forever, with no way to tell the two apart.
+
+        Anything rejected here is logged at WARNING, never DEBUG — see
+        the _store_ev_reading comment and the migration 088 precedent,
+        where a swallowed CHECK violation shipped with zero audit rows and
+        no visible error.
+        """
+        lux = payload.get("lux")
+        if not isinstance(lux, (int, float)) or isinstance(lux, bool) or lux < 0:
+            # BH1750 returns -1.0 on I2C failure, so a negative value is
+            # the sensor's own error sentinel, not a measurement. The same
+            # mistake made 58% of the EV-Sensor readings useless in v1.0.0.
+            #
+            # Only the LUX is rejected. This used to `return` and drop the
+            # whole packet, on the reasoning that the firmware re-sends seq
+            # every 60s so the ack would land on a later packet. That
+            # reasoning assumes the sensor eventually recovers, and with a
+            # permanently absent BH1750 there is no later packet: applied_
+            # pct stayed NULL forever and every dispatch read "chưa phản
+            # hồi" for a brain that was driving the lamp perfectly. The
+            # lux sensor is a sensor; applied_pct is the actuator, and one
+            # being dead must not blind the other.
+            logger.warning(
+                "Dimmer brain %s (id=%s): no usable 'lux' (%r) — lux not stored, "
+                "but applied_pct/seq in this packet ARE processed",
+                device_topic, device_id, lux,
+            )
+            lux = None
+
+        applied = payload.get("applied_pct")
+        if not isinstance(applied, (int, float)) or isinstance(applied, bool):
+            applied = None
+        else:
+            applied = int(applied)
+            if not (0 <= applied <= 100):
+                logger.warning(
+                    "Dimmer brain %s reported out-of-range applied_pct=%r, "
+                    "stored as NULL", device_topic, payload.get("applied_pct"),
+                )
+                applied = None
+
+        seq = payload.get("seq")
+        if not isinstance(seq, (int, float)) or isinstance(seq, bool):
+            seq = None
+        else:
+            seq = int(seq)
+
+        # Distinguish "the server told it 90%" from "it decided on 90% by
+        # itself because it lost the server". Without this the audit trail
+        # credits the server with a failsafe it never commanded.
+        failsafe = payload.get("failsafe")
+        source = {
+            "boot": "failsafe_boot",
+            "lost": "failsafe_lost",
+        }.get(str(failsafe or "").lower(), "command")
+
+        mode = payload.get("mode")
+        mode = mode if mode in ("open_loop", "closed_loop_lux") else "open_loop"
+
+        try:
+            async with db.transaction() as tx:
+                # Resolve BOTH the barn (for sensor_data) and the device
+                # code (the history table's key) in one lookup. The
+                # listener routes by mqtt_topic, but
+                # `dimmer_power_history.device_code` and
+                # `dimmer_zone_devices.device_code` are the devices
+                # table's code — keying on the topic would make this ack
+                # UPDATE miss every row the dispatcher wrote whenever the
+                # topic carries a prefix.
+                dev = await tx.fetchrow(
+                    "SELECT barn_id, device_code FROM devices WHERE id = $1",
+                    device_id,
+                )
+                barn_id = dev["barn_id"] if dev else None
+                device_code = (dev["device_code"] if dev else None) or device_topic
+                # Written inside the transaction, through the existing
+                # helper, so sensor_latest is maintained by the same
+                # path every other sensor type already uses. Skipped
+                # entirely when lux is unusable — a dead light sensor
+                # means no lux row, not a zero-lux row. `sensor_latest`
+                # keeps its last good value, which is what an operator
+                # needs to see (stale light reading) rather than a
+                # fabricated 0.
+                if lux is not None:
+                    await self._insert_sensor_reading(
+                        now, device_id, "light", float(lux), "lux",
+                        barn_id, None, "a", conn=tx,
+                    )
+
+                # Ack path first. If this seq matches an open dispatch row,
+                # closing THAT row is the whole story — writing a second
+                # row for the same command would double-count it in the
+                # timeline.
+                closed = False
+                if seq is not None and applied is not None:
+                    closed = await tx.fetchval(
+                        """UPDATE dimmer_power_history
+                              SET applied_pct = $1, ack_at = $2
+                            WHERE device_code = $3 AND seq = $4
+                              AND applied_pct IS NULL
+                        RETURNING TRUE""",
+                        applied, now, device_code, seq,
+                    ) is not None
+
+                if applied is not None and not closed:
+                    # No pending dispatch answered this — the device is
+                    # reporting on its own, which for open_loop means it is
+                    # running on failsafe, or simply echoing its last value.
+                    # planned_pct mirrors applied_pct here because there is
+                    # no server-side intent to record; zone_id stays NULL
+                    # for the same reason. `source` is what separates this
+                    # from a command the server actually issued.
+                    #
+                    # But ONLY when it is actually a change. The firmware
+                    # reports every 60s regardless, so inserting
+                    # unconditionally turned a device sitting still at its
+                    # failsafe percentage into 1440 identical audit rows a
+                    # day, and buried the one transition that mattered.
+                    # Same rule as the dispatcher: this table records
+                    # transitions, not samples. Compare against the last
+                    # row for this device — value AND source, so
+                    # failsafe_lost -> command at the same percentage is
+                    # still recorded.
+                    prev = await tx.fetchrow(
+                        """SELECT applied_pct, source
+                             FROM dimmer_power_history
+                            WHERE device_code = $1
+                            ORDER BY created_at DESC, id DESC
+                            LIMIT 1""",
+                        device_code,
+                    )
+                    unchanged = (
+                        prev is not None
+                        and prev["applied_pct"] == applied
+                        and prev["source"] == source
+                    )
+                    if unchanged:
+                        return
+
+                    await tx.execute(
+                        """INSERT INTO dimmer_power_history
+                               (zone_id, device_code, channel, planned_pct,
+                                applied_pct, mode, source, seq, ack_at, created_at)
+                           VALUES (NULL, $1, 0, $2, $2, $3, $4, $5, $6, $6)""",
+                        device_code, applied, mode, source, seq, now,
+                    )
+        except Exception as e:
+            logger.warning(
+                "Dimmer brain %s (id=%s): failed to store reading "
+                "(lux=%s applied_pct=%s seq=%s): %s",
+                device_topic, device_id, lux, applied, seq, e,
+            )
+
+    async def _store_ev_reading(self, device_id: int, payload: dict, now) -> None:
+        """Store an outdoor EV-Sensor reading into ev_sensor_* tables.
+
+        Deliberately NOT `sensor_data`: this device belongs to no barn, and
+        `sensor_data` is barn-scoped — writing barn_id=NULL rows there would
+        pollute the `sensor_hourly` aggregate and every un-filtered query.
+
+        `now` is the server receive time, not the payload's `timestamp`
+        field — that field is `millis()` (uptime), not epoch, in both the
+        mother-sensor and dual-SHT40 firmwares.
+
+        Both tables are written in one transaction: a row in the hypertable
+        without its `ev_sensor_latest` counterpart would leave the UI
+        showing a stale value forever.
+        """
+        temperature = payload.get("temperature")
+        if not isinstance(temperature, (int, float)) or isinstance(temperature, bool):
+            logger.warning(
+                "EV-Sensor device_id=%s dropped: no numeric 'temperature' in payload %r",
+                device_id, payload,
+            )
+            return
+
+        humidity = payload.get("humidity")
+        if not isinstance(humidity, (int, float)) or isinstance(humidity, bool):
+            humidity = None
+
+        rssi = payload.get("rssi")
+        if not isinstance(rssi, (int, float)) or isinstance(rssi, bool):
+            rssi = None
+        else:
+            rssi = int(rssi)
+
+        raw = json.dumps(payload)
+
+        try:
+            async with db.transaction() as tx:
+                await tx.execute(
+                    """INSERT INTO ev_sensor_data
+                           (time, device_id, temperature_c, humidity_c, rssi, raw)
+                       VALUES ($1, $2, $3, $4, $5, $6::jsonb)""",
+                    now, device_id, float(temperature),
+                    float(humidity) if humidity is not None else None,
+                    rssi, raw,
+                )
+                await tx.execute(
+                    """INSERT INTO ev_sensor_latest
+                           (device_id, time, temperature_c, humidity_c, rssi, raw, updated_at)
+                       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $2)
+                       ON CONFLICT (device_id) DO UPDATE
+                           SET time = EXCLUDED.time,
+                               temperature_c = EXCLUDED.temperature_c,
+                               humidity_c = EXCLUDED.humidity_c,
+                               rssi = EXCLUDED.rssi,
+                               raw = EXCLUDED.raw,
+                               updated_at = EXCLUDED.updated_at""",
+                    device_id, now, float(temperature),
+                    float(humidity) if humidity is not None else None,
+                    rssi, raw,
+                )
+        except Exception as e:
+            # WARNING, never DEBUG. A CHECK violation here (out-of-range
+            # temperature) means the device published garbage — the
+            # _record_power_change() precedent swallowed exactly this at
+            # DEBUG and migration 088 shipped with zero audit rows and no
+            # visible error. The operator has to see it.
+            logger.warning(
+                "EV-Sensor device_id=%s: failed to store reading "
+                "(temp=%s humidity=%s): %s",
+                device_id, temperature, humidity, e,
+            )
+
+    async def _get_device_id(self, device_topic: str) -> tuple[int, str | None] | None:
+        """Get (device_id, type_code) from topic, with cache.
+
+        The type_code rides along so the ingest path can route EV-Sensor
+        readings without a second query. `_ev_topics` is keyed by
+        device_topic, so the same cache hit serves both concerns —
+        steady state stays one lookup, zero queries.
+        """
+        cached = self._device_cache.get(device_topic)
+        if cached is not None:
+            return cached
+
+        row = await db.fetchrow(
+            """SELECT d.id, dt.code AS type_code
+                 FROM devices d
+                 LEFT JOIN device_types dt ON dt.id = d.device_type_id
+                WHERE d.mqtt_topic = $1""",
+            device_topic,
         )
-        if device_id:
-            self._device_cache[device_topic] = device_id
-        return device_id
+        if not row:
+            return None
+
+        entry = (row["id"], row["type_code"])
+        self._device_cache[device_topic] = entry
+        self._seed_topic_cache(device_topic, row["type_code"], row["id"])
+        return entry
+
+    # Type codes that get their own ingest branch in _store_sensor_data.
+    # Kept next to the helper rather than inline at each call site so a
+    # future type cannot be half-added: there is one list to extend.
+    _SPECIAL_INGEST_TYPES = {
+        "ev_sensor": "_ev_topics",
+        "dimmer_brain": "_dimmer_topics",
+    }
+
+    def _seed_topic_cache(self, device_topic: str, type_code, device_id: int) -> None:
+        """Add a newly-seen topic to whichever ingest-routing set it belongs to.
+
+        Called from the two places a device can appear without the startup
+        cache having known about it: heartbeat auto-discovery and the
+        auto-derive path for a pre-created row with a mistyped topic. Both
+        were sites that seeded only _ev_topics, so a dimmer brain first seen
+        through either one took the generic sensor_data branch and its lux
+        landed as an ordinary 'light' reading with no dispatch history.
+        """
+        if not isinstance(type_code, str):
+            return
+        attr = self._SPECIAL_INGEST_TYPES.get(type_code.lower())
+        if attr:
+            getattr(self, attr).add(device_topic)
+            if type_code.lower() == "dimmer_brain":
+                logger.info(
+                    "MqttListener: dimmer-brain topic %s (id=%s) — "
+                    "ingest routed to _store_dimmer_reading",
+                    device_topic, device_id,
+                )
+
+    async def refresh_dimmer_topic_cache(self) -> int:
+        """Reload the set of lighting-brain topics from the DB.
+
+        Mirrors refresh_ev_topic_cache — startup plus every device
+        create/edit, so registering a brain in /devices takes effect
+        without a restart. Called together with the EV refresh on purpose:
+        an operator changing a device's type in /devices must not leave
+        one of the two caches stale.
+        """
+        if not db.pool:
+            return 0
+        rows = await db.fetch(
+            """SELECT d.mqtt_topic
+                 FROM devices d
+                 JOIN device_types dt ON dt.id = d.device_type_id
+                WHERE dt.code = 'dimmer_brain' AND d.mqtt_topic IS NOT NULL"""
+        )
+        self._dimmer_topics = {r["mqtt_topic"] for r in rows}
+        logger.info(
+            "MqttListener: dimmer-brain topic cache loaded (%d topic(s))",
+            len(self._dimmer_topics),
+        )
+        return len(self._dimmer_topics)
+
+    async def refresh_ev_topic_cache(self) -> int:
+        """Reload the set of EV-Sensor topics from the DB.
+
+        Called at startup and after any device create/edit, so adding an
+        EV node in /devices takes effect without a server restart.
+        """
+        if not db.pool:
+            return 0
+        rows = await db.fetch(
+            """SELECT d.mqtt_topic
+                 FROM devices d
+                 JOIN device_types dt ON dt.id = d.device_type_id
+                WHERE dt.code = 'ev_sensor' AND d.mqtt_topic IS NOT NULL"""
+        )
+        self._ev_topics = {r["mqtt_topic"] for r in rows}
+        logger.info(
+            "MqttListener: EV-Sensor topic cache loaded (%d topic(s))", len(self._ev_topics)
+        )
+        return len(self._ev_topics)
 
 
 # Module-level singleton

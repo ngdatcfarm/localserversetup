@@ -30,8 +30,18 @@ Endpoints (all auth-required via require_auth):
     DELETE /api/brooder/zones/{id}/members/{code}   — detach ESP32
     POST   /api/brooder/zones/{id}/setpoint         — set/clear zone setpoint
     POST   /api/brooder/zones/{id}/fallback-delta   — update Tier-2 delta
+    POST   /api/brooder/zones/{id}/boost             — one-shot preheat boost (sấy trấu)
+    GET    /api/brooder/zones/{id}/boost             — current boost state (for countdown)
+    POST   /api/brooder/zones/{id}/plus-time         — toggle PLUS TIME mode (scaffolding)
+    GET    /api/brooder/zones/{id}/plus-time         — current PLUS TIME state
+    GET    /api/brooder/plus-time/tuning             — current 10 tuning weights
+    POST   /api/brooder/plus-time/tuning             — hot-reload tuning weights
     GET    /api/brooder/zones/{id}/setpoint-history — audit log
     GET    /api/brooder/zones/{id}/telemetry        — 24h zone telemetry
+
+    ZONE-SENSOR ↔ HEATER (Phase C):
+    GET    /api/brooder/zone-sensors/available      — candidate sensors for dropdown
+    POST   /api/brooder/zone-sensors/{id}/heater    — assign/detach sensor ↔ heater (heater_id=null → detach)
 
 The actual control loop (PID tick + MQTT publish) lives in
 `src.iot.brooder_service.{BrooderController, ZoneController}`.
@@ -41,12 +51,13 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from src.iot.brooder_service import (
     brooder_controller,
     zone_controller,
+    heater_controller,           # Phase C — live in-memory state for /heaters overlay
     calc_setpoint_for_day_age,
     build_setpoint_payload,
     _max_member_last_seen,
@@ -114,19 +125,81 @@ class SetpointSet(BaseModel):
 
 class ZoneSensorAdd(BaseModel):
     sensor_device_code: str = Field(..., min_length=1, max_length=64)
+    # 2026-09-27: see ZoneSensorAttach rationale — without this field the
+    # legacy /nodes/{code}/zone-sensors endpoint can't disambiguate dual
+    # SHT40 devices (sub_sensor silently defaulted to 'a').
+    sub_sensor: str = Field('a', pattern='^(a|b)$')
     weight: float = Field(1.0, ge=0.0, le=10.0)
     label: Optional[str] = Field(None, max_length=100)
+    # 2026-09-27: parallel to ZoneSensorAttach — default is_shared=TRUE
+    # for legacy /nodes/{code}/zone-sensors inserts when heater_id is
+    # NULL so HeaterController Tier-1 picks them up. Per-heater assign
+    # callers can still pass is_shared=False explicitly.
+    heater_id: Optional[int] = None
+    is_shared: Optional[bool] = None
+
+    @model_validator(mode="after")
+    def _default_is_shared(self):
+        if self.is_shared is None:
+            self.is_shared = self.heater_id is None
+        return self
 
 
 class ZoneSensorUpdate(BaseModel):
+    """Pydantic for /nodes/{code}/zone-sensors/{sensor_code} PUT (legacy)."""
     weight: Optional[float] = Field(None, ge=0.0, le=10.0)
     label: Optional[str] = Field(None, max_length=100)
+    # 2026-09-28: extended for zone-pool default — see ZoneSensorPatch for
+    # the auto-flip rule. Both models must stay in sync because both
+    # legacy + zone endpoints update the same `brooder_zone_sensors` table.
+    heater_id: Optional[int] = Field(
+        None,
+        description="Reassign to heater (per-heater) or null (zone-pool).",
+    )
+    is_shared: Optional[bool] = Field(
+        None,
+        description="Override is_shared. None=auto-flip from new heater_id.",
+    )
+
+    @model_validator(mode="after")
+    def _check_pool_invariant(self):
+        if self.heater_id is None and self.is_shared is False:
+            raise ValueError(
+                "Cannot set is_shared=FALSE with heater_id=null — zone-pool "
+                "sensors must be is_shared=TRUE so HeaterController Tier-1 "
+                "query matches them."
+            )
+        if self.heater_id is not None and self.is_shared is True:
+            raise ValueError(
+                "Cannot set is_shared=TRUE with heater_id=" + str(self.heater_id)
+                + " — per-heater sensors are per-heater only."
+            )
+        return self
 
 
 class FallbackDeltaSet(BaseModel):
     fallback_delta_c: float = Field(
         ..., ge=-5.0, le=5.0,
         description="Tier-2 offset for local SHT40 (°C). Positive raises PID setpoint."
+    )
+
+
+class BoostRequest(BaseModel):
+    """One-shot preheat boost request. duration_s==0 cancels an active
+    boost immediately (power_pct is ignored in that case).
+
+    Bounded to ≤60s by design — beyond that the operator should raise
+    setpoint instead. ESP32 firmware's built-in 60s no-/power failsafe
+    (FAILSAFE_POWER_PCT=40) is the worst-case backstop if the server
+    crashes mid-boost.
+    """
+    duration_s: int = Field(
+        60, ge=0, le=60,
+        description="Boost duration in seconds. 0 = cancel immediately.",
+    )
+    power_pct: int = Field(
+        95, ge=0, le=100,
+        description="Override power % applied to every enabled heater in the zone.",
     )
 
 
@@ -594,6 +667,9 @@ async def list_zone_sensors(code: str):
                 bzs.id,
                 bzs.brooder_device_code,
                 bzs.sensor_device_code,
+                bzs.sub_sensor,
+                bzs.heater_id,
+                bzs.is_shared,
                 bzs.weight,
                 bzs.label,
                 bzs.created_at,
@@ -609,6 +685,11 @@ async def list_zone_sensors(code: str):
             LEFT JOIN sensor_latest sl
                    ON sl.device_id = d.id
                   AND sl.sensor_type = 'temperature'
+                  -- v1.4.2 (server bug 7): IS NOT DISTINCT FROM so a
+                  -- bzs row with sub_sensor IS NULL still matches the
+                  -- sensor_latest row whose sub_sensor IS NULL. Without
+                  -- this we'd miss shared zone-level sensors (no sub tag).
+                  AND sl.sub_sensor IS NOT DISTINCT FROM bzs.sub_sensor
             WHERE bzs.brooder_device_code = $1
             ORDER BY bzs.id
             """,
@@ -679,15 +760,19 @@ async def add_zone_sensor(code: str, req: ZoneSensorAdd):
         row = await db.fetchrow(
             """
             INSERT INTO brooder_zone_sensors
-                (brooder_device_code, sensor_device_code, weight, label)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (brooder_device_code, sensor_device_code) DO UPDATE
-              SET weight     = EXCLUDED.weight,
-                  label      = EXCLUDED.label,
-                  updated_at = NOW()
+                (brooder_device_code, sensor_device_code, sub_sensor,
+                 weight, label, heater_id, is_shared)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            -- 2026-09-27: legacy constraint (brooder_device_code,
+            -- sensor_device_code) was dropped in script 072. Current
+            -- unique constraint is (zone_id, sensor_device_code,
+            -- sub_sensor) — NULLs treated distinct, so legacy rows with
+            -- zone_id=NULL don't conflict with each other and we just
+            -- let the DB raise on the rare hard duplicate.
             RETURNING *
             """,
-            code, req.sensor_device_code, req.weight, req.label,
+            code, req.sensor_device_code, req.sub_sensor, req.weight, req.label,
+            req.heater_id, req.is_shared,
         )
     except Exception as e:
         logger.error(f"brooder add_zone_sensor {code}/{req.sensor_device_code}: {e}")
@@ -704,7 +789,16 @@ async def add_zone_sensor(code: str, req: ZoneSensorAdd):
 
 @router.put("/nodes/{code}/zone-sensors/{sensor_code}")
 async def update_zone_sensor(code: str, sensor_code: str, req: ZoneSensorUpdate):
-    """Update weight and/or label of an attached sensor."""
+    """Update weight / label / heater_id / is_shared of an attached sensor.
+
+    2026-09-28: extended with heater_id + is_shared auto-flip rule.
+    The Pydantic validator on ZoneSensorUpdate already rejects explicit
+    conflicts (heater_id=null + is_shared=FALSE). Here we apply the
+    auto-flip when heater_id is set but is_shared was left None:
+
+        heater_id=<int> → is_shared=FALSE  (per-heater)
+        heater_id=null  → is_shared=TRUE   (zone-pool)
+    """
     sets, vals = [], []
     if req.weight is not None:
         sets.append(f"weight = ${len(vals)+1}")
@@ -712,6 +806,20 @@ async def update_zone_sensor(code: str, sensor_code: str, req: ZoneSensorUpdate)
     if req.label is not None:
         sets.append(f"label = ${len(vals)+1}")
         vals.append(req.label)
+    # heater_id: explicit None (operator explicitly detached) is honored.
+    # model_fields_set distinguishes "unset" from "null".
+    if "heater_id" in req.model_fields_set:
+        eff_is_shared = req.is_shared
+        if eff_is_shared is None:
+            eff_is_shared = (req.heater_id is None)
+        sets.append(f"heater_id = ${len(vals)+1}")
+        vals.append(req.heater_id)
+        sets.append(f"is_shared = ${len(vals)+1}")
+        vals.append(eff_is_shared)
+    elif req.is_shared is not None:
+        # Only is_shared set, no heater_id — apply explicit override.
+        sets.append(f"is_shared = ${len(vals)+1}")
+        vals.append(req.is_shared)
     if not sets:
         raise HTTPException(status_code=400, detail="No fields to update")
 
@@ -738,16 +846,44 @@ async def update_zone_sensor(code: str, sensor_code: str, req: ZoneSensorUpdate)
 
 
 @router.delete("/nodes/{code}/zone-sensors/{sensor_code}")
-async def remove_zone_sensor(code: str, sensor_code: str):
-    """Detach a sensor from this brooder."""
-    try:
-        result = await db.execute(
-            """
-            DELETE FROM brooder_zone_sensors
-            WHERE brooder_device_code = $1 AND sensor_device_code = $2
-            """,
-            code, sensor_code,
+async def remove_zone_sensor(code: str, sensor_code: str,
+                             sub_sensor: Optional[str] = Query(
+                                 None,
+                                 description=(
+                                     "Sub-sensor tag ('a' | 'b'). Same fix as "
+                                     "/zones/{id}/sensors/{code} — without it, "
+                                     "the legacy endpoint also mass-deletes."
+                                 ),
+                             )):
+    """Detach a sensor from this brooder (legacy endpoint).
+
+    2026-09-27: added sub_sensor query param (same fix as the zone endpoint).
+    Legacy callers without sub_sensor still work but log a WARN.
+    """
+    if sub_sensor is None:
+        logger.warning(
+            f"DELETE /nodes/{code}/zone-sensors/{sensor_code} called WITHOUT "
+            f"sub_sensor — will delete ALL subs. Update caller."
         )
+    try:
+        if sub_sensor is not None:
+            result = await db.execute(
+                """
+                DELETE FROM brooder_zone_sensors
+                WHERE brooder_device_code = $1
+                  AND sensor_device_code = $2
+                  AND sub_sensor IS NOT DISTINCT FROM $3
+                """,
+                code, sensor_code, sub_sensor,
+            )
+        else:
+            result = await db.execute(
+                """
+                DELETE FROM brooder_zone_sensors
+                WHERE brooder_device_code = $1 AND sensor_device_code = $2
+                """,
+                code, sensor_code,
+            )
     except Exception as e:
         logger.error(f"brooder remove_zone_sensor {code}/{sensor_code}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -759,7 +895,13 @@ async def remove_zone_sensor(code: str, sensor_code: str):
             status_code=404,
             detail=f"No zone-sensor link {code} → {sensor_code}",
         )
-    return {"ok": True, "brooder": code, "sensor": sensor_code}
+    return {
+        "ok": True,
+        "brooder": code,
+        "sensor": sensor_code,
+        "sub_sensor": sub_sensor,
+        "deleted": deleted,
+    }
 
 
 @router.get("/zone-sensors/available")
@@ -770,6 +912,10 @@ async def list_available_sensors(barn_id: Optional[str] = None,
     Filters to devices that have temperature readings in sensor_latest
     and excludes brooder devices (avoids self-reference). Optionally
     narrowed by barn_id (recommended) and free-text search.
+
+    History: 2026-09-27 the SQL body was accidentally orphaned when
+    Phase C code was inserted between the conditions setup and the
+    query — function ended up returning None. Restored here.
     """
     conditions = [
         "sl.sensor_type = 'temperature'",
@@ -785,7 +931,6 @@ async def list_available_sensors(barn_id: Optional[str] = None,
             f" OR d.name ILIKE ${len(params)+1})"
         )
         params.append(f"%{q}%")
-
     where = " AND ".join(conditions)
     try:
         rows = await db.fetch(
@@ -816,6 +961,241 @@ async def list_available_sensors(barn_id: Optional[str] = None,
             d["last_time"] = d["last_time"].isoformat()
         out.append(d)
     return {"sensors": out, "count": len(out)}
+
+
+class ZoneSensorHeaterAssign(BaseModel):
+    """Pydantic for POST /zone-sensors/{id}/heater (Phase C).
+
+    Frontend (api.js:assignSensorToHeater → brooder-detail.js:1311) sends
+    `heater_id` as either an int (assign) or null/"" (detach → zone-only).
+
+    Validation:
+      - Optional[int] = None accepts both JSON `null` and missing key.
+      - Frontend `""` (empty string from "— zone only —" dropdown) is
+        converted to None in a pre-validator so Pydantic doesn't 422.
+    """
+    heater_id: Optional[int] = Field(
+        None,
+        description="Target heater id. null/empty detaches (sensor → zone-only).",
+    )
+    # 2026-09-28: optional is_shared override. Default None → server
+    # auto-flips based on heater_id (NULL→TRUE, non-NULL→FALSE). Callers
+    # who know what they're doing can pass an explicit bool; conflict with
+    # heater_id invariant is rejected with HTTP 400.
+    is_shared: Optional[bool] = Field(
+        None,
+        description=(
+            "Override is_shared. None=auto-flip from heater_id. Setting "
+            "is_shared=FALSE with heater_id=NULL is rejected — controller "
+            "would exclude this sensor from Tier-1 UNION (PID stuck bug)."
+        ),
+    )
+
+    @field_validator("heater_id", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, v):
+        # Frontend's `<option value="">— zone only —</option>` posts "".
+        # Pydantic would reject "" against int — coerce to None.
+        if v == "" or v is None:
+            return None
+        return v
+
+    @model_validator(mode="after")
+    def _check_pool_invariant(self):
+        # Enforce the (heater_id IS NULL ↔ is_shared=TRUE) invariant
+        # declared by HeaterController Tier-1 query. Setting heater_id=NULL
+        # + is_shared=FALSE creates a row that no controller matches → PID
+        # has no input → "stuck" bug 2026-09-27. Conversely is_shared=TRUE
+        # + heater_id=X is semantically invalid (a heater-bound sensor can
+        # only feed that heater).
+        if self.heater_id is None and self.is_shared is False:
+            raise ValueError(
+                "Cannot set is_shared=FALSE with heater_id=null — zone-pool "
+                "sensors must be is_shared=TRUE so HeaterController Tier-1 "
+                "query matches them. Omit is_shared or set TRUE."
+            )
+        if self.heater_id is not None and self.is_shared is True:
+            raise ValueError(
+                "Cannot set is_shared=TRUE with heater_id=" + str(self.heater_id)
+                + " — per-heater sensors are per-heater only (is_shared=FALSE)."
+            )
+        return self
+
+
+@router.post("/zone-sensors/{sensor_id}/heater")
+async def assign_sensor_to_heater(sensor_id: int, req: ZoneSensorHeaterAssign):
+    """Phase C: bind/unbind a zone-sensor to a specific heater.
+
+    Used by brooder-detail.js sensor dropdown — bind to a heater for
+    per-heater PID weighting, or detach (heater_id=null) for zone-pool
+    only (legacy behaviour).
+
+    2026-09-28: auto-flips is_shared to follow the zone-pool invariant:
+      heater_id=NULL  → is_shared=TRUE   (zone-pool)
+      heater_id=<int> → is_shared=FALSE  (per-heater)
+    The model_validator on ZoneSensorHeaterAssign already rejects
+    explicit conflicts (e.g. heater_id=null + is_shared=FALSE), so by
+    the time we reach here is_shared is either None (auto-flip) or
+    consistent with the heater_id value.
+
+    No in-memory cache invalidation needed:
+      - HeaterController._compute_pid_input (brooder_service.py:3653)
+        queries brooder_zone_sensors directly each PID tick (5s).
+      - ZoneController._publish_zone_temps (brooder_service.py:2634)
+        queries directly each 20s cycle.
+    Both pick up the new binding on the next tick.
+
+    Path: POST /api/brooder/zone-sensors/{sensor_id}/heater
+    Body: {"heater_id": <int|null>, "is_shared"?: <bool>}
+    """
+    # 1. Sensor must exist
+    sensor = await db.fetchrow(
+        "SELECT id, zone_id, sensor_device_code FROM brooder_zone_sensors WHERE id = $1",
+        sensor_id,
+    )
+    if not sensor:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Zone-sensor id={sensor_id} not found",
+        )
+
+    # 2. If heater_id given, must exist + same zone
+    if req.heater_id is not None:
+        heater = await db.fetchrow(
+            "SELECT id, zone_id, device_code, channel FROM brooder_heaters "
+            "WHERE id = $1 AND is_active = TRUE",
+            req.heater_id,
+        )
+        if not heater:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Heater {req.heater_id} not found",
+            )
+        if heater["zone_id"] != sensor["zone_id"]:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Heater {req.heater_id} (zone={heater['zone_id']}) and "
+                    f"sensor {sensor_id} (zone={sensor['zone_id']}) "
+                    f"are in different zones — must match"
+                ),
+            )
+
+    # 3. Compute effective is_shared (auto-flip rule)
+    #    - If user explicitly sent is_shared (truthy OR False) → use it
+    #      (already invariant-checked by Pydantic)
+    #    - Else → derive from new heater_id (NULL → TRUE, non-NULL → FALSE)
+    eff_is_shared = req.is_shared
+    if eff_is_shared is None:
+        eff_is_shared = (req.heater_id is None)
+
+    # 4. Apply UPDATE
+    try:
+        await db.execute(
+            "UPDATE brooder_zone_sensors "
+            "SET heater_id = $1, is_shared = $2, updated_at = NOW() "
+            "WHERE id = $3",
+            req.heater_id, eff_is_shared, sensor_id,
+        )
+    except Exception as e:
+        logger.error(
+            f"assign_sensor_to_heater sensor={sensor_id} heater={req.heater_id}: {e}",
+            exc_info=True,
+        )
+        raise HTTPException(status_code=500, detail=str(e))
+
+    action = "assign" if req.heater_id is not None else "detach"
+    logger.info(
+        f"Zone-sensor {sensor_id} ({sensor['sensor_device_code']}) "
+        f"→ heater {req.heater_id} ({action}, is_shared={eff_is_shared})"
+    )
+    return {
+        "ok": True,
+        "sensor_id": sensor_id,
+        "zone_id": sensor["zone_id"],
+        "heater_id": req.heater_id,
+        "is_shared": eff_is_shared,
+        "action": action,
+    }
+
+
+@router.get("/sensors/{device_code}/sub-sensors")
+async def list_device_sub_sensors(device_code: str):
+    """List sub-sensor rows for a device (dual-SHT40 picker).
+
+    Returns one row per (sensor_type, sub_sensor) tuple that has at least
+    one recent reading in sensor_latest. Used by brooder-detail.js to render
+    the A/B sub-sensor picker in the "+ Thêm sensor" form when the operator
+    picks a multi-probe device (e.g. esp32_dual_sht40).
+
+    The picker hides when the device has ≤1 temperature sub-sensor — most
+    devices only publish a single temperature reading (sub_sensor IS NULL
+    in sensor_latest), so they show just the device dropdown without probe
+    choice.
+
+    Path: GET /api/brooder/sensors/{device_code}/sub-sensors
+    Returns:
+      {
+        "device_code": str,
+        "sub_sensors": [
+          {"sensor_type": "temperature", "sub_sensor": "a",
+           "value": 26.5, "unit": "C", "time": "2026-09-27T..."},
+          {"sensor_type": "temperature", "sub_sensor": "b", ...},
+          ...
+        ],
+        "count": int
+      }
+
+    Errors:
+      - 404 if device_code not in `devices` table.
+    """
+    # 1. Verify device exists (avoids leaking arbitrary device_code strings
+    #    through SQL — also gives a clean 404 vs empty list).
+    device = await db.fetchrow(
+        "SELECT id, name FROM devices WHERE device_code = $1",
+        device_code,
+    )
+    if not device:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Device {device_code} not found",
+        )
+
+    # 2. Pull all sensor_latest rows for this device, ordered so the UI
+    #    picker renders temperature probes first, then A/B order.
+    try:
+        rows = await db.fetch(
+            """
+            SELECT sensor_type, sub_sensor, value, unit, time
+            FROM sensor_latest
+            WHERE device_id = $1
+            ORDER BY
+                CASE sensor_type WHEN 'temperature' THEN 0 ELSE 1 END,
+                COALESCE(sub_sensor, 'a'),
+                sensor_type
+            """,
+            device["id"],
+        )
+    except Exception as e:
+        logger.error(
+            f"brooder list_device_sub_sensors {device_code}: {e}",
+            exc_info=True,
+        )
+        raise HTTPException(status_code=500, detail=str(e))
+
+    # 3. Serialize timestamps to ISO 8601 (asyncpg returns aware datetime).
+    out = []
+    for r in rows:
+        d = dict(r)
+        if d.get("time"):
+            d["time"] = d["time"].isoformat()
+        out.append(d)
+
+    return {
+        "device_code": device_code,
+        "sub_sensors": out,
+        "count": len(out),
+    }
 
 
 # ============================================================
@@ -870,14 +1250,84 @@ class HeaterUpdate(BaseModel):
 class ZoneSensorAttach(BaseModel):
     """Pydantic for /zones/{id}/sensors POST."""
     sensor_device_code: str = Field(..., min_length=1, max_length=64)
+    # 2026-09-27: sub_sensor defaults to 'a' (legacy single-sub devices).
+    # Dual-SHT40 devices expose subs 'a' and 'b'; without this field the
+    # INSERT would silently fall through to the DEFAULT 'a' and admin
+    # couldn't track the 2nd channel separately.
+    sub_sensor: str = Field('a', pattern='^(a|b)$')
     weight: float = Field(1.0, ge=0.0, le=10.0)
     label: Optional[str] = Field(None, max_length=100)
+    # 2026-09-27: heater_id lets the wizard bind a sensor to one specific
+    # heater; omit it (or set None) for zone-pool sensors. is_shared is the
+    # flag HeaterController Tier-1 checks; defaulting it server-side from
+    # heater_id avoids the "sensor attached but PID has no input" trap that
+    # bit zone 49 on 2026-09-27 (heater_id=NULL,is_shared=FALSE → match
+    # branch `(is_shared=TRUE AND heater_id IS NULL)` excluded sensor and
+    # zone_pid stayed at zero input). Callers may override is_shared
+    # explicitly when they know what they're doing.
+    heater_id: Optional[int] = None
+    is_shared: Optional[bool] = None
+
+    @model_validator(mode="after")
+    def _default_is_shared(self):
+        # Mirror HeaterController Tier-1 semantics: heater_id=NULL + is_shared
+        # unset → zone-pool (TRUE); heater_id set → per-heater (FALSE). This
+        # keeps new inserts consistent with the 083 backfill contract so
+        # zone_pool sensors always reach the Tier-1 UNION.
+        if self.is_shared is None:
+            self.is_shared = self.heater_id is None
+        return self
 
 
 class ZoneSensorPatch(BaseModel):
-    """Pydantic for /zones/{id}/sensors/{code} PUT."""
+    """Pydantic for /zones/{id}/sensors/{code} PUT.
+
+    2026-09-28: extended to accept heater_id + is_shared with the same
+    invariant as ZoneSensorHeaterAssign — the endpoint handler does the
+    auto-flip (heater_id=NULL → is_shared=TRUE) since only the handler
+    can read the current DB row to evaluate explicit-vs-implicit edits.
+
+    Note: most callers (frontend) go through POST /zone-sensors/{id}/heater
+    which is the dedicated Phase C endpoint. ZoneSensorPatch is the
+    catch-all admin/legacy endpoint.
+    """
     weight: Optional[float] = Field(None, ge=0.0, le=10.0)
     label: Optional[str] = Field(None, max_length=100)
+    heater_id: Optional[int] = Field(
+        None,
+        description=(
+            "Reassign sensor to a heater (per-heater). None detaches to "
+            "zone-pool. Frontend's `null` is preserved as NULL; do NOT "
+            "default to 0 — that would silently bind sensor to a phantom "
+            "heater 0 row."
+        ),
+    )
+    is_shared: Optional[bool] = Field(
+        None,
+        description=(
+            "Override is_shared. None=auto-flip from new heater_id; True/"
+            "False forces explicit value (handler validates invariant)."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_pool_invariant(self):
+        # Same invariant as ZoneSensorHeaterAssign._check_pool_invariant.
+        # Catches explicit `(heater_id=null, is_shared=FALSE)` / `(heater_id=X,
+        # is_shared=TRUE)` payloads before they hit the DB and re-trigger the
+        # 2026-09-27 PID-stuck bug.
+        if self.heater_id is None and self.is_shared is False:
+            raise ValueError(
+                "Cannot set is_shared=FALSE with heater_id=null — zone-pool "
+                "sensors must be is_shared=TRUE so HeaterController Tier-1 "
+                "query matches them. Omit is_shared or set TRUE."
+            )
+        if self.heater_id is not None and self.is_shared is True:
+            raise ValueError(
+                "Cannot set is_shared=TRUE with heater_id=" + str(self.heater_id)
+                + " — per-heater sensors are per-heater only (is_shared=FALSE)."
+            )
+        return self
 
 
 class MemberAttach(BaseModel):
@@ -937,10 +1387,14 @@ async def list_zones():
                 # Zone.last_power_total_pct also removed in heater-first
                 # refactor — per-heater power lives on the Heater objects.
                 # Sum them on demand as a fallback when Zone hasn't been
-                # updated yet.
+                # updated yet. Read from heater_controller first (live),
+                # fall back to zone.heaters (stale DB snapshot).
                 "last_power_total_pct": (getattr(z, 'last_power_total_pct', None)
-                                          or sum(h.last_power_pct or 0
-                                                 for h in z.heaters.values())),
+                                          or sum(
+                                              (heater_controller.heaters.get(hid).last_power_pct
+                                               if heater_controller.heaters.get(hid) else h.last_power_pct)
+                                              or 0
+                                              for hid, h in z.heaters.items())),
                 "member_count":       len(z.member_device_codes),
                 "heater_count":       len([h for h in z.heaters.values() if h.enabled]),
                 "last_seen_seconds":  _max_member_last_seen(z),
@@ -970,9 +1424,14 @@ async def get_zone(zone_id: int):
         # Zone is no longer a control unit, pid_source lives per-heater now.
         row["pid_source"]         = getattr(z, 'pid_source', None)
         # Sum per-heater power when Zone hasn't tracked aggregate itself.
+        # Read from heater_controller first (live), fall back to zone.heaters
+        # (only populated from DB at zone load time — stale after that).
         row["last_power_total_pct"] = (getattr(z, 'last_power_total_pct', None)
-                                       or sum(h.last_power_pct or 0
-                                              for h in z.heaters.values()))
+                                       or sum(
+                                           (heater_controller.heaters.get(hid).last_power_pct
+                                            if heater_controller.heaters.get(hid) else h.last_power_pct)
+                                           or 0
+                                           for hid, h in z.heaters.items()))
     # Barn name for display
     if row.get("barn_id"):
         barn = await db.fetchrow(
@@ -1112,16 +1571,24 @@ async def list_zone_heaters(zone_id: int):
     except Exception as e:
         logger.error(f"brooder list_heaters {zone_id} failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-    # Live overlay (last published power)
+    # Live overlay (last published power). After the heater-first refactor
+    # (2026-09-21) the PID writes last_power_pct / last_published_at onto
+    # the Heater objects owned by `heater_controller.heaters`. The legacy
+    # copy in `zone_controller.zones[zone_id].heaters` is stale (only
+    # populated from DB at zone load time). Read from heater_controller
+    # first; fall back to zone.heaters for any rows the heater controller
+    # hasn't picked up yet (e.g. a brand-new row before the next 60s
+    # _load_heaters tick).
+    hctl_live = heater_controller.heaters
     z = zone_controller.zones.get(zone_id)
-    live = {h.id: h for h in (z.heaters.values() if z else [])}
+    zone_live = z.heaters if z else {}
     out = []
     for r in rows:
         d = dict(r)
         for ts in ("created_at", "updated_at", "last_reason_at"):
             if d.get(ts):
                 d[ts] = d[ts].isoformat()
-        h = live.get(d["id"])
+        h = hctl_live.get(d["id"]) or zone_live.get(d["id"])
         if h:
             d["last_power_pct"]    = h.last_power_pct
             d["last_published_at"] = (h.last_published_at.isoformat()
@@ -1282,6 +1749,9 @@ async def list_zone_sensors(zone_id: int):
                 bzs.id,
                 bzs.zone_id,
                 bzs.sensor_device_code,
+                bzs.sub_sensor,
+                bzs.heater_id,
+                bzs.is_shared,
                 bzs.weight,
                 bzs.label,
                 bzs.created_at,
@@ -1297,6 +1767,11 @@ async def list_zone_sensors(zone_id: int):
             LEFT JOIN sensor_latest sl
                    ON sl.device_id = d.id
                   AND sl.sensor_type = 'temperature'
+                  -- v1.4.2 (server bug 7): IS NOT DISTINCT FROM so a
+                  -- bzs row with sub_sensor IS NULL still matches the
+                  -- sensor_latest row whose sub_sensor IS NULL. Without
+                  -- this we'd miss shared zone-level sensors (no sub tag).
+                  AND sl.sub_sensor IS NOT DISTINCT FROM bzs.sub_sensor
             WHERE bzs.zone_id = $1
             ORDER BY bzs.id
             """,
@@ -1332,11 +1807,14 @@ async def add_zone_sensor(zone_id: int, req: ZoneSensorAttach):
         row = await db.fetchrow(
             """
             INSERT INTO brooder_zone_sensors
-                (zone_id, sensor_device_code, weight, label, brooder_device_code)
-            VALUES ($1, $2, $3, $4, NULL)
+                (zone_id, sensor_device_code, sub_sensor, weight, label,
+                 brooder_device_code, heater_id, is_shared)
+            VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)
             RETURNING *
             """,
-            zone_id, req.sensor_device_code, req.weight, req.label,
+            zone_id, req.sensor_device_code, req.sub_sensor,
+            req.weight, req.label,
+            req.heater_id, req.is_shared,
         )
     except Exception as e:
         # UNIQUE (zone_id, sensor_device_code) — could conflict if legacy
@@ -1361,6 +1839,16 @@ async def add_zone_sensor(zone_id: int, req: ZoneSensorAttach):
 
 @router.put("/zones/{zone_id}/sensors/{sensor_code}")
 async def update_zone_sensor(zone_id: int, sensor_code: str, req: ZoneSensorPatch):
+    """Update weight / label / heater_id / is_shared of a zone sensor.
+
+    2026-09-28: extended with heater_id + is_shared auto-flip rule.
+    The Pydantic validator on ZoneSensorPatch already rejects explicit
+    conflicts (heater_id=null + is_shared=FALSE). Here we apply the
+    auto-flip when heater_id is set but is_shared was left None:
+
+        heater_id=<int> → is_shared=FALSE  (per-heater)
+        heater_id=null  → is_shared=TRUE   (zone-pool)
+    """
     await _get_zone_or_404(zone_id)
     sets, vals = [], []
     if req.weight is not None:
@@ -1369,6 +1857,17 @@ async def update_zone_sensor(zone_id: int, sensor_code: str, req: ZoneSensorPatc
     if req.label is not None:
         sets.append(f"label = ${len(vals)+1}")
         vals.append(req.label)
+    if "heater_id" in req.model_fields_set:
+        eff_is_shared = req.is_shared
+        if eff_is_shared is None:
+            eff_is_shared = (req.heater_id is None)
+        sets.append(f"heater_id = ${len(vals)+1}")
+        vals.append(req.heater_id)
+        sets.append(f"is_shared = ${len(vals)+1}")
+        vals.append(eff_is_shared)
+    elif req.is_shared is not None:
+        sets.append(f"is_shared = ${len(vals)+1}")
+        vals.append(req.is_shared)
     if not sets:
         raise HTTPException(status_code=400, detail="No fields to update")
     sets.append("updated_at = NOW()")
@@ -1387,16 +1886,52 @@ async def update_zone_sensor(zone_id: int, sensor_code: str, req: ZoneSensorPatc
 
 
 @router.delete("/zones/{zone_id}/sensors/{sensor_code}")
-async def remove_zone_sensor(zone_id: int, sensor_code: str):
+async def remove_zone_sensor(zone_id: int, sensor_code: str,
+                             sub_sensor: Optional[str] = Query(
+                                 None,
+                                 description=(
+                                     "Sub-sensor tag ('a' | 'b'). If omitted, "
+                                     "ALL rows for (zone_id, sensor_code) are "
+                                     "deleted — preserved for backward compat "
+                                     "but logs a WARN. New callers MUST pass this."
+                                 ),
+                             )):
+    """Detach a (sensor, sub-sensor) from a zone.
+
+    2026-09-27: added `sub_sensor` query param to fix mass-delete bug.
+    Without it, a DELETE for a dual-SHT40 device wiped both sub='a' and
+    sub='b' rows at once. New callers MUST pass sub_sensor; if missing,
+    we delete all (legacy behaviour) but emit a WARN so operators can
+    spot misbehaving clients.
+    """
     await _get_zone_or_404(zone_id)
-    try:
-        result = await db.execute(
-            """
-            DELETE FROM brooder_zone_sensors
-            WHERE zone_id = $1 AND sensor_device_code = $2
-            """,
-            zone_id, sensor_code,
+    if sub_sensor is None:
+        logger.warning(
+            f"DELETE /zones/{zone_id}/sensors/{sensor_code} called WITHOUT "
+            f"sub_sensor — will delete ALL subs. Update the caller to pass "
+            f"?sub_sensor=a (or b) for safe single-row delete."
         )
+    # IS NOT DISTINCT FROM so a None sub_sensor param matches rows where
+    # sub_sensor IS NULL (legacy single-probe devices pre-migration 072).
+    try:
+        if sub_sensor is not None:
+            result = await db.execute(
+                """
+                DELETE FROM brooder_zone_sensors
+                WHERE zone_id = $1
+                  AND sensor_device_code = $2
+                  AND sub_sensor IS NOT DISTINCT FROM $3
+                """,
+                zone_id, sensor_code, sub_sensor,
+            )
+        else:
+            result = await db.execute(
+                """
+                DELETE FROM brooder_zone_sensors
+                WHERE zone_id = $1 AND sensor_device_code = $2
+                """,
+                zone_id, sensor_code,
+            )
     except Exception as e:
         logger.error(f"brooder remove_zone_sensor {zone_id}/{sensor_code}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1404,9 +1939,19 @@ async def remove_zone_sensor(zone_id: int, sensor_code: str):
     if not deleted:
         raise HTTPException(
             status_code=404,
-            detail=f"No zone-sensor link zone {zone_id} → {sensor_code}",
+            detail=(
+                f"No zone-sensor link zone {zone_id} → "
+                f"{sensor_code}"
+                + (f" sub={sub_sensor}" if sub_sensor else "")
+            ),
         )
-    return {"ok": True, "zone_id": zone_id, "sensor": sensor_code}
+    return {
+        "ok": True,
+        "zone_id": zone_id,
+        "sensor": sensor_code,
+        "sub_sensor": sub_sensor,
+        "deleted": deleted,
+    }
 
 
 # ── MEMBERS: attach / detach ESP32s from a zone ────────────
@@ -1570,6 +2115,459 @@ async def set_zone_fallback_delta(zone_id: int, req: FallbackDeltaSet):
     return state
 
 
+@router.post("/zones/{zone_id}/boost")
+async def zone_boost(zone_id: int, req: BoostRequest):
+    """One-shot manual preheat boost (sấy trấu / pre-chick preheat).
+
+    Forces every enabled heater in the zone to `power_pct` for
+    `duration_s` seconds, then automatically returns control to PID.
+    Bypasses the slew clamp + PID integral (PID keeps ticking internally
+    so the transition back is smooth, but its published output is the
+    boost value). Designed for pre-chick arrival preheat — the operator
+    clicks once, the system pins 95% for up to 60s, then resumes normal
+    PID control.
+
+    duration_s == 0 cancels an in-flight boost immediately (the next
+    telemetry-driven PID tick resumes control within ~5s; the keepalive
+    loop snaps to whatever the PID last computed).
+
+    Returns the new boost state (zone_id, boost_active, boost_until,
+    boost_power_pct, seconds_remaining). Frontend polls /boost GET every
+    1s for the countdown display.
+    """
+    await _get_zone_or_404(zone_id)
+    try:
+        state = await heater_controller.activate_boost(
+            zone_id=zone_id,
+            duration_s=req.duration_s,
+            power_pct=req.power_pct,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder zone_boost {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    # Push the boost to ESP32 immediately so the operator sees power
+    # ramp within ~100ms instead of waiting for next telemetry (≤5s).
+    # No-op if no enabled heaters in the zone.
+    if state.get("boost_active"):
+        try:
+            await heater_controller._force_boost_publish(zone_id)
+        except Exception as e:
+            logger.warning(f"brooder zone_boost {zone_id} immediate publish failed: {e}")
+    return state
+
+
+@router.get("/zones/{zone_id}/boost")
+async def zone_boost_status(zone_id: int):
+    """Read current boost state — used by the frontend countdown timer
+    (poll every 1s while boost is active)."""
+    return heater_controller.get_boost_state(zone_id)
+
+
+class StandbyRequest(BaseModel):
+    """Persistent low-power standby ("chờ gà") request.
+
+    enabled=True activates — overrides all enabled heaters in the zone to
+    power_pct until cancelled or boost takes over. Default power_pct=10
+    keeps the heater-zone warm enough to prevent equipment freeze /
+    condensation but well below the brooding setpoint.
+
+    enabled=False cancels immediately; PID resumes on the next tick.
+
+    Mutual exclusion with boost: activating one cancels the other (boost
+    wins on activation). The standby feature is designed for the "before
+    chicks arrive" window when the operator wants to hold low heat
+    indefinitely.
+    """
+    enabled: bool = Field(
+        True,
+        description="True to activate standby, False to cancel.",
+    )
+    power_pct: int = Field(
+        10, ge=1, le=100,
+        description="Override power % applied to every enabled heater in the zone.",
+    )
+
+
+@router.post("/zones/{zone_id}/standby")
+async def zone_standby(zone_id: int, req: StandbyRequest):
+    """Persistent low-power standby mode (chờ gà — opposite of boost).
+
+    Forces every enabled heater in the zone to `power_pct` until cancelled
+    (enabled=false) or a boost is activated (which supersedes standby).
+    No duration — standby is persistent by design: the operator's intent
+    is "hold low heat indefinitely until I tell you otherwise".
+
+    Activating implicitly cancels any active boost; cancelling (enabled=
+    false) returns control to PID on the next tick (≤5s) or the 4s
+    keepalive loop (whichever fires first).
+
+    Returns the new standby state (zone_id, standby_active, since,
+    standby_power_pct). Frontend polls /standby GET every 5s so the
+    "ĐANG GIỮ Ở 10%" badge stays in sync if the operator navigates
+    away and back, or after a server-driven standby change.
+    """
+    await _get_zone_or_404(zone_id)
+    try:
+        state = await heater_controller.activate_standby(
+            zone_id=zone_id,
+            enabled=req.enabled,
+            power_pct=req.power_pct,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder zone_standby {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    # Push the standby power to ESP32 immediately so the operator sees
+    # power drop within ~100ms instead of waiting for next telemetry
+    # tick (≤5s) or the 4s keepalive. No-op if no enabled heaters.
+    if state.get("standby_active"):
+        try:
+            await heater_controller._force_standby_publish(zone_id)
+        except Exception as e:
+            logger.warning(f"brooder zone_standby {zone_id} immediate publish failed: {e}")
+    return state
+
+
+@router.get("/zones/{zone_id}/standby")
+async def zone_standby_status(zone_id: int):
+    """Read current standby state — used by the frontend badge to stay in
+    sync with server-driven changes (e.g., another operator's tab)."""
+    return heater_controller.get_standby_state(zone_id)
+
+
+class PlusTimeRequest(BaseModel):
+    """PLUS TIME mode request (scaffolding 2026-09-29).
+
+    enabled=True activates PLUS TIME for the zone — same PID math as default,
+    but audit rows are labeled source='plus_time' so the operator can verify
+    in brooder-detail UI that the mode was engaged. No power_pct field: PID
+    still owns the output. Future iterations will swap the PID compute branch
+    when PLUS TIME is active (intended for "super smooth PID" tuning).
+
+    enabled=False cancels PLUS TIME; PID resumes with source='pid'.
+
+    Mutual exclusion (priority: boost > standby > PLUS TIME > default PID):
+    activating PLUS TIME does NOT cancel boost/standby — those still win on
+    the next tick. Activating boost/standby while PLUS TIME is active does
+    NOT cancel PLUS TIME — it just shadows it until boost/standby ends, then
+    PLUS TIME takes over again on the tick after.
+    """
+    enabled: bool = Field(
+        True,
+        description="True to activate PLUS TIME, False to cancel.",
+    )
+
+
+@router.post("/zones/{zone_id}/plus-time")
+async def zone_plus_time(zone_id: int, req: PlusTimeRequest):
+    """Toggle PLUS TIME mode for the zone (persistent, manual exit only).
+
+    Scaffolding added 2026-09-29: when active, the controller runs the same
+    PID logic as default mode and just relabels audit rows with
+    source='plus_time'. Future iterations will swap in a "super smooth PID"
+    when this mode is active.
+
+    Returns the new state (zone_id, plus_time_active, since). Frontend polls
+    /plus-time GET every 5s to keep the badge in sync.
+    """
+    await _get_zone_or_404(zone_id)
+    try:
+        state = await heater_controller.activate_plus_time(
+            zone_id=zone_id,
+            enabled=req.enabled,
+        )
+    except Exception as e:
+        logger.error(f"brooder zone_plus_time {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    return state
+
+
+@router.get("/zones/{zone_id}/plus-time")
+async def zone_plus_time_status(zone_id: int):
+    """Read current PLUS TIME state — used by the frontend badge to stay in
+    sync with server-driven changes (e.g., another operator's tab)."""
+    return heater_controller.get_plus_time_state(zone_id)
+
+
+# ── MANIFEST mode (2026-10-01) ──────────────────────────────────────────
+
+
+class ManifestRequest(BaseModel):
+    """Enable/disable MANIFEST for a zone.
+
+    `p_star_pct` is the balanced-power anchor — the power at which the zone
+    holds its temperature. Supply it on enable to set the anchor by hand in
+    the same call; omit it to use whatever is already stored.
+
+    The two are interchangeable on enable (an existing row can be edited by
+    re-POSTing with a new value) but neither is allowed to be absent while
+    the mode is on: without a known balance point the mode would be doing
+    the exact thing it was built to stop.
+    """
+    enabled: bool = Field(
+        ..., description="True to activate MANIFEST, False to cancel.",
+    )
+    p_star_pct: Optional[float] = Field(
+        None, ge=0.0, le=100.0,
+        description="Balanced-power anchor P* (%). Omit to reuse the stored one.",
+    )
+
+
+@router.post("/zones/{zone_id}/manifest")
+async def zone_manifest(zone_id: int, req: ManifestRequest,
+                        request: Request):
+    """Toggle MANIFEST mode for the zone.
+
+    Priority chain is boost > standby > MANIFEST > PLUS TIME, so turning
+    MANIFEST on removes PLUS TIME from the loop for this zone until it is
+    turned off. Boost and standby keep working over the top and MANIFEST
+    resumes when they release.
+
+    Enabling without a usable anchor is rejected with 400 and a reason in
+    Vietnamese, not a generic failure — "no P*" is the one condition the
+    operator has to act on, and the fix is to type a number.
+    """
+    await _get_zone_or_404(zone_id)
+    updated_by = getattr(request.state, "user", "anonymous") or "anonymous"
+    try:
+        return await heater_controller.activate_manifest(
+            zone_id=zone_id,
+            enabled=req.enabled,
+            p_star_pct=req.p_star_pct,
+            updated_by=updated_by,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder zone_manifest {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/zones/{zone_id}/manifest")
+async def zone_manifest_status(zone_id: int):
+    """Read MANIFEST state: the anchor, what the estimator measures, and
+    whether the anchor is stale for the current setpoint.
+
+    Polled by the detail page alongside the boost/standby badges so a
+    server-driven change (or another operator's tab) shows up without a
+    page reload.
+    """
+    await _get_zone_or_404(zone_id)
+    return await heater_controller.get_manifest_state(zone_id)
+
+
+class ManifestObserverRequest(BaseModel):
+    """Who owns the anchor from here on.
+
+    `enabled: true` hands the anchor to the online observer, which then walks
+    it on temperature error every obs_window_min. `false` freezes it again
+    under operator control. Neither moves the number itself.
+    """
+    enabled: bool = Field(
+        ...,
+        description="True = observer may adjust the anchor, False = operator owns it.",
+    )
+
+
+@router.post("/zones/{zone_id}/manifest/observer")
+async def zone_manifest_observer(zone_id: int, req: ManifestObserverRequest,
+                                 request: Request):
+    """Hand the anchor to the online observer, or take it back.
+
+    Enabling MANIFEST writes `source='manual'` every time, which is correct —
+    the number being enabled is the operator's — but it used to be terminal:
+    the observer's first gate is `source <> 'manual'`, so from that moment on
+    the anchor could never move again except by hand-editing the row. The
+    zone then drifted with the night and nobody was steering it.
+
+    This is the way back, and the only one. It is deliberately separate from
+    the enable toggle: giving up manual control of the balance point is a
+    bigger decision than turning a mode on, and it should not be something
+    you can do by accident while changing P*.
+    """
+    await _get_zone_or_404(zone_id)
+    updated_by = getattr(request.state, "user", "anonymous") or "anonymous"
+    from src.iot import manifest_estimator as me
+    try:
+        await me.set_anchor_ownership(
+            zone_id, req.enabled, by=updated_by,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder zone_manifest_observer {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    return await heater_controller.get_manifest_state(zone_id)
+
+
+class ManifestTuningRequest(BaseModel):
+    """Partial update — any subset of fields. Bounds mirror
+    MANIFEST_TUNING_BOUNDS in src/iot/brooder_service.py.
+
+    Includes the estimation gates as well as the control weights: the two
+    are a matched pair, and the operator should be able to retune them
+    together from one screen.
+    """
+    kp_manifest: Optional[float] = Field(None, ge=0.0, le=100.0)
+    kp_far: Optional[float] = Field(None, ge=0.0, le=200.0)
+    deadband_c: Optional[float] = Field(None, ge=0.0, le=5.0)
+    corr_band_pct: Optional[float] = Field(None, ge=0.0, le=60.0)
+    fast_err_c: Optional[float] = Field(None, ge=0.0, le=5.0)
+    fast_step_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    slow_step_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    min_output_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    max_output_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    t_over_c: Optional[float] = Field(None, ge=0.0, le=5.0)
+    lambda_correction: Optional[float] = Field(None, ge=0.0, le=1.0)
+    min_mean_power_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    min_r2: Optional[float] = Field(None, ge=0.0, le=0.95)
+    min_span_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    window_min: Optional[float] = Field(None, ge=5.0, le=240.0)
+    obs_ki_pct_per_c_min: Optional[float] = Field(None, ge=0.0, le=20.0)
+    obs_max_step_pct: Optional[float] = Field(None, ge=0.0, le=50.0)
+    obs_deadband_c: Optional[float] = Field(None, ge=0.0, le=2.0)
+    obs_window_min: Optional[float] = Field(None, ge=5.0, le=240.0)
+    obs_max_dev_c: Optional[float] = Field(None, ge=0.0, le=10.0)
+    # Ambient feedforward gain, % of power per °C below the 7-day outdoor
+    # reference. 0.0 is the shipped default and means OFF: the bias is
+    # then exactly 0.0% and dispatched power is unchanged. Bounds mirror
+    # MANIFEST_TUNING_BOUNDS. The rejected 11.7 %/°C sits well outside
+    # this range on purpose.
+    amb_gain_pct_per_c: Optional[float] = Field(None, ge=0.0, le=4.0)
+
+
+@router.get("/manifest/tuning")
+async def get_manifest_tuning_route():
+    """Current MANIFEST tuning weights (control + estimation gates)."""
+    from src.iot.brooder_service import (
+        _manifest_tuning, _manifest_tuning_cache,
+        load_manifest_tuning_from_db,
+    )
+    if not _manifest_tuning_cache:
+        try:
+            await load_manifest_tuning_from_db()
+        except Exception as e:
+            logger.warning("manifest/tuning GET: cache reload failed: %s", e)
+    return _manifest_tuning()
+
+
+@router.post("/manifest/tuning")
+async def post_manifest_tuning_route(req: ManifestTuningRequest,
+                                     request: Request):
+    """Update MANIFEST tuning. Live ManifestController instances pick the new
+    weights up on their next tick (compute_power_manifest compares hashes and
+    recreates). No restart and no zone toggle needed."""
+    from src.iot.brooder_service import update_manifest_tuning
+    updates = req.model_dump(exclude_none=True)
+    if not updates:
+        raise HTTPException(400, "no fields provided")
+    updated_by = getattr(request.state, "user", "anonymous") or "anonymous"
+    try:
+        return await update_manifest_tuning(updates, updated_by=updated_by)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.get("/manifest/measure/{zone_id}")
+async def measure_manifest_now(zone_id: int,
+                               hours: int = Query(6, ge=1, le=168)):
+    """Measure P* for a zone on demand, over a chosen slice of history.
+
+    The background loop fits LOOKBACK_H (10 days) so it always spans several
+    nights. This endpoint asks about a specific window instead — useful when
+    the operator wants to see what the recent record says, or when a
+    long-window number looks wrong.
+
+    A short window can legitimately produce nothing: the gates need real
+    excitation, so a daytime-only window has span(P) = 0 and is rejected.
+    That surfaces as a 404 with a Vietnamese explanation below, not as a
+    silent zero.
+
+    Read-only: nothing is written to the anchor row.
+    """
+    await _get_zone_or_404(zone_id)
+    from src.iot import manifest_estimator as me
+    from src.iot.brooder_service import _manifest_tuning
+    measured = await me.measure_zone(zone_id, _manifest_tuning(), hours=hours)
+    if measured is None:
+        raise HTTPException(
+            404,
+            "Không tìm được cửa sổ ước lượng hợp lệ trong khoảng thời gian "
+            "này — công suất phải dao động đủ mạnh (span ≥ 40%, R² ≥ 0.30) "
+            "thì mới xác định được P*.",
+        )
+    measured.pop("anchor", None)
+    return measured
+
+
+# ── PLUS TIME tuning (hot-reloadable, 2026-09-30) ──────────────────────
+class PlusTimeTuningRequest(BaseModel):
+    """Partial update — any subset of fields can be sent.
+
+    Bounds mirror PLUS_TIME_TUNING_BOUNDS in src/iot/brooder_service.py.
+    Pydantic range checks reject out-of-range values before DB write.
+    """
+    kp: Optional[float] = Field(None, ge=0.0, le=100.0)
+    ki: Optional[float] = Field(None, ge=0.0, le=5.0)
+    kd: Optional[float] = Field(None, ge=0.0, le=100.0)
+    deadband_c: Optional[float] = Field(None, ge=0.0, le=5.0)
+    max_delta_per_cycle: Optional[float] = Field(None, ge=0.0, le=50.0)
+    min_output_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    max_output_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    t_band_c: Optional[float] = Field(None, ge=0.0, le=10.0)
+    t_over_c: Optional[float] = Field(None, ge=0.0, le=5.0)
+    ramp_rate_c_per_min: Optional[float] = Field(None, ge=0.0, le=5.0)
+    trim_rate_pct: Optional[float] = Field(None, ge=0.0, le=20.0)
+    descent_scale: Optional[float] = Field(None, ge=1.0, le=5.0)
+    min_step_pct: Optional[float] = Field(None, ge=0.0, le=50.0)
+
+
+@router.get("/plus-time/tuning")
+async def get_plus_time_tuning_route():
+    """Return the current PLUS TIME tuning weights (10 floats) from cache.
+
+    Read-mostly endpoint — UI loads on brooder-detail page mount and after
+    every Save. No auth gate beyond default (same as /plus-time toggle)."""
+    from src.iot.brooder_service import (
+        _plus_time_tuning,
+        load_plus_time_tuning_from_db,
+        _plus_time_tuning_cache,
+    )
+    # Lazy-load from DB if cache hasn't been populated yet (e.g. test isolation
+    # or first request before startup finished the tuning fetch).
+    if not _plus_time_tuning_cache:
+        try:
+            await load_plus_time_tuning_from_db()
+        except Exception as e:
+            logger.warning("plus-time/tuning GET: cache reload failed: %s", e)
+    return _plus_time_tuning()
+
+
+@router.post("/plus-time/tuning")
+async def post_plus_time_tuning_route(req: PlusTimeTuningRequest,
+                                       request: Request):
+    """Update PLUS TIME tuning weights. Pydantic range-checks first, then
+    server-side bounds-check, then persist + refresh cache.
+
+    Existing IncrementalInverterController instances pick up the new weights
+    on their next compute call (compute_power_plus_time compares hash and
+    recreates). No restart, no zone toggle required.
+    """
+    from src.iot.brooder_service import update_plus_time_tuning
+    updates = req.model_dump(exclude_none=True)
+    if not updates:
+        raise HTTPException(400, "no fields provided")
+    updated_by = getattr(request.state, "user", "anonymous") or "anonymous"
+    try:
+        return await update_plus_time_tuning(updates, updated_by=updated_by)
+    except ValueError as e:
+        # Out-of-range or unknown key — surface as 422 to match Pydantic shape.
+        raise HTTPException(status_code=422, detail=str(e))
+
+
 @router.get("/zones/{zone_id}/setpoint-history")
 async def get_zone_setpoint_history(zone_id: int,
                                     limit: int = Query(50, ge=1, le=500)):
@@ -1676,6 +2674,82 @@ async def get_zone_telemetry(zone_id: int,
         "count_temp":  len(temp_rows),
         "count_power": len(power_rows),
     }
+
+
+# ── Power-history feed (Server Activities panel) ──────────
+#
+# Returns the raw rows the PID just wrote — every heater in the zone,
+# most recent first. The SPA polls this every 10s to show "Server just
+# commanded X% to <heater> because Y" without going through the in-memory
+# Heater objects (which the Phase C heater-first refactor split into
+# heater_controller). Cached for 5s server-side so a 10s client poll
+# translates to ~1 hypertable hit / 20s / zone.
+_POWER_HISTORY_CACHE: dict = {}  # key=(zone_id, limit) → (ts, payload)
+_POWER_HISTORY_TTL_S = 5.0
+
+
+@router.get("/zones/{zone_id}/power-history")
+async def zone_power_history(zone_id: int,
+                              limit: int = Query(20, ge=1, le=200)):
+    """Recent PID/setpoint/manual events the server wrote for this zone's heaters.
+
+    Joined with brooder_heaters so we can filter by zone_id without a
+    denormalized column on power_history. Each row tells the operator
+    WHY the server last sent a power command to that heater.
+    """
+    await _get_zone_or_404(zone_id)
+    limit = min(limit, 200)
+    cache_key = (zone_id, limit)
+    now_ts = datetime.now(timezone.utc).timestamp()
+    cached = _POWER_HISTORY_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0]) < _POWER_HISTORY_TTL_S:
+        return cached[1]
+    try:
+        rows = await db.fetch(
+            """
+            SELECT ph.id,
+                   ph.created_at,
+                   h.id            AS heater_id,
+                   h.device_code,
+                   h.channel,
+                   ph.power_pct,
+                   ph.setpoint_c,
+                   ph.pid_input_c,
+                   ph.source,
+                   ph.note
+            FROM brooder_power_history ph
+            JOIN brooder_heaters h ON h.id = ph.heater_id
+            WHERE h.zone_id = $1 AND h.is_active = TRUE
+            ORDER BY ph.created_at DESC
+            LIMIT $2
+            """,
+            zone_id, limit,
+        )
+    except Exception as e:
+        logger.error(f"brooder zone_power_history {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    out = {
+        "zone_id": zone_id,
+        "limit":   limit,
+        "rows": [
+            {
+                "id":           r["id"],
+                "created_at":   r["created_at"].isoformat(),
+                "heater_id":    r["heater_id"],
+                "device_code":  r["device_code"],
+                "channel":      r["channel"],
+                "power_pct":    r["power_pct"],
+                "setpoint_c":   r["setpoint_c"],
+                "pid_input_c":  r["pid_input_c"],
+                "source":       r["source"],
+                "note":         r["note"],
+            }
+            for r in rows
+        ],
+        "count": len(rows),
+    }
+    _POWER_HISTORY_CACHE[cache_key] = (now_ts, out)
+    return out
 
 
 # ============================================================

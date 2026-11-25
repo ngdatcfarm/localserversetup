@@ -190,13 +190,24 @@ class DeviceService:
     # ── Health flags (computed from MQ telemetry) ─────
 
     async def _attach_health_flags(self, devices: list[dict]) -> None:
-        """Compute `needs_check` + `check_reasons` for Sensor-Only devices in place.
+        """Compute `needs_check` + `check_reasons` in place.
 
-        Rules per (device, sensor_type in {mq135_raw, mq137_raw}):
+        For SENSOR_TYPE_ID devices (legacy 1× SHT40 + 2× MQ gas, type_id=3),
+        rules per (device, sensor_type in {mq135_raw, mq137_raw}):
           1. Sensor dead:    raw_min <= 1 AND raw_avg < 30  (24h window)
           2. Low variation:  stddev(rs_r0_ratio) < 0.05 with n >= 100
           3. Never tared:    no completed calibration AND online >= 24h
-        Non-sensor devices always get needs_check=False.
+
+        For dual_sht40 devices (added by migration 073, state columns by 075),
+        rules per sub-sensor:
+          - state='DEGRADED' (3-9 consecutive fails) → flag immediately
+          - state='BAD' for > 1h → flag (zone-reference sensor going dark
+            is a real brooder risk, not just noise)
+          - `bad_since` was cleared on transition out of BAD, so the > 1h
+            check uses the timestamp written by the mqtt_listener CASE
+            expression.
+
+        All other devices always get needs_check=False.
         """
         SENSOR_TYPE_ID = 3
         sensor_ids = [d["id"] for d in devices if d.get("device_type_id") == SENSOR_TYPE_ID]
@@ -204,84 +215,142 @@ class DeviceService:
             for d in devices:
                 d.setdefault("needs_check", False)
                 d.setdefault("check_reasons", [])
+        else:
+            # 24h MQ health summary (one row per device+sensor)
+            health_rows = await db.fetch(
+                """SELECT device_id, sensor_type,
+                          COUNT(*)             AS n,
+                          MIN(raw_adc)         AS raw_min,
+                          AVG(raw_adc)::float  AS raw_avg,
+                          STDDEV_POP(rs_r0_ratio)::float AS ratio_stddev
+                     FROM mq_ratio_samples
+                    WHERE device_id = ANY($1)
+                      AND time > NOW() - INTERVAL '24 hours'
+                    GROUP BY device_id, sensor_type""",
+                sensor_ids,
+            )
+            health_map: dict[tuple[int, str], dict] = {
+                (r["device_id"], r["sensor_type"]): dict(r) for r in health_rows
+            }
+
+            # Calibration status
+            cal_rows = await db.fetch(
+                """SELECT device_id, sensor_type, MAX(completed_at) AS last_completed
+                     FROM mq_calibrations
+                    WHERE device_id = ANY($1) AND status = 'completed'
+                    GROUP BY device_id, sensor_type""",
+                sensor_ids,
+            )
+            cal_map: dict[tuple[int, str], "datetime"] = {
+                (r["device_id"], r["sensor_type"]): r["last_completed"] for r in cal_rows
+            }
+
+            now_utc = datetime.now(timezone.utc)
+            for d in devices:
+                if d.get("device_type_id") != SENSOR_TYPE_ID:
+                    d["needs_check"] = False
+                    d["check_reasons"] = []
+                    continue
+
+                reasons: list[str] = []
+                for stype in ("mq135_raw", "mq137_raw"):
+                    short = "MQ135" if stype == "mq135_raw" else "MQ137"
+                    h = health_map.get((d["id"], stype))
+                    if h is None:
+                        # No recent samples — only flag if online and old enough
+                        fb = d.get("first_heartbeat_at") or d.get("created_at")
+                        if fb and (now_utc - fb.replace(tzinfo=timezone.utc)).total_seconds() >= 24 * 3600:
+                            reasons.append(f"{short}: Không có dữ liệu 24h gần nhất")
+                        continue
+
+                    n = h["n"]
+                    raw_min = float(h["raw_min"] or 0)
+                    raw_avg = float(h["raw_avg"] or 0)
+                    ratio_stddev = float(h["ratio_stddev"] or 0)
+
+                    # Rule 1: sensor dead
+                    if raw_min <= 1 and raw_avg < 30:
+                        reasons.append(
+                            f"{short}: Sensor chết — raw ADC={int(raw_min)} (avg {raw_avg:.0f})"
+                        )
+                        continue  # No point checking variation if it's dead
+
+                    # Rule 2: low variation (suspected stuck/dirty)
+                    if n >= 100 and ratio_stddev < 0.05:
+                        reasons.append(
+                            f"{short}: Biến thiên thấp (σ={ratio_stddev:.3f}) — kiểm tra sensor"
+                        )
+
+                # Rule 3: never tared (any sensor type)
+                for stype in ("mq135_raw", "mq137_raw"):
+                    short = "MQ135" if stype == "mq135_raw" else "MQ137"
+                    if (d["id"], stype) not in cal_map:
+                        fb = d.get("first_heartbeat_at") or d.get("created_at")
+                        if fb:
+                            age_h = (now_utc - fb.replace(tzinfo=timezone.utc)).total_seconds() / 3600
+                            if age_h >= 24:
+                                reasons.append(
+                                    f"{short}: Chưa tare (online {age_h:.0f}h)"
+                                )
+
+                d["needs_check"] = bool(reasons)
+                d["check_reasons"] = reasons
+
+        # Dual-SHT40 sub-sensor health (additive; doesn't disturb MQ logic above).
+        # Looks up dual_sht40 type_id by code so it's correct under variable
+        # numbering from operator-added device types.
+        await self._attach_dual_sht40_health(devices)
+
+    async def _attach_dual_sht40_health(self, devices: list[dict]) -> None:
+        """Compute sub-sensor health flags for dual_sht40 devices.
+
+        State columns are written by `_store_heartbeat` (see mqtt_listener)
+        on every heartbeat. The CASE expression keeps `bad_since` aligned
+        with state transitions (set on entry to BAD; cleared on exit).
+        So a > 1h BAD duration check uses that timestamp directly.
+
+        No-op if migration 073 hasn't been applied (no dual_sht40 row in
+        device_types) — defensive for fresh local-dev DBs.
+        """
+        dual_sht40_type_id = await db.fetchval(
+            "SELECT id FROM device_types WHERE code = 'dual_sht40' LIMIT 1"
+        )
+        if not dual_sht40_type_id:
             return
-
-        # 24h MQ health summary (one row per device+sensor)
-        health_rows = await db.fetch(
-            """SELECT device_id, sensor_type,
-                      COUNT(*)             AS n,
-                      MIN(raw_adc)         AS raw_min,
-                      AVG(raw_adc)::float  AS raw_avg,
-                      STDDEV_POP(rs_r0_ratio)::float AS ratio_stddev
-                 FROM mq_ratio_samples
-                WHERE device_id = ANY($1)
-                  AND time > NOW() - INTERVAL '24 hours'
-                GROUP BY device_id, sensor_type""",
-            sensor_ids,
-        )
-        health_map: dict[tuple[int, str], dict] = {
-            (r["device_id"], r["sensor_type"]): dict(r) for r in health_rows
-        }
-
-        # Calibration status
-        cal_rows = await db.fetch(
-            """SELECT device_id, sensor_type, MAX(completed_at) AS last_completed
-                 FROM mq_calibrations
-                WHERE device_id = ANY($1) AND status = 'completed'
-                GROUP BY device_id, sensor_type""",
-            sensor_ids,
-        )
-        cal_map: dict[tuple[int, str], "datetime"] = {
-            (r["device_id"], r["sensor_type"]): r["last_completed"] for r in cal_rows
-        }
 
         now_utc = datetime.now(timezone.utc)
         for d in devices:
-            if d.get("device_type_id") != SENSOR_TYPE_ID:
-                d["needs_check"] = False
-                d["check_reasons"] = []
+            if d.get("device_type_id") != dual_sht40_type_id:
                 continue
 
             reasons: list[str] = []
-            for stype in ("mq135_raw", "mq137_raw"):
-                short = "MQ135" if stype == "mq135_raw" else "MQ137"
-                h = health_map.get((d["id"], stype))
-                if h is None:
-                    # No recent samples — only flag if online and old enough
-                    fb = d.get("first_heartbeat_at") or d.get("created_at")
-                    if fb and (now_utc - fb.replace(tzinfo=timezone.utc)).total_seconds() >= 24 * 3600:
-                        reasons.append(f"{short}: Không có dữ liệu 24h gần nhất")
+            for label, state_key, fails_key, since_key in [
+                ("Sub-sensor A", "sub_sensor_a_state", "sub_sensor_a_fails", "sub_sensor_a_bad_since"),
+                ("Sub-sensor B", "sub_sensor_b_state", "sub_sensor_b_fails", "sub_sensor_b_bad_since"),
+            ]:
+                state = d.get(state_key) or "UNKNOWN"
+                if state not in ("DEGRADED", "BAD"):
                     continue
 
-                n = h["n"]
-                raw_min = float(h["raw_min"] or 0)
-                raw_avg = float(h["raw_avg"] or 0)
-                ratio_stddev = float(h["ratio_stddev"] or 0)
+                fails = int(d.get(fails_key) or 0)
+                if state == "DEGRADED":
+                    reasons.append(f"{label}: DEGRADED ({fails} lần fail liên tiếp)")
+                    continue
 
-                # Rule 1: sensor dead
-                if raw_min <= 1 and raw_avg < 30:
-                    reasons.append(
-                        f"{short}: Sensor chết — raw ADC={int(raw_min)} (avg {raw_avg:.0f})"
-                    )
-                    continue  # No point checking variation if it's dead
-
-                # Rule 2: low variation (suspected stuck/dirty)
-                if n >= 100 and ratio_stddev < 0.05:
-                    reasons.append(
-                        f"{short}: Biến thiên thấp (σ={ratio_stddev:.3f}) — kiểm tra sensor"
-                    )
-
-            # Rule 3: never tared (any sensor type)
-            for stype in ("mq135_raw", "mq137_raw"):
-                short = "MQ135" if stype == "mq135_raw" else "MQ137"
-                if (d["id"], stype) not in cal_map:
-                    fb = d.get("first_heartbeat_at") or d.get("created_at")
-                    if fb:
-                        age_h = (now_utc - fb.replace(tzinfo=timezone.utc)).total_seconds() / 3600
-                        if age_h >= 24:
-                            reasons.append(
-                                f"{short}: Chưa tare (online {age_h:.0f}h)"
-                            )
+                # BAD: include duration if `_bad_since` is set
+                since = d.get(since_key)
+                if since:
+                    if since.tzinfo is None:
+                        since = since.replace(tzinfo=timezone.utc)
+                    age_min = (now_utc - since).total_seconds() / 60
+                    if age_min >= 60:
+                        reasons.append(f"{label}: BAD {age_min/60:.1f}h ({fails} fails)")
+                    else:
+                        reasons.append(f"{label}: BAD {int(age_min)} phút ({fails} fails)")
+                else:
+                    # BAD but bad_since is NULL — first cycle after firmware
+                    # reported BAD; treat as needing check.
+                    reasons.append(f"{label}: BAD ({fails} fails) — kiểm tra sub-sensor")
 
             d["needs_check"] = bool(reasons)
             d["check_reasons"] = reasons

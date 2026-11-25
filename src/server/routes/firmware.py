@@ -21,7 +21,7 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Depends
 from fastapi.responses import FileResponse
 from typing import Optional
 
-from src.iot.firmware_service import firmware_service
+from src.iot.firmware_service import firmware_service, FIRMWARE_SOURCE_DIR
 from src.server.auth import require_auth
 
 router = APIRouter(prefix="/api/firmware", tags=["firmware"])
@@ -68,15 +68,11 @@ async def list_mother_firmware_sources():
     templates used to generate device-specific firmware. Updates to these
     files should be done manually via git/file system.
     """
-    import os
-    from pathlib import Path
-
-    firmware_source_dir = Path("firmware")
-    if not firmware_source_dir.exists():
+    if not FIRMWARE_SOURCE_DIR.exists():
         return []
 
     sources = []
-    for folder in firmware_source_dir.iterdir():
+    for folder in FIRMWARE_SOURCE_DIR.iterdir():
         if folder.is_dir():
             ino_files = list(folder.glob("*.ino"))
             if ino_files:
@@ -90,7 +86,7 @@ async def list_mother_firmware_sources():
                 sources.append({
                     "folder": folder.name,
                     "filename": main_file.name,
-                    "path": str(main_file.relative_to(firmware_source_dir)),
+                    "path": str(main_file.relative_to(FIRMWARE_SOURCE_DIR)),
                     "size": len(content),
                     "lines": len(content.splitlines()),
                     "preview": content[:500] if len(content) > 500 else content,
@@ -102,10 +98,7 @@ async def list_mother_firmware_sources():
 @router.get("/mother-source/{folder_name}", dependencies=[Depends(require_auth)])
 async def get_mother_firmware_source(folder_name: str):
     """Get full content of a mother firmware source file (read-only)."""
-    from pathlib import Path
-
-    firmware_source_dir = Path("firmware")
-    folder_path = firmware_source_dir / folder_name
+    folder_path = FIRMWARE_SOURCE_DIR / folder_name
 
     if not folder_path.exists() or not folder_path.is_dir():
         raise HTTPException(status_code=404, detail="Firmware folder not found")
