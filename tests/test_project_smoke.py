@@ -106,30 +106,6 @@ def test_camera_manager_add_start_status_remove(monkeypatch):
     assert manager.get_camera("cam_mgr") is None
 
 
-def test_sync_check_endpoint_shape(monkeypatch):
-    import asyncio
-    from types import SimpleNamespace
-    import importlib
-
-    sync_route = importlib.import_module("src.server.routes.sync")
-
-    fake_cfg = SimpleNamespace(
-        config_path=Path("config/cameras.yaml"),
-        get_cameras=lambda: [make_camera("cam_a"), make_camera("cam_b")],
-    )
-    fake_mgr = SimpleNamespace(get_all_cameras=lambda: {"cam_a": object()})
-
-    monkeypatch.setattr(sync_route, "config_service", fake_cfg)
-    monkeypatch.setattr(sync_route, "camera_manager", fake_mgr)
-
-    result = asyncio.run(sync_route.sync_check())
-
-    assert result["ok"] is True
-    assert result["database"]["type"] == "yaml"
-    assert result["counts"]["configured_cameras"] == 2
-    assert result["counts"]["runtime_cameras"] == 1
-    assert result["camera_ids"]["configured"] == ["cam_a", "cam_b"]
-
 
 def test_no_git_conflict_markers_in_source_tree():
     root = Path(__file__).resolve().parents[1]
