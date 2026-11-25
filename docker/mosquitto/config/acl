@@ -1,5 +1,6 @@
 # ============================================
 # Mosquitto ACL - CFarm Local
+# Updated 2026-09-16: add brooder topics for v1.0.5 firmware
 # ============================================
 
 # --- Anonymous (no user) ---
@@ -8,12 +9,28 @@ topic readwrite cfarm/#
 
 # --- ESP32 Devices (username: cfarm_device) ---
 user cfarm_device
+# Generic device topics (existing relay/sensor devices)
 topic write cfarm/+/heartbeat
 topic write cfarm/+/status
 topic write cfarm/+/data
 topic write cfarm/+/sensor
+# Last-Will-and-Testament, any device type (EV-Sensor 2026-10-02).
+# Broker needs write to publish a device's will on session end.
+topic write cfarm/+/lwt
+# Dual-SHT40 firmware (sub-sensor variants a/b). 2026-09-19.
+topic write cfarm/+/sensor/+
+# Dual-SHT40 derived streams (T_A - T_B for brooder stratification) + retained metadata. 2026-09-19.
+topic write cfarm/+/meta
+topic write cfarm/+/delta
 topic read cfarm/+/cmd
 topic read cfarm/+/ota
+# Brooder firmware v1.0.5 — 1 SHT40 + 2 DAC SSR controller
+topic write cfarm/brooder-+/status
+topic write cfarm/brooder-+/lwt
+topic write cfarm/brooder-+/telemetry
+topic read  cfarm/brooder-+/power
+topic read  cfarm/brooder-+/setpoint
+topic read  cfarm/brooder-+/cmd
 
 # --- Local Server (full access) ---
 user cfarm_server

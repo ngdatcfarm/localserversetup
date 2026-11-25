@@ -84,18 +84,33 @@ def print_header(text):
     print('='*60)
 
 def is_guardian_running():
-    """Check if guardian is running."""
-    if not os.path.exists(PID_FILE):
+    """Check if guardian is running.
+
+    Verifies the PID in logs/guardian.pid points to an actual live process,
+    not just that the file exists. Returns True only when:
+      - PID file exists
+      - PID is a positive integer
+      - A process with that PID is currently alive
+
+    Bug fixed 2026-09-23: previous implementation called Get-Process then
+    returned True unconditionally. Result: stale PID file (process died
+    but file remained on disk) was always reported as "RUNNING", which
+    misled operators and prevented cmd_start()/cmd_stop() from running.
+    """
+    pid = get_guardian_pid()
+    if pid is None or pid <= 0:
         return False
     try:
-        with open(PID_FILE, "r") as f:
-            pid = int(f.read().strip())
-        subprocess.run(
-            ["powershell", "-Command", f"Get-Process -Id {pid} -ErrorAction SilentlyContinue"],
-            capture_output=True, timeout=5
+        # Get-Process -ErrorAction SilentlyContinue returns the process
+        # object when alive and nothing when dead. We check stdout for
+        # the PID — if it's there, process is alive.
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"(Get-Process -Id {pid} -ErrorAction SilentlyContinue).Id"],
+            capture_output=True, text=True, timeout=5,
         )
-        return True
-    except:
+        return str(pid) in result.stdout
+    except (subprocess.TimeoutExpired, OSError):
         return False
 
 def get_guardian_pid():
@@ -274,8 +289,21 @@ def cmd_status():
     guardian_pid = get_guardian_pid()
     if is_guardian_running():
         print(f"Guardian: {green('RUNNING')} (PID {guardian_pid})")
+    elif guardian_pid is not None:
+        # PID file exists but the process is dead — STALE.
+        # This was previously silently reported as "NOT RUNNING" with no
+        # hint that a stale PID file existed; operators couldn't tell
+        # why cmd_start() thought guardian wasn't running. Auto-clean
+        # so subsequent calls don't trip over the same stale state.
+        print(f"Guardian: {red('NOT RUNNING')} "
+              f"{yellow(f'(stale PID file: PID {guardian_pid} is dead)')}")
+        try:
+            os.remove(PID_FILE)
+            print(f"  {cyan('->')} Removed stale {PID_FILE}")
+        except OSError as e:
+            print(f"  {yellow('Could not remove stale PID file:')} {e}")
     else:
-        print(f"Guardian: {red('NOT RUNNING')}")
+        print(f"Guardian: {red('NOT RUNNING')} (no PID file)")
 
     dev_mode = os.path.exists(INHIBIT_FILE)
     if dev_mode:

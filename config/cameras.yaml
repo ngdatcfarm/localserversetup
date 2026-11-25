@@ -27,22 +27,13 @@ push_notifications:
 
     '
   vapid_subject: mailto:admin@cfarm.local
-
-# Cloudflare Worker relay — optional third notification channel
-# See cfarm-relay/README.md for setup. Worker fans out to Telegram (and
-# future Discord/Email/APNs). Local WebPush + cloud sync notifications still
-# run in parallel — this is a fan-out, not a replacement.
 cf_relay:
   enabled: false
-  worker_url: "https://cfarm-relay.YOUR_SUBDOMAIN.workers.dev"
-  shared_secret: "REPLACE_WITH_OPENSSL_RAND_HEX_32_SAME_AS_WORKER_SECRET"
+  worker_url: https://cfarm-relay.YOUR_SUBDOMAIN.workers.dev
+  shared_secret: REPLACE_WITH_OPENSSL_RAND_HEX_32_SAME_AS_WORKER_SECRET
   timeout_seconds: 5.0
-  severity_threshold: "info"          # "info" | "warning" | "danger" — minimum severity to forward
-  snapshot_base_url: "https://doihong.io.vn"   # prepend to relative /snapshots/... paths
-# Brooder heating profile management (Phase 1 + 2 — 2026-09-18)
-# When false, server falls back to legacy day-age SETPOINT_TABLE for every node.
-# Cache layer (CachedProfile) + 12 endpoints under /api/brooder/profiles stay
-# live regardless; only the resolver short-circuits when this is disabled.
+  severity_threshold: info
+  snapshot_base_url: https://doihong.io.vn
 brooder:
   profiles_enabled: true
 cameras:
@@ -76,6 +67,24 @@ cameras:
 - id: '11'
   name: Camera11
   ip: 192.168.1.102
+  port: 554
+  username: admin
+  password: Abc@@1234
+  rtsp_path: /unicast/c1/s0/live
+  enabled: true
+  stream_type: main
+- id: Cam-05
+  name: "Cam tr\u1EA1i 10-cam2"
+  ip: 192.168.1.113
+  port: 554
+  username: admin
+  password: Abc@@1234
+  rtsp_path: /unicast/c1/s0/live
+  enabled: true
+  stream_type: sub
+- id: Cam-06
+  name: "Cam tr\u1EA1i v\u01B0\u1EDDn 1"
+  ip: 192.168.1.116
   port: 554
   username: admin
   password: Abc@@1234
@@ -148,15 +157,15 @@ inverter:
   reconnect_interval_seconds: 10
   timeout_seconds: 5.0
 security:
-  enabled: true                          # master kill-switch
-  model_name: "yolov8n.pt"               # YOLO model (auto-downloaded on first run)
-  inference_queue_size: 4                # drop frames if worker behind
-  motion_history: 500                    # MOG2 history
-  motion_var_threshold: 32               # MOG2 sensitivity
+  enabled: true
+  model_name: yolov8n.pt
+  inference_queue_size: 4
+  motion_history: 500
+  motion_var_threshold: 32
   default_cooldown_seconds: 60
-  default_yolo_confidence: 0.30
+  default_yolo_confidence: 0.3
   default_motion_threshold: 0.05
-  snapshot_dir: "E:\\AI\\Snapshots\\security"
-  snapshot_url_prefix: "/snapshots/security"
+  snapshot_dir: E:\AI\Snapshots\security
+  snapshot_url_prefix: /snapshots/security
   snapshot_retention_days: 30
-  worker_threads: 1                      # Phase 1: single worker
+  worker_threads: 1

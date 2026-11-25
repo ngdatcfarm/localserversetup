@@ -1,0 +1,1489 @@
+================================================================================
+BÁO CÁO TOÀN BỘ LOGIC HỆ THỐNG BROODER — THỰC TRẠNG VÀ THỰC TẾ
+================================================================================
+Ngày lập        : 2026-10-03
+Phạm vi         : TOÀN BỘ logic brooder — không chỉ PID
+                  (setpoint/profile, sensor input, controller, override,
+                   audit, firmware, monitoring, API, UI)
+Cơ sở dữ liệu   : localhost:5432 / cfarm_local (TimescaleDB, Docker)
+Broker          : localhost:1884 (Mosquitto)
+Trạng thái lúc lập báo cáo: app_8002 = HTTP 200, guardian PID 98756
+Nguồn           : đọc trực tiếp mã nguồn + truy vấn DB sống (không suy đoán)
+
+CÁCH ĐỌC BÁO CÁO NÀY
+--------------------------------------------------------------------------------
+Mọi khẳng định đều kèm đường dẫn file + số dòng. Chỗ nào ghi "[XÁC MINH DB]"
+là đã truy vấn trực tiếp, đọc được số liệu thật. Chỗ nào ghi "[SUY LUẬN]" là
+suy ra từ logic code, chưa có dữ liệu thực tế khẳng định.
+
+Bảng "THỰC TRẠNG" ở phần 11 là phần quan trọng nhất: nó phân biệt rõ cái gì
+đang chạy thật với cái gì trông như đang chạy nhưng thực ra đã chết.
+
+
+================================================================================
+MỤC LỤC
+================================================================================
+ 1. Tổng quan kiến trúc
+ 2. Mô hình dữ liệu (bảng)
+ 3. Luồng dữ liệu end-to-end
+ 4. Setpoint & Profile (đường ưu tiên)
+ 5. Nguồn nhiệt độ đầu vào cho heater (Tier-1 / Tier-2)
+ 6. Ba bộ điều khiển
+ 7. Chuỗi ưu tiên & các chế độ ghi đè
+ 8. Audit: brooder_power_history
+ 9. Firmware esp32_brooder v2.0.1
+10. Giám sát, offline, cảnh báo
+11. THỰC TRẠNG — cái gì thật, cái gì chết
+12. DANH SÁCH LỖI (xếp theo mức độ)
+13. Bảng tuning: code default vs migration seed vs DB thật
+14. Comment/tài liệu đã lỗi thời
+15. Khuyến nghị
+
+
+================================================================================
+1. TỔNG QUAN KIẾN TRÚC
+================================================================================
+
+1.1 Ba controller cùng tồn tại
+--------------------------------------------------------------------------------
+  BrooderController   src/iot/brooder_service.py:1310   singleton :2471
+  ZoneController      src/iot/brooder_service.py:2877   singleton :3821
+  HeaterController    src/iot/brooder_service.py:3847   singleton :5578
+
+  Cả 3 đều được start() trong main.py:446, :458, :470 — không cái nào bị tắt.
+
+  BrooderController : CHẠY THẬT cho node không có heater. Với node CÓ heater
+                     (tức mọi thiết bị đang dùng) thì bị chặn ở :1762-1765 và
+                     :1426-1427 → gần như no-op.
+  ZoneController    : KHÔNG còn chạy PID. Chỉ giữ member_nodes, zone.mode,
+                     phát zone_temp mỗi 20s, fan-out setpoint.
+  HeaterController  : CHẠY THẬT. Chủ sở hữu duy nhất của PID per-heater.
+
+  Ba class cùng subscribe 3 topic giống nhau (telemetry/status/lwt), lọc bằng
+  tiền tố "cfarm/brooder-". Chia sẻ cùng object BrooderNode.
+
+1.2 Ba bộ điều khiển nhiệt độ (thuật toán)
+--------------------------------------------------------------------------------
+  src/iot/inverter_temp_controller.py
+
+  InverterTempController            :60   (alias PID) — POSITIONAL, CỔ
+  IncrementalInverterController     :355  PLUS TIME — mặc định từ 30/09/2026
+  ManifestController                :698  MANIFEST — bật theo zone
+
+1.3 Thứ tự khởi động (main.py)
+--------------------------------------------------------------------------------
+  :268  load_plus_time_tuning_from_db()
+  :278  load_manifest_tuning_from_db()
+  :325  manifest_observer.observer_loop        (mỗi 300s)
+  :345  ambient_loop                           (mỗi 120s)
+  :446  brooder_controller.start()
+  :458  zone_controller.start()
+  :470  heater_controller.start()
+  :481  heater_controller.restore_manifest_from_db()
+  :491  zone_controller._adopt_heater_refs()   ← Fix B 28/09
+  :504  cmd_ack_tracker.start()
+
+1.4 Vì sao PID "chạy theo nhịp MQTT" chứ không phải timer
+--------------------------------------------------------------------------------
+  HeaterController._on_telemetry (:4097) chạy trên paho IO thread, gọi
+  schedule_coroutine(self._tick_device_heaters(...)) (:4118).
+
+  ⇒ Nhịp tick thực tế = nhịp telemetry của ESP32 = 2.0 giây (firmware :86).
+  ⇒ Cộng thêm cổng skip 4s (PID_HEARTBEAT_S = 4, :520) → sàn thời gian thật
+    giữa 2 lần tính thật là 4 giây.
+
+  Keepalive tái phát lệnh: mỗi 4s (KEEPALIVE_INTERVAL_S, :4629) — KHÔNG tính
+  lại PID, KHÔNG đụng DB.
+
+
+================================================================================
+2. MÔ HÌNH DỮ LIỆU
+================================================================================
+
+2.1 Sơ đồ quan hệ
+--------------------------------------------------------------------------------
+  barns
+    └─< brooder_zones (barn_id, is_active)
+          ├─< brooder_heaters (zone_id, device_code, channel 1|2, is_active)
+          │     └─< brooder_power_history.heater_id
+          ├─< brooder_zone_devices (zone_id, brooder_device_code, role)
+          │     └─> brooder_nodes (device_code, cycle_id)
+          ├─< brooder_zone_sensors (zone_id, sensor_device_code, sub_sensor,
+          │                         heater_id NULL, is_shared)
+          └─< brooder_zone_anchor (zone_id PK, p_star_pct, source)
+
+  cycles (brooder_profile_id) ──> brooder_profiles ──< brooder_profile_schedules
+  brooder_profiles <── brooder_profile_test_assignments >── cycles
+
+  devices (device_code) ── sensor_data / sensor_latest (hypertable + latest)
+
+2.2 Bảng then chốt
+--------------------------------------------------------------------------------
+  brooder_nodes              PK device_code
+                             FK cycle_id → cycles ON DELETE SET NULL
+                             is_active (soft delete)
+
+  brooder_zones              PK id
+                             manual_setpoint CHECK 0..45
+                             fallback_delta_c CHECK -5.0..5.0
+                             max_total_w CHECK > 0
+                             uq (barn_id, name) WHERE is_active
+
+  brooder_heaters            PK id
+                             device_code → brooder_nodes CASCADE
+                             channel SMALLINT CHECK (1,2)
+                             max_power_w CHECK >0 AND <=10000, default 1500
+                             manual_setpoint CHECK NULL or 0..45  [thêm bởi 081]
+                             uq (device_code, channel) WHERE is_active
+
+  brooder_zone_devices       KHÔNG có soft delete — chỉ hard DELETE
+                             uq_bzd (zone_id, brooder_device_code)
+                             uq_bzd_device (brooder_device_code)  ← GLOBAL
+                             ⇒ 1 ESP32 chỉ được thuộc 1 zone, không có lối
+                               thoát soft-delete.
+
+  brooder_zone_sensors       12 cột
+                             sub_sensor CHECK ('a','b') NOT NULL default 'a'
+                             heater_id → brooder_heaters ON DELETE SET NULL
+                             is_shared BOOLEAN NOT NULL DEFAULT false
+                             weight CHECK 0..10.0
+                             uq (zone_id, sensor_device_code, sub_sensor)
+                             FK sensor → devices(device_code) CASCADE
+
+  brooder_power_history      hypertable, chunk 1 ngày, retention 30 ngày
+                             PK (id, created_at)
+                             source VARCHAR(16)  ← XEM MỤC 12 LỖI-01
+                             CHECK source IN (13 giá trị)
+
+  brooder_heater_latest_power   cache last_power_pct 0..100
+                             source CHECK ('server','failsafe','manual')
+
+  brooder_profiles           emergency_cutoff_temp 35.1
+                             emergency_release_temp 34.6
+                             min_ambient_temp 5.0
+                             code UNIQUE (kể cả dòng đã soft-delete)
+
+  brooder_profile_schedules  UNIQUE (profile_id, stage_order)
+                             day_range_start/end, setpoint_target,
+                             heater_zone_limit, night_boost_offset
+
+  brooder_zone_anchor        PK zone_id
+                             source CHECK ('manual','auto','initial')
+                             p_star_pct, d_rate_c_min, r2, setpoint_at_anchor
+
+  brooder_plus_time_tuning   singleton id=1, 13 cột
+  brooder_manifest_tuning    singleton id=1, 22 cột
+
+  heater_setpoint_history    BẢNG CÓ NHƯNG RỖNG — 0 dòng  [XÁC MINH DB]
+  zone_setpoint_history      118 dòng, toàn bộ source='manual'  [XÁC MINH DB]
+  brooder_device_state       KHÔNG TỒN TẠI. Migration 084 thêm 14 cột
+                             vào bảng `devices`.
+
+  KHÔNG có scripts/085_*.sql — số bị bỏ trống. Nên xác nhận không phải mất file.
+
+
+================================================================================
+3. LUỒNG DỮ LIỆU END-TO-END
+================================================================================
+
+3.1 ESP32 → Server: HAI ĐƯỜNG ĐỘC LẬP
+--------------------------------------------------------------------------------
+  Đường A — MqttListener (generic)        src/iot/mqtt_listener.py:42-62
+    Topics: cfarm/+/heartbeat, /status, /data, /sensor, /sensor/+, /lwt,
+            /diagnostic
+    Ghi: devices, sensor_data, sensor_latest
+    Mọi handler đẩy vào asyncio.Queue (_queue_work :64) rồi _process_queue
+    (:74) — tách DB chậm khỏi paho IO thread.
+
+  Đường B — Brooder controller family     brooder_service.py:1651/3073/4093
+    Topics: cfarm/+/telemetry, /status, /lwt   (+ /cmd_ack)
+    Ghi: sensor_data, brooder_power_history, devices
+    Chủ yếu chỉ giữ state trong RAM.
+
+  ⚠ Docstring brooder_service.py:18-20 ghi topic là
+    "cfarm/brooder-+/telemetry" — SAI. Code dùng wildcard `+` rồi lọc trong
+    handler (giải thích ở :1645-1650: wildcard giữa segment không hợp lệ).
+
+3.2 Broker → DB
+--------------------------------------------------------------------------------
+  Heartbeat (mqtt_listener.py:183-459) là đường ghi chính cho liveness:
+    - Tự tạo device nếu chưa có. UPDATE-then-INSERT, có TỰ LÀNH THỜI GIAN
+      :272-320 — nếu row tồn tại theo device_code nhưng mqtt_topic khác thì
+      nhận topic firmware báo rồi thử UPDATE lại. Do lỗi
+      cfarm/esp32-2588/control vs cfarm/brooder-esp32-2588/heartbeat (:275-283)
+    - device_type lạ → device_type_id=4 'mixed' + WARNING (:340-361).
+      Cố ý LOG TO để EV-Sensor gán sai không làm hỏng sensor_hourly.
+    - Payload hỏng (heartbeat không phải dict — lỗi buffer overflow
+      esp32_brooder v1.4.7) → _store_heartbeat_minimal (:461-496): chỉ đánh
+      online, KHÔNG tự tạo device.
+
+  _apply_heartbeat_update (:498-585) — nơi 14 cột migration 084 được ghi.
+    Bất đối xứng CỐ Ý:
+      - bộ đếm tích luỹ dùng GREATEST() để gói trễ không làm GIẢM số:
+        boot_count, wdt_reset_count, brownout_count, panic_count, max_uptime_s
+      - bộ đếm runtime gán thẳng vì hợp lệ khi mất điện:
+        i2c_error_count, i2c_recovery_count, wifi_disconnect_count,
+        mqtt_disconnect_count
+
+  Sensor data (:872-1004) GHI KÉP:
+      sensor_data    (hypertable) — CỐ Ý KHÔNG có sub_sensor, vì thêm vào sẽ
+                                    phải repartition (giải thích :983-985)
+      sensor_latest  key (device_id, sensor_type, sub_sensor) qua ON CONFLICT
+
+  LWT (:587-670): đánh is_online=FALSE nhưng có CHỐT 30 GIÂY (:629-636) —
+  chỉ lật nếu last_heartbeat_at cũ hơn 30s. Lý do (:603-618): keepAlive=90
+  thì broker bắn LWT sau ~90s chỉ vì rớt 1 gói, ESP reconnect trong 10-15s.
+  Đo thật trên esp32-1168: LWT về đúng 89-92s.
+
+  Diagnostic (:722-786): reset_reason lạ → chỉ WARNING. KHÔNG tạo alert row.
+
+3.3 Dedup (migration 086)
+--------------------------------------------------------------------------------
+  Trigger BEFORE INSERT trên sensor_data, trả NULL nếu đã có
+  (device_id, time, sensor_type) trùng.
+  Lý do: firmware dual_sht76 gửi trùng ~17%.
+  Không dùng UNIQUE INDEX vì sensor_data là hypertable, chunk cũ có dữ liệu
+  trùng mqtt135_raw.
+
+  ⚠ HAI lớp dedup dễ nhầm:
+     1. Trigger này — toàn cục.
+     2. sensor_latest được ghi BẨNG BỞI mqtt_listener (ON CONFLICT tường minh)
+        VÀ BẰNG trigger DB. Migration 077/078/079 đã sửa cái bug trigger ghi
+        sub_sensor='a' mọi lúc, giẫm vĩnh viễn giá trị sub-A bằng sub-B.
+        079 bỏ qua trigger với dual_sht40.
+
+3.4 LƯU Ý QUAN TRỌNG — 3 cột telemetry chết
+--------------------------------------------------------------------------------
+  Migration 070 thêm vào sensor_data:
+      brooder_day_age, brooder_stage_id, brooder_target_temp
+  KHÔNG CÓ GÌ GHI VÀO 3 CỘT NÀY.  [XÁC MINH DB: 0 dòng]
+
+  INSERT ở đường nóng chỉ dùng 5 cột:
+      (time, device_id, sensor_type, value, unit)   brooder_service.py:1939
+
+  Day-age CÓ tính trong RAM (BrooderNode.current_day_age() :1137) nhưng chỉ
+  được nhét vào blob JSON `metadata` (:1915-1922) — mà cột đó đã bị xóa ở
+  migration 021. Blob được tạo rồi vứt đi.
+
+  Chính dự án tự thừa nhận trong docs/plus-time-discussion-log.md:263:
+  "Cột có, nhưng 0 dòng được ghi".
+
+
+================================================================================
+4. SETPOINT & PROFILE — ĐƯỜNG ƯU TIÊN
+================================================================================
+
+4.1 Thang ngày tuổi mặc định (hardcode)
+--------------------------------------------------------------------------------
+  brooder_service.py:411-420
+      SETPOINT_TABLE = [
+          (1,   3,  33.5),
+          (4,   7,  32.0),
+          (8,  14,  29.5),
+          (15, 21,  27.0),
+          (22, 28,  25.0),
+          (29, 999, 22.0),
+      ]
+      DEFAULT_SETPOINT_C = 33.5
+
+  calc_setpoint_for_day_age (:990-997): day_age < 1 → 33.5.
+  Nhánh return SETPOINT_TABLE[-1][2] không bao giờ chạy (dải cuối tới 999).
+
+4.2 Đường ưu tiên — LẶP LẠI Y HỆT Ở 4 NƠI
+--------------------------------------------------------------------------------
+  1. manual_setpoint           → trả THẌ, KHÔNG clamp
+  2. profile stage + night_boost (nếu ban đêm) → min(..., 34.6)
+  3. calc_setpoint_for_day_age → KHÔNG clamp
+  4. DEFAULT_SETPOINT_C = 33.5
+
+  4 bản sao: BrooderNode.current_setpoint  :1120-1135
+             Heater.current_setpoint      :2580-2597
+             Zone.current_setpoint        :2819-2834   (LEGACY, chỉ để echo API)
+
+  ⚠ BẤT ĐỐI XỨNG CLAMP: chỉ nhánh profile clamp ở 34.6. manual_setpoint
+    có CHECK DB 0..45 ⇒ operator đặt 45°C sẽ đi thẳng vào setpoint của PID,
+    né hoàn toàn mốc 34.6 phía server.
+
+4.3 MAX_SAFE_TEMPERATURE = 34.6
+--------------------------------------------------------------------------------
+  brooder_service.py:437. Hạ từ 38.0 ngày 18/09/2026.
+  Comment :421-436 ghi rõ: firmware v2.0.1 là PURE ACTUATOR, BỎ QUA trường
+  `setpoint` trong payload ⇒ chốt quá nhiệt 35.1/34.6 kiểu cũ KHÔNG CÒN trong
+  firmware. Tín hiệu tối đa duy nhất còn lại: relay bimetal cơ 38°C trên dây L.
+  Operator đã được báo ngày 30/09 và chọn không khôi phục.
+  build_setpoint_payload (:474-490) vẫn gửi "max_safe": 34.6 mỗi lần.
+
+4.4 Profile — cột tồn tại nhưng KHÔNG AI GHI
+--------------------------------------------------------------------------------
+  migration 069 thêm cycles.brooder_profile_id FK → brooder_profiles.
+  KHÔNG CÓ ROUTE, PAGE, INSERT, UPDATE NÀO ghi cột này.
+  Grep toàn repo chỉ có 2 migration + 4 chỗ ĐỌC trong brooder_service.py
+  (:2175, :2182, :3466, :3473).
+
+  ⇒ Đường gắn profile vào cycle thật DUY NHẤT là test assignment có thời hạn
+    (POST /profiles/{id}/apply-test, 1-168 giờ, tự hết hạn).
+
+  Profile seed (migration 071) — hill_chicken_standard / "Gà thả vườn tiêu chuẩn":
+      stage  days     setpoint  heater_limit  hum      night_boost
+      1      1-3      33.5      35.5 ⚠        60/70    0.5
+      2      4-7      32.0      34.0          60/65    0.5
+      3      8-14     29.5      31.5          55/65    0.5
+      4      15-21    27.0      29.0          55/65    0.5
+      5      22-28    25.0      26.5          55/60    0.0
+      6      29-999   22.0      24.0          55/60    0.0
+
+  ⚠ stage 1 heater_limit = 35.5 VƯỢT FIRMWARE_EMERGENCY_LATCH_C = 35.1.
+    Migration 071:8-14 ghi rõ đây là vi phạm CỐ Ý, được phép cài. Validator
+    API chặn mọi sửa mới vượt 35.1. Đọc dữ liệu cũ dùng
+    ScheduleStage.model_construct (:283-305) để né validate.
+  ⚠ heater_zone_limit ĐƯỢC LƯU + hiển thị, nhưng KHÔNG đường điều khiển nào
+    đọc nó. Nó là metadata chết.
+
+  Kết quả thực tế: vì hill_chicken_standard gần như chắc chắn KHÔNG được gắn
+  vào cycle nào, mọi zone đang chạy SETPOINT_TABLE hardcode. Hai nguồn TRÙNG
+  SỐ, nên triệu chứng sẽ là VÔ HÌNH — profile trông như đã xong mà hành vi
+  không đổi một chút nào.
+
+4.5 Ban đêm
+--------------------------------------------------------------------------------
+  night = (now_hcm().hour >= 18) or (hour < 6)   →  [18:00, 06:00) HCM
+  (:2164, :2277). Chỉ áp dụng khi profile branch có hiệu lực.
+
+4.6 Lỗi múi giờ
+--------------------------------------------------------------------------------
+  brooding_start_date lấy từ cycles.start_date (cột DATE) so với date.today()
+  — tức NGÀY MÁY CHỦ, không phải now_hcm(). Quanh nửa đêm UTC day-age có thể
+  lệch 1 so với cờ ban đêm dùng HCM.
+
+4.7 Gộp setpoint khi publish ra ESP32 nhiều kênh
+--------------------------------------------------------------------------------
+  Cố ý dùng MAX chứ không phải trung bình:
+    :4438-4439  avg_sp = max(per_heater_sp) — firmware dùng setpoint làm tham
+                chiếu NVS cho FAILSAFE, trộn 24°C và 31°C sẽ là firmware hội tụ
+                về sai giá trị
+    :4697      keepalive cũng max
+  Ngược lại CÔNG SUẤT thì lấy TRUNG BÌNH số nguyên (:4428, :4700).
+
+
+================================================================================
+5. NGUỒN NHIỆT ĐỘ ĐẦU VÀO CHO HEATER
+================================================================================
+
+5.1 Tier-1 — SQL thật (brooder_service.py:4533-4563)
+--------------------------------------------------------------------------------
+  SELECT bzs.sensor_device_code, bzs.weight, bzs.sub_sensor,
+         sl.value AS temp, sl.time AS last_seen, bzs.is_shared
+  FROM brooder_zone_sensors bzs
+  LEFT JOIN devices d ON d.device_code = bzs.sensor_device_code
+  LEFT JOIN sensor_latest sl
+         ON sl.device_id = d.id
+        AND sl.sensor_type = $3              -- 'temperature'
+        AND sl.sub_sensor IS NOT DISTINCT FROM bzs.sub_sensor
+  WHERE bzs.zone_id = $1 AND (
+          bzs.heater_id = $2
+       OR (bzs.is_shared = TRUE AND bzs.heater_id IS NULL)
+  )
+  ORDER BY bzs.id
+
+  Ngữ nghĩa: một dòng sensor nuôi heater khi (a) gắn trực tiếp
+  heater_id = h.id, hoặc (b) dòng zone-pool (is_shared=TRUE, heater_id NULL)
+  thì nuôi MỌI heater trong zone.
+
+  ⚠ `IS NOT DISTINCT FROM` là CỐ Ý. Phải dùng vì phép `=` thường trả NULL khi
+    sub_sensor NULL — sensor shared không gắn tag sẽ không bao giờ join được
+    (server bug v1.4.2 số 7).
+
+5.2 Lọc & trộn
+--------------------------------------------------------------------------------
+  blend_zone_temp (:942-980): loại reading cũ hơn ZONE_TEMP_STALE_S = 180s,
+  loại weight <= 0, trả trung bình có trọng số.
+  Lọc thông thấp: lpf = 0.3*value + 0.7*lpf (:4576-4580), mẫu đầu tiên seed.
+
+5.3 Tier-2 — dự phòng (brooder_service.py:4583-4613)
+--------------------------------------------------------------------------------
+  Quét zone_controller.zones[h.zone_id].member_nodes, chọn node có
+  last_telemetry_at CŨ NHẤT, yêu cầu age <= 180s, chặn reading SHT40 vô lý
+  (raw < 5.0 hoặc > 50.0), RESET bộ lọc, trả raw - h.fallback_delta_c.
+
+  ĐÂY LÀ ĐIỂM YẾU CỐT LÕI: member_nodes chỉ chứa BrooderNode của heater-ESP32.
+  Firmware v2.0.1 pure-actuator KHÔNG CÓ SHT40 ⇒ last_temp_min luôn None ⇒
+  Tier-2 luôn rỗng. Nếu Tier-1 cũng miss → (None, "no-input") → PID không
+  bao giờ chạy. Đây chính là lỗi "PID kẹt" gặp ở Zone 49 ngày 27/09.
+
+5.4 Bốn giá trị trả về
+--------------------------------------------------------------------------------
+  (h.last_pid_input_lpf, "heater-zone")          :4581  Tier-1 có giá trị
+  (None, "local+delta-glitch")                   :4610  Tier-2 ngoài [5,50]
+  (raw - fallback_delta_c, "local+delta")         :4613  Tier-2 sạch
+  (None, "no-input")                             :4615  không có gì
+
+  ⚠ Hai vấn đề:
+    1. Cả khối Tier-1 bọc try/except → sensor_rows = [] ở MỨC DEBUG (:4564).
+       Lỗi DB hạ xuống Tier-2 im lặng, không ai thấy.
+    2. `pid_source` trả về bị NÉM Ở chỗ gọi (:4205) — biến có tồn tại nhưng
+       không đọc. Chuỗi "source" thật sự ghi audit là từ vực khác (mục 8).
+
+5.5 Hợp đồng is_shared khi INSERT
+--------------------------------------------------------------------------------
+  ZoneSensorAttach / ZoneSensorAdd (routes/brooder.py:126-144) dùng
+  @model_validator(mode="after") → is_shared = (heater_id is None) khi
+  người gọi không chỉ định.
+  Ba model đều có validator chặn mâu thuẫn (brooder.py:994-1024, :1279-1327):
+    "Cannot set is_shared=FALSE with heater_id=null — zone-pool sensors must
+     be is_shared=TRUE so HeaterController Tier-1 query matches them."
+    "Cannot set is_shared=TRUE with heater_id=<id> — per-heater sensors are
+     per-heater only."
+
+
+================================================================================
+6. BA BỘ ĐIỀU KHIỂN NHIỆT ĐỘ
+================================================================================
+
+6.1 Positional PID (CỔ — gần như không dùng)
+--------------------------------------------------------------------------------
+  Hằng số hardcode, KHÔNG có trong DB, KHÔNG per-zone:
+      PID_KP = 8.0                brooder_service.py:547
+      PID_KI = 1.0                :553
+      PID_KD = 25.0               :554
+      PID_OUTPUT_LIMITS = (0,100) :555
+      PID_SAMPLE_TIME_S = 2.0     :556
+      PID_SLEW_RATE_PER_SEC = 25.0 :561
+      PID_MIN_STEP_PCT = 23.0     :570   ← KHÔNG có tác dụng, xem LỖI-04
+      PID_MAX_STEP_PCT = 70.0     :571   ← KHÔNG có tác dụng
+
+  Thuật toán (inverter_temp_controller.py:175-266), theo thứ tự:
+    1. Cắt mềm TRƯỚC: input > setpoint + 0.5 → target = 0, integral = 0,
+       d = 0, BỎ QUA slew
+    2. err = setpoint - input; p = Kp*err
+    3. integral += Ki*err*dt, clamp [0,100] (chống windup đối xứng)
+    4. d = -Kd*(input - last_input)/dt  ← D-TRÊN-MEASUREMENT, không giật khi
+       đổi setpoint
+    5. target = p + integral + d, clamp (0,100)
+    6. Slew + min/max step (chỉ khi có _last_output và không cắt mềm)
+    7. clamp lại, lưu _last_output
+
+  dt lấy từ đồng hồ thật kể từ tick trước, clamp [0.1, 30.0]. Lần đầu
+  last_pid_input_at = None → dùng sample_time 2.0.
+  ⇒ PID_SAMPLE_TIME_S chỉ có tác dụng ở đúng lần gọi đầu tiên.
+
+  Đơn vị đầu ra: 0-100 PHẦN TRĂM. Không có thang 0-255 ở module này.
+  max_power_w (1500 W) chỉ là metadata, KHÔNG nhân vào output.
+
+  ⚠ Heater.compute_power (:2616) và Heater.pid KHÔNG BAO GIỜ được gọi trong
+    đường heater. InverterTempController giờ CHỈ dùng cho BrooderNode.
+  ⚠ Tham số skip_slew được tài liệu mô tả cho nhánh boost→PID snap mà chuỗi
+    hiện tại không còn thực hiện (override_just_ended = False, :4250).
+
+6.2 PLUS TIME — mặc định từ 30/09/2026
+--------------------------------------------------------------------------------
+  IncrementalInverterController — inverter_temp_controller.py:355
+  Khởi tạo lười, mỗi Heater một instance (brooder_service.py:2646-2711).
+
+  14 khóa mặc định (brooder_service.py:587-594):
+      kp 14.0            ki 0.03          kd 20.0
+      deadband_c 0.20    max_delta_per_cycle 5.0
+      min_output_pct 0.0 max_output_pct 95.0
+      t_band_c 0.8       t_over_c 0.5     ramp_rate_c_per_min 0.4
+      trim_rate_pct 2.0  descent_scale 2.0  min_step_pct 12.0
+
+  BOUNDS (:598-606) — thêm 1 khóa mới thì phải khai 4 nơi, xem 6.2.4
+
+  Luật (inverter_temp_controller.py:493-614), theo đúng thứ tự:
+   1. dt: mặc định 4.0, clamp [0.1, 30.0]
+   2. CẮT QUÁ NHIỆT: temp_c >= setpoint + t_over_c → xuống thẳng
+      min_output_pct, reset sai số, KHÔNG slew
+   3. Setpoint smoother: _sp_internal đi từng bước về setpoint tốc độ
+      ramp_rate_c_per_min/60 °C/s × dt
+   4. ĐÁNH GIÁ TỐC ĐỘ LIÊN TỤC (thay thế Zone1/Zone2 nhị phân cũ):
+          span   = max(t_band_c - deadband_c, 1e-6)
+          excess = max(0, |err| - deadband_c)
+          rate   = max_delta_per_cycle * min(1, excess / span)
+          if err < 0:  rate *= descent_scale
+      ⚠ descent_scale = 2.0 nhân CHỈ ở phía NÓNG (err<0, tức CẮT công suất),
+        vì cắt thì an toàn, cộng lại thì không.
+        Bóu giá trị [1.0, 5.0] để không đảo chiều.
+   5. Kênh trim (luôn chạy):
+          delta_u = Kp*(e - e_last) + Ki*e*dt + Kd*(e - 2*e_last + e_prev)/dt
+          clamp ±trim_rate_pct
+   6. Fast drive: delta_u += ±rate (chỉ khi rate > 0)
+   7. Chặn slew tuyệt đối: ±max_delta_per_cycle
+   8. Sàn min step: min(min_step_pct, max_delta_per_cycle)
+   9. Bootstrap: nếu chưa có output → khởi tạo
+      (min_output + max_output)/2
+  10. output = clamp(_current_output + delta_u, min_output, max_output)
+  11. Xoay lịch sử sai số
+
+  Vì sao bỏ Zone1/Zone2: nhị phân tạo giật full-slew tại biên t_band và bò 1%
+  mỗi tick bên dưới — đo thật trên zone 49 có 199/226 lần tăng đúng +1%.
+
+  Cache & tái tạo: _tuning_hash (:615) so với _init_tuning_hash của controller;
+  đổi bất kỳ trọng số nào thì TẠO LẠI controller, nạp lại _current_output từ
+  h.last_power_pct ⇒ chuyển mượt, không giật (:2669-2700).
+
+  ⚠ Công tắc BẬT/TẮT là no-op: activate_plus_time (:5314) bỏ qua tham số
+    enabled và luôn trả plus_time_active: True. _plus_time_active_for_heater
+    (:5353) literally `return True`. Không có đường tắt.
+
+6.2.4 Thêm MỘT khóa tuning mới — phải sửa 4 nơi
+--------------------------------------------------------------------------------
+   1. PLUS_TIME_TUNING_DEFAULTS        brooder_service.py:587
+   2. PLUS_TIME_TUNING_BOUNDS           :598
+   3. PlusTimeTuningRequest             routes/brooder.py:2507-2525
+   4. Migration thêm cột vào brooder_plus_time_tuning (seed phải khớp DEFAULTS
+      — hợp đồng ghi ở migration 095:42-43)
+   Ngoài ra: constructor tại :2672-2687 và :1186-1199 phải GỌI TÊN khóa mới,
+   nếu không nó âm thầm lấy mặc định của class.
+
+   ⚠ Ghi chú: KHÔNG có symbol PLUS_TIME_FIELDS nào trong src/ (đã grep).
+     Ghi chú memory cũ nói "4 nơi" là đúng, nhưng tên PLUS_TIME_FIELDS thì
+     không tồn tại — tên thật là 4 nơi liệt kê trên.
+
+6.3 MANIFEST — giữ quanh điểm cân bằng P*
+--------------------------------------------------------------------------------
+  ManifestController — inverter_temp_controller.py:698
+  State: _current_output, _last_temp, _last_corr.
+  ⚠ Anchor p_star_pct được TRUYỀN VÀO MỖI LẦN GỌI (:752-761), không cache
+    trong controller.
+
+  Thuật toán __call__(temp_c, p_star_pct):
+   1. Quá nhiệt: temp >= setpoint + t_over_c → min_output, KHÔNG slew/deadband
+   2. Deadband TRỪ theo độ lớn, clamp ở 0 để GIỮ DẤU (:781-787).
+      Comment cảnh báo rõ: `e - deadband*sign(e)` là LỖI DẤU.
+   3. Hai tầng gain (:806-808):
+          far = |err| >= fast_err_c (0.3)
+          kp  = kp_far (40.0) nếu far, ngược lại kp_manifest (12.0)
+          corr = clamp(kp * e_eff, ±corr_band_pct)
+   4. target = clamp(p_star + corr, min_output, max_output)
+   5. Slew theo TẦNG, tính mỗi TICK không phải mỗi giây (:835-845):
+          cap = fast_step_pct (20.0) nếu far, ngược lại slow_step_pct (2.0)
+   6. KHÔNG CÓ THÀNH PHẦN TÍCH PHÂN — CỐ Ý. Hàng anchor chính là bộ tích phân
+      (docstring :678-688). Vì vậy MANIFEST_TUNING_DEFAULTS không có `ki`.
+
+  22 khóa mặc định (:740-806). Giá trị DB thật xem mục 13.
+
+6.4 MANIFEST observer — bộ tự chỉnh anchor
+--------------------------------------------------------------------------------
+  manifest_observer.py, chạy mỗi INTERVAL_S = 300 giây.
+  Thứ tự kiểm tra chặn trong observe_zone (:193):
+    1. Không có hàng anchor                       → "no anchor row"
+    2. anchor.source == 'manual'                  → state="operator_owned",
+                                                   KHÔNG BAO GIỜ đụng
+    3. heater_controller.manifest_active_for_zone(zone) false → bỏ qua
+    4. _override_active: có brooder_power_history source IN ('boost','standby')
+       trong 2 phút gần nhất                      → bỏ qua
+    5. Setpoint đổi gần đây (obs_window_min)      → bỏ qua
+    6. Chỉ setpoint TƯỚNG MINH mới tính; setpoint theo profile/ngày-tuổi
+       trả None → "no explicit setpoint"          → bỏ qua
+    7. resolve_zone_devices: sensor phải là dòng is_shared=TRUE, weight cao nhất
+    8. Chuỗi nhiệt độ bucket 30s, avg; cần
+       len >= max(4, window*60/30/4)
+    9. |err| > obs_max_dev_c (1.5)                → bỏ qua, chỉ ghi nhận
+   10. |err| <= obs_deadband_c (0.15)             → state="holding", giữ anchor
+   11. Ngược lại: step = obs_ki * err * 5, clamp ±obs_max_step_pct,
+       clamp [min_output, max_output], UPDATE ... WHERE source <> 'manual'
+   12. ★ SAU ĐÓ gọi heater_controller.set_manifest_anchor(zone_id, new_p)
+       (:310). KHÔNG có bước này thì hàng DB và UI đã đổi nhưng vòng lặp vẫn
+       phát giá trị cũ chụp lúc bật — đây chính là LỖI mà
+       tests/test_manifest_anchor_sync.py khóa lại.
+
+  [XÁC MINH DB] cả zone 49 và zone 50 đều có source='manual'
+      zone 49: p_star 50.0, r2 0.4683, d_rate 0.00480
+      zone 50: p_star 49.0, r2 0.4717, d_rate NULL
+  ⇒ HAI ZONE ĐỀU ĐANG Ở CHẾ ĐỘ operator_owned.
+  ⇒ OBSERVER KHÔNG BAO GIỜ TỰ CHỈNH anchor cho zone 49/50.
+
+6.5 Ambient feedforward — CÓ ĐƯỜNG DÂN, NHƯNG GAIN = 0
+--------------------------------------------------------------------------------
+  ambient_feedforward.py:61
+      compute_bias(t_ambient, t_ref, gain, clamp_pct=15.0)
+      = clamp(gain * (T_ref - T_ambient), ±15.0)
+      trả 0.0 NGAY DÒNG ĐẦU nếu gain == 0 (trước khi đọc input nào)
+
+  ⚠ SỬA NHẦM LẦN THƯỜNG GẶP: memory cũ ghi "EV-Sensor chỉ để hiển thị".
+    Điều đó KHÔNG CÒN ĐÚNG. main.py:345-373 có ambient_loop chạy vĩnh viễn
+    mỗi 120s, gọi ev_sensor_service.get_current_ambient() rồi đẩy vào
+    heater_controller.set_ambient(). Bias được cộng vào anchor tại
+    _manifest_active_for_heater (:5107).
+    Mô tả đúng: ĐÃ ĐẤU NỐI, ĐANG THU THẬP, NHƯNG GAIN GIM VỀ 0 NÊN HIỆU ỨNG
+    BẰNG 0. Có lẽ ghi chú ở main.py:362-364 (chỉ truy vấn T_ref khi gain ≠ 0)
+    là bằng chứng tác giả định sẽ bật sau.
+  ⚠ Audit note cố ý trích anchor KHÔNG có bias (_manifest_anchor_for_heater
+    :5109, dùng ở :4377-4379) để giá trị hiển thị khớp với DB.
+
+6.6 manifest_estimator.py — ĐÃ BỊ THAY THẾ
+--------------------------------------------------------------------------------
+  Còn dùng cho: resolve_zone_devices (:201), get_anchor (:370),
+                set_anchor_manual (:386), is_stale (:572), zone_setpoint (:646)
+  CHẾT trong server:
+      estimator_loop (:666), refresh_all_anchors (:602), apply_measurement (:478)
+      — main.py:325 chạy observer_loop, không có caller nào khác.
+  Lý do: hồi quy trả về 79% cho zone 49 trong khi operator đo tay được ~52%
+  (manifest_observer.py:5-17, main.py:309-321).
+
+
+================================================================================
+7. CHUỖI ƯU TIÊN & CHẾ ĐỘ GHI ĐÈ
+================================================================================
+
+7.1 Thứ tự ưu tiên
+--------------------------------------------------------------------------------
+  boost > standby > MANIFEST > PLUS TIME     brooder_service.py:4226-4241
+
+7.2 Vòng lặp xử lý mỗi heater mỗi tick (:4199-4416)
+--------------------------------------------------------------------------------
+   1. if not h.enabled → bỏ qua
+   2. if temp is None → bỏ qua (KHÔNG có đầu ra thay thế)
+   3. Nếu BẤT KỲ heater nào trong zone có power_publish_inhibited → return
+      cả thiết bị (:4166)
+   4. Skip gate (:4268-4271): input giống hệt VÀ (now - last_pid_input_at) < 4s
+      → dùng lại h.last_power_pct, ghi heartbeat. override_just_ended hard-code
+      False (:4250).
+   5. BOOST (:4344-4357): out = max(boost_pct, controller_out), rồi
+      sync_controller(out, temp) — controller VẪN CHẠY và được đồng bộ, để khi
+      thoát boost không bị giật. Thêm: gọi _reset_errors(temp) khi rời boost
+      (:4261-4262).
+   6. STANDBY (:4358-4366): tính rồi bỏ, sync controller về standby_pct, phát
+      standby_pct.
+   7. MANIFEST (:4367-4379): out = h.compute_power_manifest(temp, manifest_pct)
+   8. PLUS TIME (:4380-4383): out = h.compute_power_plus_time(temp)
+
+7.3 Giới hạn & đặc tính của các chế độ
+--------------------------------------------------------------------------------
+  boost    duration_s 0..60 (0 = hủy), power_pct 1..100        :4772-4775
+  standby  power_pct 1..100                                   :4927
+  Bật boost thì hủy standby và ngược lại (:4786, :4940)
+  ★ CẢ HAI CHỈ CÓ TRONG RAM. KHÔNG lưu DB. Restart là mất. (:3880-3889)
+  ★ MANIFEST là chế độ DUY NHẤT được vũ trang lại khi boot qua
+    restore_manifest_from_db (:5165), và cố ý đặt since = anchor.updated_at
+    (KHÔNG phải now()).
+
+7.4 Endpoint
+--------------------------------------------------------------------------------
+  POST /zones/{id}/boost        :2118   + _force_boost_publish (:2155)
+                                        → UI thấy trong ~100ms thay vì ≤5s
+  POST /zones/{id}/standby      :2193   + _force_standby_publish (:2228)
+  POST /zones/{id}/plus-time    :2264   ★ KHÔNG có force publish
+  POST /zones/{id}/manifest     :2319   trả 400 kèm lý do tiếng Việt nếu
+                                        chưa có anchor
+
+
+================================================================================
+8. AUDIT: brooder_power_history
+================================================================================
+
+8.1 13 giá trị source được phép
+--------------------------------------------------------------------------------
+  pid, setpoint_change, mode_change, manual_override,
+  heater_setpoint_change, heater_mode_change,
+  cmd_ack, cmd_ack_timeout, boost, standby,
+  pid_heartbeat, plus_time, manifest
+
+  Mỗi giá trị mới đều cần một migration DROP + CREATE lại CHECK:
+      081  heater_setpoint_change, heater_mode_change
+      087  cmd_ack, cmd_ack_timeout
+      088  boost
+      089  standby
+      093  pid_heartbeat
+      094  plus_time
+      099  manifest
+
+8.2 Số dòng thật trong DB
+--------------------------------------------------------------------------------
+  [XÁC MINH DB]
+      cmd_ack             421 412
+      pid                 249 506
+      plus_time            45 958
+      manifest             30 560
+      pid_heartbeat        12 661     ← dòng cuối 2026-09-30 01:48:40Z
+      cmd_ack_timeout       6 058
+      mode_change           5 314
+      boost                   290
+      standby                  58
+      setpoint_change           4
+      heater_setpoint_change     0     ← KHÔNG BAO GIỜ có dòng nào
+      heater_mode_change         0     ← KHÔNG BAO GIỜ có dòng nào
+
+8.3 Quy tắc ghi
+--------------------------------------------------------------------------------
+  ★ CHỈ GHI KHI CÔNG SUẤT ĐỔI (:4398), so với h.last_power_pct_recorded.
+    Không đổi → rơi xuống heartbeat (:4413).
+  ⇒ HAI DÒNG LIÊN TIẾP KHÔNG PHẢI HAI TICK LIÊN TIẀP. Không join được với
+    dữ liệu theo thời gian.
+  ⇒ Nguồn tick-resolution thật là sensor_data sensor_type='brooder_power'
+    (đúng 5.00s).
+
+8.4 Heartbeat
+--------------------------------------------------------------------------------
+  _maybe_record_pid_heartbeat (:123-158) — throttle PID_HEARTBEAT_AUDIT_S,
+  đọc từ env BROODER_PID_HEARTBEAT_S, mặc định 30 (:527).
+  ⚠ Nó ghi source = source (tức 'plus_time' | 'manifest' | 'boost' | 'standby')
+    chứ KHÔNG ghi 'pid_heartbeat'. Docstring :136-138 giải thích: trước đây
+    hard-code 'pid_heartbeat' làm nhãn sai mọi heartbeat của PLUS TIME.
+  ⚠ Hệ quả: heartbeat KHÔNG CÒN phân biệt được với dòng thay đổi thật ở cột
+    source. Chỉ còn phân biệt được qua trường note ('skip idle 123s' /
+    'compute idle 5s').
+    Nhánh badge 'pid_heartbeat' ở brooder-detail.js:312,328 đã chết cho dòng mới.
+  ⚠ tests/test_plus_time_tuning.md §3 của docs vẫn đếm dòng pid_heartbeat như
+    một chẩn đoán — sai.
+
+8.5 Sổ cạm bẫy im lặng (lặp lại)
+--------------------------------------------------------------------------------
+  _record_power_change (:60-90) nuốt MỌI exception ở MỨC DEBUG:
+      except Exception as e:
+          logger.debug(f"brooder_power_history insert skipped: {e}")
+  Không có dòng, không có lỗi nhìn thấy từ operator.
+
+
+================================================================================
+9. FIRMWARE esp32_brooder v2.0.1
+================================================================================
+  firmware/esp32_brooder/esp32_brooder.ino — 465 dòng
+  FIRMWARE_VERSION = "2.0.1"  :54
+
+9.1 Không có gì cả trong firmware
+--------------------------------------------------------------------------------
+  KHÔNG SHT40, KHÔNG PID cục bộ, KHÔNG NVS (:23-34).
+  Payload /power chỉ nhận {cmd_id?, ch1, ch2} hoặc {cmd_id?, power} (:257-264).
+  ★ MỌI TRƯỜNG KHÁC (zone_temp, setpoint, profile) BỊ BỎ QUA (:242).
+
+  ⇒ server.last_temp_min luôn None với mọi node v2.x
+  ⇒ Tier-2 của PID không bao giờ có dữ liệu
+  ⇒ setpoint trong payload chỉ còn ý nghĩa làm tham chiếu failsafe phía
+    firmware, không điều khiển gì
+
+9.2 Đường DAC
+--------------------------------------------------------------------------------
+  setChannelPower (:127-149):
+      dac = map(constrain(pct,0,100), 0, 100, 0, 255)
+      DAC1 = GPIO 25, DAC2 = GPIO 26 (:62-63)
+      ⚡ Chặn rò 4mA (:131-134): khi POWER_ENABLE_PIN KHÔNG được nối
+        (#if POWER_ENABLE_PIN < 0), dac trong khoảng (0,3) bị ép về 0 —
+        DAC nhỏ khác 0 vẫn rò qua tầng V→I của op-amp.
+
+  POWER_ENABLE_PIN = GPIO 27:
+      setup() kéo LOW (:341-344) rồi cả 2 kênh về 0 (:388-389)
+      ⇒ khởi động hoàn toàn cắt điện, chờ server
+      mỗi lần ghi: anyActive = (ch1>0 || ch2>0) → HIGH/LOW (:145-148)
+      ⇒ khi cả 2 kênh 0%, module V→I bị cắt hoàn toàn, không tiêu tĩnh
+
+9.3 cmd_ack
+--------------------------------------------------------------------------------
+  sendAck (:186-199) — IM LẶNG NẾU cmd_id == 0 (:187).
+  StaticJsonDocument<128>, buffer 160 byte, publish tường minh
+  publish(topic, (const uint8_t*)buf, n, false) — ĐÚNG, tránh bẫy cắt 256
+  byte của PubSubClient ghi trong docs/new_device_checklist.md.
+  Phát ra ở MỌI /power, kể cả bị từ chối (:282, :285).
+
+  Server: CmdAckTracker (:216-403)
+      sweep loop 1 Hz (:341); quá CMD_ACK_TIMEOUT_S = 5.0s → ghi
+      source='cmd_ack_timeout' + WARNING
+      ★ BỎ QUA keepalive (:368-369) để tránh ~28k dòng/ngày/thiết bị
+      _on_cmd_ack (:290-319) giờ là thân rỗng chỉ có comment — nhánh
+      heater_disabled của v1.5.4 đã bị xóa, biến entry/last entry không dùng.
+
+9.4 Failsafe cửa sổ 18:30 - 07:00
+--------------------------------------------------------------------------------
+      SERVER_TIMEOUT_MS = 60000   :69
+      FAILSAFE_POWER_PCT = 50     :79     (theo DAC channel, 0-100% =
+                                              1500W/channel ⇒ 750W/ch =
+                                              1500W tổng cho zone 2 kênh)
+      cửa sổ 18*60+30 → 7*60       :83-84
+  KHÔNG CÓ NTP. Đồng hồ lấy từ trường `ts` của payload /power (ISO-8601 UTC),
+  lấy ký tự 11-12 cộng 7 (:157-165), rồi chạy bằng millis() (:168-172).
+  ⚡ inFailsafeWindow (:176-180) TRẢ TRUE KHI CHƯA BIẾT GIỜ (:178) —
+    giờ không rõ thì coi như đêm. Đây là hướng an toàn.
+  ⚡ Cửa sổ được đánh giá LIÊN TỤC chứ không chỉ lúc mất kết nối (:423-438),
+    có comment tường minh: server chết lúc 17:00 vẫn phải bật lúc 18:30 và
+    tắt lúc 07:00.
+  ⚡ NGOÀI CỬA SỔ khi server chết → 0% (:433-437), TƯỚNG MINH.
+  Lịch sử giá trị: 20 → 40 (27/09) → 50 (30/09), ghi ở comment :71-78.
+
+  ⚠ Header comment :18-20 và :26 vẫn ghi 40% trong khi hằng số là 50.
+
+9.5 Watchdog & MQTT
+--------------------------------------------------------------------------------
+  WDT_TIMEOUT_S = 30 (:88), trigger_panic = true (:375-385).
+  esp_task_wdt_reset() đầu mỗi loop() (:397).
+  ⇒ Treo 30s là PANIC và reboot. Reboot ĐƯỢC BÁO CÁO nhưng KHÔNG NGĂN:
+      boot_count / wdt_reset_count ghi vào devices, và KHÔNG CÓ ALERT server
+      nào dù chỉ số index idx_devices_abnormal_reset đã tạo cho mục đích đó.
+
+  MQTT: setKeepAlive(90), setSocketTimeout(3) (:371-372)
+        throttle 5s cho cả WiFi lẫn MQTT (:292-330)
+        loop() tuần tự: WiFi → MQTT → mqttClient.loop() (:400-406)
+        client id "brooder_{device_code}" (:307) — tách khỏi namespace
+        cfarm/{code}, đó là lý do 3 controller dùng wildcard '+'
+        LWT retained QoS 1 (:314)
+        kết nối xong: subscribe power, publish retained {"status":"online"},
+        rồi ĐẨY NGAY telemetry + heartbeat (:325-326)
+
+  Nhịp động (đã đổi, server còn tư tưởng cũ):
+      TELEMETRY_INTERVAL_MS = 2000  :86   (giảm 5s→2s ngày 29/09)
+      HEARTBEAT_INTERVAL_MS = 30000 :87   (giảm từ 60s)
+
+
+================================================================================
+10. GIÁM SÁT, OFFLINE, CẢNH BÁO
+================================================================================
+
+10.1 Ba cơ chế liveness — không cái nào brooder-specific
+--------------------------------------------------------------------------------
+  LWT (broker đẩy)          theo sự kiện   chốt 30s   mqtt_listener.py:587
+  Sensor-fallback bump      ≥30s/thiết bị  n/a        :887-911
+  check_offline sweep       mỗi 60s       180s       main.py:117-131
+
+  Ngưỡng 180s được giải thích là "3× HEARTBEAT_INTERVAL_MS 60s" — nhưng
+  firmware hiện đã xuống 30s (ino:87). ⇒ Biên thực tế là 6×, ngưỡng 180s
+  thận trọng hơn mức tính. Comment lỗi thời.
+
+  Sweep ghi: devices.is_online, devices.updated_at. KHÔNG gì khác.
+  ★ KHÔNG CÓ ALERT, KHÔNG PUSH, KHÔNG TELEGRAM.
+
+10.2 Liveness riêng của lớp brooder — tách hẳn, có thể mâu thuẫn
+--------------------------------------------------------------------------------
+  TELEMETRY_STALE_S = 120 (:438)  ← KHÁC 180
+  BrooderController._mark_stale_nodes (:2097-2112): 60s loop, quá 120s →
+      mode='stale' + ghi audit mode_change
+  ZoneController._mark_stale_zones (:3403-3417): zone chỉ stale khi KHÔNG
+      member nào còn telemetry. ⚠ ĐƯỜNG NÀY GHI mode='stale' KHÔNG CÓ DÒNG
+      AUDIT NÀO (đối chiếu :2109-2112).
+  HeaterController._on_lwt (:4127-4139): 1 dòng source='heater_mode_change'
+      cho mỗi heater trên thiết bị.
+
+  ⇒ devices.is_online (180s) và BrooderNode.mode (120s) là HAI hệ độc lập,
+    có thể mâu thuẫn nhau tới 1 phút.
+
+10.3 zone.mode — chỉ vào, không ra
+--------------------------------------------------------------------------------
+  _recompute_zone_mode (:3189-3231) là nguồn duy nhất.
+  ⚡ zone.mode CHỈ CHUYỂN VÀO 'offline', và chỉ khi TẤT CẢ member đồng ý.
+    Nó KHÔNG BAO GIỜ tự thoát (:3199-3205) — cần restart server hoặc endpoint
+    thủ công (chưa có).
+  Điều kiện: all(n.mode in ('offline','unknown') or n.last_telemetry_at is None)
+  (:3209-3212). ⚠ Mệnh đề "or last_telemetry_at is None" ⇒ member CHƯA TỪNG
+    báo gì cũng bị tính là offline.
+  Lý do: một member flap làm zone nhảy offline → lặp cảnh báo
+  "zone startup→offline" (bug 27/09).
+
+10.4 alert_service.py — KHÔNG CÓ LOGIC BROODER
+--------------------------------------------------------------------------------
+  396 dòng, KHÔNG tham chiếu brooder/zone/heater (đã grep).
+  Hai quy tắc:
+    - _check_alerts (:166-230): đánh giá alert_rules tổng quát, 30s loop.
+      Về lý thuyết bắn được nếu có rule với sensor_type='brooder_temp', nhưng
+      không có rule mặc định nào.
+    - _check_sub_sensor_degradation (:45-118): quy tắc DUY NHẤT liên quan
+      tới brooder — nhưng CỔNG THEO LOẠI THIẾT BỊ, không theo brooder:
+          WHERE dt.code = 'dual_sht40'  (:78)
+      Bắn khi state='BAD' VÀ bad_since <= NOW() - 1h (:80-86)
+      Cooldown 6h truy vấn thẳng bảng alerts nên sống sót qua restart (:103)
+      Ghi alerts với alert_rule_id = NULL, sensor_type='sub_sensor_a_bad'/
+      'sub_sensor_b_bad' (:137-147), bắn Telegram qua cf_relay (:154-164)
+      ★ 'DEGRADED' CỐ Ý KHÔNG BÁO (:54-55) — chỉ hiện badge vàng.
+
+  ⇒ Alert gần nhất với "sức khoẻ zone brooder" là cảnh báo hỏng I²C của cảm
+    biến tham chiếu, KHÔNG phải "zone N mất nhiệt tham chiếu".
+
+10.5 Endpoint chẩn đoán
+--------------------------------------------------------------------------------
+  GET /nodes/{code}/telemetry     :559   ★ HỎNG — SELECT cột `metadata`
+                                             đã bị xóa ở migration 021.
+                                             Gọi là 500 chắc chắn.
+  GET /zones/{id}/telemetry       :2596  ★ endpoint tương đương đang chạy,
+                                             time_bucket 1 phút
+  GET /zones/{id}/power-history   :2691  cache server 5s (để hấp thụ poll 10s)
+  GET /zones/{id}/heaters/power   :1600
+  GET /sensors/{code}/sub-sensors :1122
+  GET /manifest/measure/{zone_id} :2474
+  KHÔNG có /health, không có endpoint gom chẩn đoán.
+
+
+================================================================================
+11. THỰC TRẠNG — CÁI GÌ THẬT, CÁI GÌ CHẾT
+================================================================================
+
+  Mức        Mô tả
+  ─────────────────────────────────────────────────────────────────────
+  THẬT      Chạy thật, ảnh hưởng vật lý
+  NỬA VỜI   Có code, có endpoint, có UI, nhưng không ảnh hưởng gì
+  CHẾT      Không còn đường gọi, hoặc đường gọi luôn trả về nhánh rỗng
+
+11.1 THẬT
+--------------------------------------------------------------------------------
+  · PLUS TIME — bộ điều khiển nhiệt độ duy nhất kể từ 30/09/2026.
+    45 958 dòng audit plus_time [XÁC MINH DB] so với 249 506 dòng pid
+    (phần lớn là giai đoạn trước).
+  · Lọc Tier-1 + trộn có trọng số + lọc thông thấp α=0.3.
+  · Chuỗi boost/standby — nhưng chỉ trong RAM, restart là mất.
+  · MANIFEST — có chạy (30 560 dòng audit) nhưng anchor source='manual' ở
+    cả 2 zone nên observer không tự chỉnh được gì.
+  · Failsafe firmware 50%/channel trong cửa sổ 18:30-07:00.
+  · POWER_ENABLE_PIN cắt module V→I khi cả 2 kênh 0%.
+  · cmd_ack + timeout 5s (trừ keepalive).
+  · SWEEP offline 60s / ngưỡng 180s → devices.is_online.
+  · Alert sub_sensor BAD sau 1h → Telegram.
+  · Chặn rò 4mA trong firmware.
+
+11.2 NỬA VỜI
+--------------------------------------------------------------------------------
+  ⚠ PROFILE
+     Đầy đủ: bảng, 6 stage seed, validator, REST CRUD, simulator
+     /stages-resolved, test assignment có thời hạn, cache, UI.
+     NHƯNG không có gì ghi cycles.brooder_profile_id. Không route, không
+     page, không INSERT/UPDATE nào.
+     ⇒ hill_chicken_standard gần như chắc chắn KHÔNG được dùng.
+     ⇒ Mọi zone chạy SETPOINT_TABLE hardcode.
+     ⇒ Hai nguồn trùng số ⇒ triệu chứng VÔ HÌNH. Profile trông xong
+       mà hành vi không đổi một chút nào.
+
+  ⚠ MANIFEST OBSERVER
+     Đủ code, đủ tuning, chạy mỗi 5 phút, có test khóa lại.
+     NHƯNG cả zone 49 và 50 có source='manual' ⇒ bị chặn ở chặng 2.
+     ⇒ Observer KHÔNG BAO GIỜ điều chỉnh anchor cho zone nào trong hệ thống.
+     ⇒ MANIFEST_TUNING_DEFAULTS có 5 khóa obs_* mà không đường nào dùng.
+
+  ⚠ AMBIENT / EV-SENSOR
+     Đã đấu nối đầy đủ: loop 120s, set_ambient, compute_bias, clamp ±15%,
+     bảng brooder_ambient_log retention 400 ngày.
+     NHƯNG amb_gain_pct_per_c = 0.0 [XÁC MINH DB] ⇒ compute_bias trả 0 ngay
+     dòng đầu.
+     ⇒ Hiệu ứng vật lý BẰNG KHÔNG. Đang thu thập để quyết định gain, chưa
+       dùng để ra lệnh.
+     ⇒ Ghi chú module/docstring nói "display-only" là KHÔNG CHÍNH XÁC —
+       phải nói "đã đấu nối, gain = 0".
+
+  ⚠ PID_MIN_STEP_PCT / PID_MAX_STEP_PCT
+     Khai báo 23.0 và 70.0, nhưng KHÔNG BAO GIỜ tới nơi cần (xem LỖI-04).
+     Mọi comment mô tả hành vi 23/70 là mô tả thứ không được giao.
+
+  ⚠ MIN_OUTPUT_PCT của PLUS TIME
+     min_output_pct = 0.0 [XÁC MINH DB]. Nghĩa là khi quá nhiệt, cắt thẳng
+     về 0% — heater tắt hẳn, không phải giữ lại mức sàn.
+     Biến này trông như "sàn an toàn" nhưng thật ra là "tắt hẳn".
+
+11.3 CHẾT
+--------------------------------------------------------------------------------
+  ☠ BrooderController._tick_pid, _publish_keepalive_power, _publish_zone_temps
+    Chặn ở :1762-1765 và :1426-1427 với mọi device có brooder_heaters row.
+    Controller vẫn start() không lỗi — trông như đang chạy, thực tế no-op.
+
+  ☠ Heater.compute_power / Heater.pid — không có caller nào trong đường heater.
+    InverterTempController giờ chỉ phục vụ BrooderNode.
+
+  ☠ power_publish_inhibited — KHÔNG BAO GIỜ được đặt TRUE. Cả 4 chỗ đọc
+    (:1438, :1812, :4166, :4662) chỉ đang gate vào một cờ mặc định false.
+    Nhánh inhibit của v1.5.4 là tàn dư.
+
+  ☠ Heater.reset_pid_bumpless — caller đã bị xóa từ lâu
+    (_handle_firmware_heater_disabled không còn).
+
+  ☠ manifest_estimator.estimator_loop / refresh_all_anchors / apply_measurement
+    — main.py chạy observer_loop, không có caller nào khác.
+
+  ☠ sensor_data.brooder_day_age / brooder_stage_id / brooder_target_temp
+    — 3 cột, 0 dòng, 0 writer. Dự án tự ghi nhận trong discussion log :263.
+
+  ☠ blob JSON `metadata` (:1915-1922) — tạo xong vứt, cột bị xóa ở mig 021.
+
+  ☠ heater_zone_limit (profile) — lưu + hiển thị, không đường điều khiển nào
+    đọc.
+
+  ☠ heater_setpoint_history — bảng có, 0 dòng, audit setpoint per-heater
+    không được ghi.
+
+  ☠ source='pid_heartbeat' — CHECK vẫn cho phép, 12 661 dòng lịch sử,
+    dòng cuối 2026-09-30 01:48:40Z, nhưng KHÔNG CODE NÀO còn ghi tên này.
+
+  ☠ source='heater_setpoint_change' / 'heater_mode_change' — 2 mã này vẫn
+    được code ghi (:3731, :4139, :5492) nhưng DB KHÔNG BAO GIỜ nhận được.
+    0 dòng. Xem LỖI-01.
+
+  ☠ DEADBAND_C (:914), APPROACH_BAND_C (:928), SLEW_PCT_PER_TICK (:936)
+    — hằng số legacy, không có reader sống.
+
+  ☠ Zone.pid_source — đã bị xóa ở đợt refactor heater-first, nhưng routes
+    vẫn getattr(z,'pid_source',None) (:1386, :1425) ⇒ luôn None.
+
+  ☠ idx_devices_abnormal_reset — tạo cho một quy tắc cảnh báo chưa bao giờ
+    được viết. wdt/panic/brownout chỉ hiển thị.
+
+  ☠ GET /nodes/{code}/telemetry — chọn cột đã bị xóa, gọi là 500.
+
+  ☠ route/ev_sensors + firmware/esp32_ev_sensor/ — firmware_service đã map
+    ev_sensor → esp32_ev_sensor nhưng .ino chưa tồn tại ⇒ trả None.
+    Đường ingest hiện được kích hoạt bằng mosquitto_pub, không phải thiết bị.
+
+  ☠ routes/dimmer.py — 200 dòng, KHÔNG DÙNG CHUNG MỘT DÒNG CODE nào với
+    brooder. Chỉ chung chuỗi barn_id. Xác nhận dứt khoát: KHÔNG LIÊN QUAN.
+
+11.4 Rủi ro vận hành lớn nhất
+--------------------------------------------------------------------------------
+  ⚠⚠ VỚI FIRMWARE v2.0.1 KHÔNG CÒI BẤT KỲ BẢO VỆ QUÁ NHIỆT PHẦN MỀM
+     TRÊN ESP32. Comment :424-436 ghi rõ: chốt 35.1/34.6 kiểu cũ đã bị
+     firmware bỏ. Tín hiệu duy nhất còn lại là bimetal cơ 38°C trên dây L.
+     Failsafe 50% là FAILSAFE LẠNH — nó sẽ không chặn được chạy nhiệt.
+     Server chết = không còn lưới an toàn phần mềm nào ngoài phần cứng.
+     Đã báo operator ngày 30/09, operator chọn không khôi phục.
+     Thêm nữa: manual_setpoint có CHECK 0..45 và ĐƯỜNG manual KHÔNG CLAMP
+     ⇒ operator có thể đặt 45°C qua toàn bộ mốc an toàn 34.6 phía server.
+
+
+================================================================================
+12. DANH SÁCH LỖI — XẾP THEO MỨC ĐỘ
+================================================================================
+
+LỖI-01  ██ NGHIÊM TRỌNG — VARCHAR(16) chặn 2 giá trị source
+--------------------------------------------------------------------------------
+  brooder_power_history.source là VARCHAR(16) [XÁC MINH DB:
+  character_maximum_length = 16]. Nhưng:
+      'heater_setpoint_change' = 22 ký tự
+      'heater_mode_change'     = 18 ký tự
+  Trong PostgreSQL, ép kiểu GÁN vào varchar(n) (mà asyncpg tạo ra khi bind
+  tham số) NÉM 'value too long for type character varying(16)'. Chỉ ép kiểu
+  TƯỞNG MINH mới bị cắt âm thầm.
+
+  Đường ghi đang sống:
+      brooder_service.py:3731   source='heater_setpoint_change'
+      brooder_service.py:4139   source='heater_mode_change'
+      brooder_service.py:5492   source='heater_setpoint_change'
+  Cả 3 đi qua _record_power_change, nuốt exception ở MỨC DEBUG.
+
+  Bằng chứng từ DB: setpoint_change (15 ký tự, vừa khít) có 4 dòng;
+  heater_setpoint_change và heater_mode_change có 0 DÒNG, DÒNG NÀO, dù
+  migration 081 đã cho phép chúng từ 21/09. UI vẫn còn badge màu và
+  tooltip cho cả hai (brooder-detail.js:316-317, 330, 332).
+
+  Cùng lớp lỗi im lặng với bẫy CHECK trong memory, nhưng CƠ CHẾ KHÁC (độ dài
+  cột, không phải CHECK) và HIỆN VẪN SỐNG. Mọi migration từ 087 trở đi đều
+  drop + recreate CHECK nhưng KHÔNG BAO GIỜ đụng kiểu cột.
+
+  ⇒ Mỗi lần operator đổi setpoint heater, hệ thống cố ghi audit và thất bại
+    trong im lặng. Không có gì về operator.
+
+LỖI-02  ██ NGHIÊM TRỌNG — Không còn chốt quá nhiệt phần mềm ở ESP32
+--------------------------------------------------------------------------------
+  Xem 11.4. Đây là rủi ro an toàn vật chất, không phải lỗi logic.
+  Thêm bối cảnh: manual_setpoint 45°C vượt mốc 34.6 (4.1).
+
+LỖI-03  █ NGHIÊM TRỌNG — Profile không bao giờ tới nơi cần
+--------------------------------------------------------------------------------
+  Xem 11.2. Tính năng đầy đủ về mặt code, vô hiệu về mặt vận hành.
+  Điều chỉnh day-age hiện dùng SETPOINT_TABLE hardcode — mọi thay đổi phải
+  sửa Python + deploy, không sửa được qua UI.
+
+LỖI-04  ██ min_step 23 / max_step 70 KHÔNG BAO GIỜ CÓ HIỆU LỰC
+--------------------------------------------------------------------------------
+  Factory PID() (inverter_temp_controller.py:288-310) chỉ nhận và chuyển
+  tiếp 6 tham số: Kp, Ki, Kd, setpoint, output_limits, sample_time.
+  Phần còn lại bị nuốt bởi **kwargs và VỨT.
+  Cả Heater.__post_init__ (:2567) và BrooderNode.__post_init__ (:1107) đều
+  truyền kèm slew_rate_per_sec=25.0, min_step_pct=23.0, max_step_pct=70.0.
+  ⇒ Mọi controller positional đang chạy với
+      DEFAULT_MIN_STEP_PCT  = 0.0
+      DEFAULT_MAX_STEP_PCT  = 100.0
+      DEFAULT_SLEW_RATE     = 25.0
+  Slew trùng khớp tình cờ. min_step 23 và max_step 70 KHÔNG có tác dụng.
+  Docstring và comment mô tả hành vi 23/70 là mô tả thứ không được giao.
+
+LỖI-05  █ seed migration lệch với code default (cả 2 chiều)
+--------------------------------------------------------------------------------
+  Hợp đồng ghi ở migration 095:42-43 và 100:16-18: "seed PHẢI khớp với
+  DEFAULTS trong brooder_service.py". HỢP ĐỒNG NÀY ĐÃ BỊ VI PHẠM 2 CHIỀU.
+  Bảng đầy đủ ở mục 13.
+  Chiều DB lệch code: ki, kd, max_delta_per_cycle, max_output_pct,
+                        descent_scale, min_step_pct, corr_band_pct
+  Chiều migration lệch code: obs_ki (0.5 vs 1.0), obs_max_step (2.0 vs 3.0)
+  ⇒ Cài mới sẽ lên observer YẾU HƠN HẠNG MỘT NỬA so với cái operator đã
+    nghiệm thu. tests/test_plus_time_tuning.py:47 khẳng định sự khớp này
+    nên test nhiều khả năng đang fail hoặc đã bị thu hẹp.
+
+LỖI-06  █ min_step_pct: file / DB / code 3 nơi 3 giá trị
+--------------------------------------------------------------------------------
+  scripts/098_plus_time_min_step.sql:20   DEFAULT 12.0
+  Cột DB (default thật)                 6.0   (file đã bị sửa sau lần chạy đầu)
+  Giá trị hàng                           5.0   (operator chỉnh qua API)
+  PLUS_TIME_TUNING_DEFAULTS              12.0
+  ⇒ Cài mới lệch với hệ đang chạy. Giá trị 5.0 thấp hơn cả ngưỡng 6% mà
+    chính file 098 mô tả trong prose.
+
+LỖI-07  █ observer hầu như vô hiệu
+--------------------------------------------------------------------------------
+  Cả 2 zone đều source='manual' [XÁC MINH DB] ⇒ chặn ở chặng 2.
+  5 khóa obs_* trong MANIFEST_TUNING_DEFAULTS + 5 cột trong DB + vòng lặp
+  5 phút + test riêng — tất cả đang chạy trên một zone không zone nào.
+
+LỖI-08  █ getattr(z,'pid_source',None) luôn None
+--------------------------------------------------------------------------------
+  routes/brooder.py:1386, :1425. Trường đã bị xóa ở đợt refactor.
+  ⇒ Ô KPI ở brooder-detail.js:1620 không bao giờ render.
+  ⇒ Riêng chuỗi "heater-zone" / "no-input" / "local+delta-glitch" mà
+    _compute_pid_input trả về KHÔNG BAO GIỜ được serialize ra API nào.
+    Operator chỉ thấy pid_source CỦA NODE ("zone"/"local+delta"/None),
+    không phải của HEATER — tức là không thấy nguồn input mà controller
+    thật sự dùng.
+
+LỖI-09  █ COALESCE(lp.last_power_pct, 0) hiển thị sai
+--------------------------------------------------------------------------------
+  routes/brooder.py:1613. Heater chưa từng phát ra lệnh nào sẽ hiện 0%,
+  không phân biệt được với 0% thật.
+
+LỖI-10  █ heaterReason() chỉ xử lý 4/13 source
+--------------------------------------------------------------------------------
+  brooder-detail.js:1393-1413 xử lý pid, setpoint_change,
+  heater_setpoint_change, mode_change, manual_override.
+  Heater mà dòng audit cuối là boost / standby / plus_time / manifest /
+  cmd_ack sẽ rơi xuống heuristic client rồi tới câu chung
+  'PID đang chạy bình thường, chưa có audit row để giải trình chi tiết'
+  — DÙ SERVER ĐÃ GHI. Đây chính là phần "0% / 28 phút trước" mà commit
+  bde9176 cố sửa.
+
+LỖI-11  █ heartbeat không còn phân biệt được
+--------------------------------------------------------------------------------
+  Xem 8.4.
+
+LỖI-12  █ Tier-1 lỗi DB → hạ xuống Tier-2 ở mức DEBUG
+--------------------------------------------------------------------------------
+  brooder_service.py:4564-4566. Không có dấu vết.
+
+LỖI-13  █ obs_* nullable nhưng loader giả định non-NULL
+--------------------------------------------------------------------------------
+  Migration 101 thêm 5 cột obs_* KHÔNG có NOT NULL [XÁC MINH DB:
+  is_nullable = YES cả 5]. load_manifest_tuning_from_db (:862-866) làm
+  float(v) không chặn. Một giá trị NULL → TypeError → exception nổi lên
+  main.py:276-280 → log 'MANIFEST tuning load failed (using module
+  defaults)' ⇒ TOÀN BỘ bộ tuning MANIFEST rơi về default module trong suốt
+  vòng đời process. Cùng dạng lỗi, an toàn hơn ở plus_time (vì mọi cột
+  đó NOT NULL).
+
+LỖI-14  █ 091 không idempotent với dữ liệu hôm nay
+--------------------------------------------------------------------------------
+  scripts/091_zone_49_pool.sql:24-39 chỉ return sớm khi CẢ esp32-6796 và
+  esp32-6798 đều có dòng sub_sensor='a' heater_id NULL is_shared TRUE trong
+  zone 49. [XÁC MINH DB] hôm nay zone 49 chỉ có 6796/a + 6796/b; cặp 6798
+  nằm ở ZONE 50. ⇒ guard không kích hoạt.
+  Chạy lại sẽ chạy bước 2:
+      DELETE FROM brooder_zone_sensors WHERE zone_id=49 AND heater_id IS NULL
+  tức XÓA 2 dòng 6796 trước khi insert lại.
+  ⇒ Nó hội tụ về kết quả đúng, nhưng là DELETE-then-INSERT trên dữ liệu
+    nằm trên ĐƯỜNG ĐIỀU KHIỂN, và sẽ âm thầm mất mọi dòng zone-pool nào
+    được thêm vào zone 49 từ 28/09. An toàn hôm nay CHỈ VÌ TÌNH CỜ.
+
+LỖI-15  █ CREATE INDEX của 083 nằm trong khối if-column
+--------------------------------------------------------------------------------
+  scripts/083_zone_shared_sensor_flag.sql:35-42. ALTER TABLE, CREATE INDEX
+  idx_bzs_shared, COMMENT ON đều nằm trong IF NOT EXISTS (column is_shared).
+  Cài nào có cột mà mất index (lần chạy đầu bị hủy) sẽ KHÔNG BAO GIỜ tạo
+  được index khi chạy lại. UPDATE ở dòng 47 nằm ngoài khối nên dữ liệu vẫn
+  hội tụ — chỉ index thì không.
+
+LỖI-16  █ PUT /zones/{id} không xoá được manual_setpoint
+--------------------------------------------------------------------------------
+  routes/brooder.py:1488 có điều kiện `if req.manual_setpoint is not None`.
+  Gửi null là no-op. Muốn xoá phải qua POST /zones/{id}/setpoint với
+  setpoint: null.
+
+LỖI-17  █ hard-delete node âm thầm phá zone
+--------------------------------------------------------------------------------
+  DELETE /nodes/{code}?hard=true xóa thật ⇒ cascade brooder_zone_devices
+  VÀ brooder_heaters. Soft-delete thì không. Hai hành vi rất khác nhau, chỉ
+  khác nhau ở chữ ?hard.
+
+LỖI-18  █ Member remove luôn hard DELETE
+--------------------------------------------------------------------------------
+  routes/brooder.py:2007. Không có đường soft.
+
+LỖI-19  █ _mark_stale_zones KHÔNG ghi audit
+--------------------------------------------------------------------------------
+  brooder_service.py:3403-3417, đối chiếu :2109-2102. Zone vào stale mà
+  không có dòng nào giải thích.
+
+LỖI-20  █ Hai hệ liveness có thể mâu thuẫn 1 phút
+--------------------------------------------------------------------------------
+  devices.is_online (180s) vs BrooderNode.mode (120s). Xem 10.2.
+
+LỖI-21  █ PUT /profiles/{id} replace-all schedules
+--------------------------------------------------------------------------------
+  routes/brooder_profiles.py:420. Gửi schedules sẽ XÓA TOÀN BỘ stage cũ rồi
+  tạo lại từ danh sách gửi lên. Cần biết trước khi gọi.
+
+LỖI-22  █ _invalidate_caches nuốt lỗi ở DEBUG
+--------------------------------------------------------------------------------
+  routes/brooder_profiles.py:263-272, hai nhánh bare except Exception chỉ
+  log DEBUG. Sửa profile xong mà cache không invalidate sẽ không ai thấy.
+
+
+================================================================================
+13. BẢNG TUNING: CODE DEFAULT vs MIGRATION SEED vs DB THẬT
+================================================================================
+
+13.1 PLUS TIME
+--------------------------------------------------------------------------------
+  Khóa                  Code default   Seed   DB THẬT
+  kp                          14.0     14.0    14.0
+  ki                           0.03     0.03    0.12   ⚠
+  kd                          20.0     20.0    25.0   ⚠
+  deadband_c                   0.20     0.20     0.20
+  max_delta_per_cycle           5.0      5.0    20.0   ⚠ ⚠ lệch 4×
+  min_output_pct                0.0      0.0      0.0
+  max_output_pct              95.0     95.0   100.0   ⚠
+  t_band_c                      0.8      0.8      0.8
+  t_over_c                      0.5      0.5      0.5
+  ramp_rate_c_per_min           0.4      0.4      0.4
+  trim_rate_pct                 2.0      2.0      2.0
+  descent_scale                 2.0      2.0      1.5   ⚠
+  min_step_pct                 12.0     12.0      5.0   ⚠ ⚠
+
+  updated_at 2026-09-30 18:11:06Z, updated_by 'anonymous'
+  ⇒ Tất cả chênh lệch đều do operator chỉnh qua API, không phải migration.
+  ⇒ max_delta_per_cycle lệch 4×: docs/plus-time-tuning.md §2 ghi "20 %/tick
+    @5s = 240 %/phút" và §5 nói nó "đang lệch 240×" — doc MÔ TẢ DB, còn
+    code default vẫn 5.0. Ai đọc code sẽ hiểu sai hệ thống đang chạy.
+
+13.2 MANIFEST
+--------------------------------------------------------------------------------
+  Khóa                       Code default   Seed   DB THẬT
+  kp_manifest                     12.0       12.0    12.0
+  kp_far                          40.0       40.0    40.0
+  deadband_c                      0.15      0.15     0.15
+  corr_band_pct                   25.0      25.0    60.0   ⚠
+  fast_err_c                      0.30      0.30     0.30
+  fast_step_pct                  20.0      20.0    20.0
+  slow_step_pct                   2.0       2.0      2.0
+  min_output_pct                  0.0       0.0      0.0
+  max_output_pct                 95.0      95.0    95.0
+  t_over_c                        0.50      0.50     0.50
+  lambda_correction               0.15      0.15     0.15
+  min_mean_power_pct             20.0      20.0    20.0
+  min_r2                         0.30      0.30     0.30
+  min_span_pct                   40.0      40.0    40.0
+  window_min                     60.0      60.0    60.0
+  obs_ki_pct_per_c_min             1.0      0.50     1.0   ⚠ lệch chiều ngược
+  obs_max_step_pct                 3.0      2.00     3.0   ⚠ lệch chiều ngược
+  obs_deadband_c                  0.15      0.15     0.15
+  obs_window_min                 15.0      15.0    15.0
+  obs_max_dev_c                   1.50      1.50     1.50
+  amb_gain_pct_per_c               0.0       n/a      0.0   ⇒ vô hiệu
+
+  updated_at 2026-10-01 14:09:23Z, updated_by 'observer-speedup'
+
+  ⚠ Migration 103 comment (:24-25) viết theo giá trị 25.0 nhưng lại trích
+    "corr_band_pct=60" — prose và seed tự mâu thuẫn trong bộ migration.
+  ⚠ obs_* là CHIỀU NGƯỢC: code default 1.0/3.0, migration 101 seed 0.5/2.0,
+    DB là 1.0/3.0. Comment :772-786 giải thích việc nhân đôi ngày 02/10 và
+    độ trễ cây 180-295 phút.
+    ⇒ Cài mới sẽ lên observer yếu hơn một nửa.
+
+13.3 Positional PID (không có bảng — hardcode)
+--------------------------------------------------------------------------------
+  Kp 8.0 · Ki 1.0 · Kd 25.0 · limits (0,100) · sample 2.0
+  slew 25.0/s · min_step 23.0 (vô hiệu) · max_step 70.0 (vô hiệu)
+  Lịch sử: Kp 12→6 (23/09) →8 (29/09); Ki 0.5→1.0 (29/09)
+
+13.4 Hằng số vận hành khác
+--------------------------------------------------------------------------------
+  ZONE_TEMP_STALE_S            180 s     (:509)
+  ZONE_TEMP_SENSOR_TYPE        'temperature' (:510)
+  PID_HEARTBEAT_S              4 s       (:520)   skip gate
+  PID_HEARTBEAT_AUDIT_S        30 s      (:527)   env BROODER_PID_HEARTBEAT_S
+  TELEMETRY_STALE_S            120 s     (:438)
+  ZONE_TEMP_PUBLISH_S          20 s      (:508)
+  KEEPALIVE_INTERVAL_S         4 s       (:4629)
+  CMD_ACK_TIMEOUT_S            5.0 s     (:190)
+  MAX_SAFE_TEMPERATURE         34.6      (:437)
+  FIRMWARE_EMERGENCY_LATCH_C   35.1      routes/brooder_profiles.py:46
+  AMBIENT_POLL_S               120 s     main.py:114
+  manifest_observer INTERVAL_S 300 s     manifest_observer.py:73
+  AMBIENT_BIAS_CLAMP_PCT       15.0      ambient_feedforward.py:58
+  _POWER_HISTORY_TTL_S         5.0 s     routes/brooder.py:2687
+  DB retention power_history   30 ngày
+  DB retention ambient_log     400 ngày
+
+
+================================================================================
+14. COMMENT / TÀI LIỆU ĐÃ LỖI THỜI — SẼ GÂY HIỂU SAI KHI TUNING
+================================================================================
+
+14.1 Số firmware sai trong comment server
+--------------------------------------------------------------------------------
+  brooder_service.py:512-519 và :1396-1397
+      trích "Firmware FAILSAFE_TIMEOUT_MS=5000 (ino:116)"
+      THỰC TẾ: SERVER_TIMEOUT_MS = 60000 tại ino:69
+      ⇒ Mọi lý do đứng sau nhịp 4s (PID_HEARTBEAT_S, KEEPALIVE) là
+        quá-mức-an-toàn 15× so với một timeout 4s, chứ không phải dưới-mức.
+        Không phải lỗi hành vi, nhưng lý do ghi trong code sẽ dẫn người sau
+        tinh chỉnh sai hướng.
+
+14.2 Nhịp heartbeat sai trong comment server
+--------------------------------------------------------------------------------
+  device_service.py:403-406 biện minh ngưỡng 180s là "3× heartbeat 60s"
+  mqtt_listener.py:605-617 suy luận về heartbeat 60s
+  THỰC TẾ: HEARTBEAT_INTERVAL_MS = 30000 tại ino:87
+  ⇒ Biên thực tế 6×, ngưỡng 180s thận trọng hơn mức tính.
+
+14.3 Header firmware tự mâu thuẫn
+--------------------------------------------------------------------------------
+  ino:18-20 và :26 ghi 40%, hằng số :79 là 50%. Lịch sử 20→40→50 nằm ở :71-78.
+
+14.4 Module docstring sai
+--------------------------------------------------------------------------------
+  brooder_service.py:18-20
+      ghi topic là "cfarm/brooder-+/telemetry" — code dùng `+` rồi lọc.
+  ev_sensor_service.py:8-11, ambient_feedforward.py:26-31
+      ghi "display-only" — thực tế đã đấu nối vào MANIFEST, gain=0.
+      Chỉ scripts/104_ev_sensor.sql:19-21 là gần đúng, và nó viết trước
+      khi main.py:345-373 tồn tại.
+
+14.5 Comment UI sai
+--------------------------------------------------------------------------------
+  brooder-detail.js:1791-1796
+      "Zone controller chia PID output theo tỷ lệ max-power của từng heater
+       (heater_i % = pid × w_i / Σw)"
+      Đây là mô hình TRƯỚC đợt refactor heater-first. Bây giờ mỗi Heater có
+      PID riêng, không chia nữa.
+
+14.6 Tài liệu
+--------------------------------------------------------------------------------
+  docs/brooder-shared-heater-instance-spec.md
+      Header vẫn ghi "Status: Draft for review" — đã được triển khai từ 28/09
+      (main.py:485-493 gọi _adopt_heater_refs với comment "Fix B (2026-09-28)")
+      §4.4/§4.5 trích dòng 2404/3331/3006-3091 — file nay dài 5577 dòng
+      §7.1/§8.4 tham chiếu tests/test_heater_pid.py (đang untracked) và
+      test_zone_pid.py (ĐÃ BỊ XÓA)
+
+  docs/plus-time-tuning.md
+      §2 mô tả descent_scale 1.5 và max_delta_per_cycle 20 — khớp DB, lệch
+      code default. Ai đọc code sẽ hiểu sai.
+      Bảng before/after §3 đếm dòng pid_heartbeat như chẩn đoán — mã đó
+      không còn được ghi (8.4).
+      §5 nói "giãn ~60s" — thực tế throttle 30s (PID_HEARTBEAT_AUDIT_S).
+
+  docs/plus-time-discussion-log.md
+      §16.7 ("chưa làm") đã LỖI THỜI: nói "chưa sửa một dòng code nào",
+      "P* online chưa tồn tại", "Prior vẫn chưa có nơi lưu". Cả ba đều đã
+      sai — brooder_zone_anchor là prior bền, observer đang chạy, ambient
+      log đang thu. Có nhãn là ảnh chụp thời điểm nhưng đọc ra như hiện trạng.
+      Không có mục nào viết về vòng ambient feedforward (105) hay lý do
+      bác 11.7 %/°C — lý do đó chỉ nằm trong migration 105 và main.py:330-344.
+
+  migration 095:42-43 và 100:16-18
+      "seed MUST match DEFAULTS" — đã bị vi phạm 2 chiều (LỖI-05).
+
+
+================================================================================
+15. KHUYẾN NGHỊ
+================================================================================
+
+Ưu tiên 1 — làm ngay, rẻ, giảm im lặng
+--------------------------------------------------------------------------------
+  1. ALTER brooder_power_history.source → VARCHAR(32)  [LỖI-01]
+     Đây là lỗi duy nhất trong danh sách vừa mất dữ liệu vừa nâng DEBUG.
+     Một migration, sửa xong 2 đường audit hoạt động lại ngay.
+  2. Nâng log _record_power_change (:88-89) từ DEBUG lên WARNING
+     (:60-90). Mọi lần mất audit sẽ hiện ra.
+  3. Thêm hàm kiểm tra độ dài source trước khi INSERT để bắt lỗi tương lai
+     ngay lúc phát triển, không phải lúc chạy thật.
+
+Ưu tiên 2 — quyết định, cần bạn chọn hướng
+--------------------------------------------------------------------------------
+  4. PROFILE: hoặc viết route gán cycles.brooder_profile_id, hoặc xác nhận
+     bỏ profile và xoá đường dẫn UI. Hiện trạng là tốn công mà không dùng
+     được.  [LỖI-03]
+  5. MANIFEST anchor: cả 2 zone đều 'manual'. Nếu muốn observer hoạt động thì
+     đổi sang 'auto' cho ít nhất một zone; nếu không thì thừa nhận observer là
+     hạ tầng dự phòng.  [LỖI-07]
+  6. AMBIENT: gain = 0.0. Đo thêm rồi bật, hoặc thừa nhận đang thu dữ liệu
+     cho một quyết định tương lai.  [mục 6.5]
+
+Ưu tiên 3 — an toàn vật lý
+--------------------------------------------------------------------------------
+  7. Clamp manual_setpoint ở 34.6 thay vì 45  [4.1, 11.4]
+     Hiện operator có thể đặt 45°C, vượt mọi mốc an toàn phía server.
+  8. Quyết định về chốt quá nhiệt phía ESP32  [LỖI-02]
+     Đã được báo 30/09 và chọn giữ nguyên. Nếu đổi ý, đây là việc firmware.
+
+Ưu tiên 4 — vệ sinh code
+--------------------------------------------------------------------------------
+  9. Chốt min_step/max_step cho PID  [LỖI-04]
+     Hoặc sửa factory PID() để chuyển tiếp 3 tham số này, hoặc xoá 2 hằng
+     số + sửa mọi comment mô tả chúng. Hiện đang có hai nơi nói hai chuyện.
+ 10. Đồng bộ seed migration với code default  [LỖI-05, LỖI-06]
+     10 trường lệch. tests/test_plus_time_tuning.py:47 nên bắt được — kiểm tra
+     xem test còn chạy không.
+ 11. Sửa GET /nodes/{code}/telemetry (:559) hoặc xoá.  [mục 10.5]
+ 12. Serialize pid_source của HEATER ra API  [LỖI-08]
+     Hiện operator không thấy nguồn input mà controller thật sự dùng — chỉ
+     thấy nguồn của node.
+ 13. Bổ sung heaterReason() cho 9 source còn lại  [LỖI-10]
+ 14. Vá 091 cho idempotent  [LỖI-14] trước khi ai đó chạy lại nó.
+ 15. Sửa comment sai ở mục 14 — rẻ nhất trong danh sách và ngăn người sau
+     tinh chỉnh sai.
+
+Ưu tiên 5 — giám sát
+--------------------------------------------------------------------------------
+ 16. Dùng idx_devices_abnormal_reset đã tạo sẵn để cảnh báo
+     wdt_reset_count / panic_count / brownout_count > 0.  [mục 11.3]
+ 17. Đồng bộ hai ngưỡng liveness 120s / 180s.  [LỖI-20]
+ 18. Ghi audit cho _mark_stale_zones như _mark_stale_nodes đã làm.  [LỖI-19]
+
+
+================================================================================
+PHỤ LỤC — CHỈ MỤC FILE
+================================================================================
+
+Điều khiển
+  src/iot/brooder_service.py              5577 dòng
+  src/iot/inverter_temp_controller.py     873
+  src/iot/manifest_observer.py            494
+  src/iot/manifest_estimator.py           691   (một phần chết)
+  src/iot/ambient_feedforward.py           91
+  src/iot/ev_sensor_service.py
+
+Server
+  src/server/main.py                      khởi động, vòng lặp nền
+  src/server/routes/brooder.py           2800
+  src/server/routes/brooder_profiles.py
+  src/server/routes/ev_sensors.py
+  src/server/routes/dimmer.py             200   KHÔNG LIÊN QUAN
+  src/iot/mqtt_listener.py
+
+Frontend
+  static/js/pages/brooder.js             1048   dashboard
+  static/js/pages/brooder-detail.js      2949   mặt giao diện thật
+  static/js/pages/devices.js
+  static/js/api.js
+
+Firmware
+  firmware/esp32_brooder/esp32_brooder.ino   465   v2.0.1
+  firmware/esp32_mother_sensor/…ino          576   v1.0.2, 4s
+  firmware/esp32_ev_sensor/                  CHƯA TỒN TẠI
+
+Migration liên quan brooder
+  063 064 065 066 067 068 069 070 071 072 075 076
+  080 081 082 083 084 086 087 088 089 090 091 092 093 094
+  095 096 097 098 099 100 101 102 103 104 105
+  (không có 085; 068-104 có 1 file cho mỗi số)
+
+Test khóa hành vi
+  test_heater_pid.py            cascade setpoint, hướng compute_power, shared instance
+  test_plus_time.py             chuỗi ưu tiên, positional PID đã bị gỡ
+  test_plus_time_tuning.py      seed==default, hash change tái tạo controller
+  test_incremental_inverter.py  trim + drive + descent_scale
+  test_boost_transition.py      snap khi thoát boost, chốt quá nhiệt, chống windup
+  test_boost_plus_time_coordination.py  max(boost, plus_time), sync mỗi tick
+  test_manifest_slew.py         hai tầng gain + slew theo tầng
+  test_manifest_ambient.py      gain=0 ⇒ no-op, audit trích anchor
+  test_manifest_anchor_sync.py  set_manifest_anchor sau khi tune
+  test_pid_heartbeat.py         throttle, không chạm last_power_pct_recorded
+  test_zone_pool_default.py     hợp đồng is_shared
+  test_heater_profiles_api.py   MAX_SAFE_TEMPERATURE == 34.6
+  test_zone_pid.py              ĐÃ BỊ XÓA
+
+Tài liệu
+  docs/plus-time-tuning.md
+  docs/plus-time-discussion-log.md
+  docs/brooder-shared-heater-instance-spec.md
+  docs/new_device_checklist.md
+
+================================================================================
+HẾT BÁO CÁO
+================================================================================

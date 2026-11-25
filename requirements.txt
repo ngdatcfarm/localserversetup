@@ -26,6 +26,9 @@ pydantic==2.5.3
 # MQTT Client (local broker communication)
 paho-mqtt==1.6.1
 
+# PID controller (brooder service - chicken brooder heating)
+simple-pid==1.0.1
+
 # Database (async PostgreSQL/TimescaleDB)
 asyncpg==0.29.0
 

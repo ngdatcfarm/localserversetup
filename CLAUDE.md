@@ -26,6 +26,10 @@ python scripts/guardian_control.py dev on|off|status
 python -m uvicorn src.server.main:app --host 0.0.0.0 --port 8002
 ```
 
+### New ESP32 Device / Firmware
+
+**MANDATORY**: Before writing a new `.ino` or adding a new device type, read [`docs/new_device_checklist.md`](docs/new_device_checklist.md). Every item in it is a real bug that hit this repo and failed **silently** — most importantly, `mqtt.publish(topic, char* buf, size_t n)` binds to PubSubClient's `retained` overload and truncates the payload at 256 bytes.
+
 ### Database Migrations
 ```bash
 python run_all_new_migrations.py    # Run all SQL migrations (013-055)
