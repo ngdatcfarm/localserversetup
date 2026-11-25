@@ -3,7 +3,7 @@
  * CFarm ESP32 Mother Sensor Firmware
  * Stable Reconnect + OTA Version
  * ESP32 Core 3.x Compatible
- * Version: 1.0.2
+ * Version: 1.0.3
  * =========================================================
  */
 
@@ -49,18 +49,11 @@ const int LOCAL_MQTT_PORT = 1884;
 const char* LOCAL_MQTT_USER = "cfarm_device";
 const char* LOCAL_MQTT_PASS = "cfarm_device_2026";
 
-// CLOUD
-const char* CLOUD_MQTT_SERVER = "103.166.183.215";
-const int CLOUD_MQTT_PORT = 1883;
-
-const char* CLOUD_MQTT_USER = "cfarm_server";
-const char* CLOUD_MQTT_PASS = "Abc@@123";
-
 // ======================================================
 // FIRMWARE
 // ======================================================
 
-const char* FIRMWARE_VERSION = "1.0.2";
+const char* FIRMWARE_VERSION = "1.0.3";
 const char* FIRMWARE_NAME = "esp32_mother_sensor";
 
 // ======================================================
@@ -86,16 +79,14 @@ Adafruit_SHT4x sht4;
 // ======================================================
 
 WiFiClient wifiClientLocal;
-WiFiClient wifiClientCloud;
 
 PubSubClient localMqttClient(wifiClientLocal);
-PubSubClient cloudMqttClient(wifiClientCloud);
 
 // ======================================================
 // TIMING
 // ======================================================
 
-const unsigned long SENSOR_INTERVAL = 10000;
+const unsigned long SENSOR_INTERVAL = 4000;     // 2026-09-29: giảm 10s -> 4s cho khớp telemetry cadence 2s (zone-pool sensor cập nhật đủ nhanh để PID thấy heat pool drift)
 const unsigned long HEARTBEAT_INTERVAL = 30000;
 
 const unsigned long WIFI_RETRY_INTERVAL = 10000;
@@ -106,7 +97,6 @@ unsigned long lastHeartbeat = 0;
 
 unsigned long lastWifiRetry = 0;
 unsigned long lastLocalMqttRetry = 0;
-unsigned long lastCloudMqttRetry = 0;
 
 // ======================================================
 // SENSOR VALUES
@@ -134,10 +124,6 @@ char LOCAL_CMD_TOPIC[64];
 char LOCAL_SENSOR_TOPIC[64];
 char LOCAL_HEARTBEAT_TOPIC[64];
 
-char CLOUD_CMD_TOPIC[64];
-char CLOUD_SENSOR_TOPIC[64];
-char CLOUD_HEARTBEAT_TOPIC[64];
-
 // ======================================================
 // BUILD TOPICS
 // ======================================================
@@ -152,15 +138,6 @@ void buildTopics() {
 
   snprintf(LOCAL_HEARTBEAT_TOPIC, sizeof(LOCAL_HEARTBEAT_TOPIC),
     "cfarm/%s/heartbeat", DEVICE_CODE);
-
-  snprintf(CLOUD_CMD_TOPIC, sizeof(CLOUD_CMD_TOPIC),
-    "cfarm.vn/%s/cmd", DEVICE_CODE);
-
-  snprintf(CLOUD_SENSOR_TOPIC, sizeof(CLOUD_SENSOR_TOPIC),
-    "cfarm.vn/%s/sensor", DEVICE_CODE);
-
-  snprintf(CLOUD_HEARTBEAT_TOPIC, sizeof(CLOUD_HEARTBEAT_TOPIC),
-    "cfarm.vn/%s/heartbeat", DEVICE_CODE);
 }
 
 // ======================================================
@@ -222,41 +199,6 @@ void connectLocalMqtt() {
   }
 }
 
-void connectCloudMqtt() {
-
-  if (WiFi.status() != WL_CONNECTED) {
-    return;
-  }
-
-  if (cloudMqttClient.connected()) {
-    return;
-  }
-
-  if (millis() - lastCloudMqttRetry < MQTT_RETRY_INTERVAL) {
-    return;
-  }
-
-  lastCloudMqttRetry = millis();
-
-  wifiClientCloud.stop();
-
-  char clientId[64];
-  snprintf(clientId, sizeof(clientId), "%s_cloud", DEVICE_CODE);
-
-  Serial.println("Connecting CLOUD MQTT...");
-
-  if (cloudMqttClient.connect(clientId, CLOUD_MQTT_USER, CLOUD_MQTT_PASS)) {
-
-    Serial.println("CLOUD MQTT Connected");
-    cloudMqttClient.subscribe(CLOUD_CMD_TOPIC);
-
-  } else {
-
-    Serial.print("CLOUD MQTT FAIL rc=");
-    Serial.println(cloudMqttClient.state());
-  }
-}
-
 // ======================================================
 // OTA
 // ======================================================
@@ -266,7 +208,6 @@ void performOta(const char* url) {
   Serial.println("===== OTA START =====");
 
   localMqttClient.disconnect();
-  cloudMqttClient.disconnect();
 
   HTTPClient http;
   WiFiClient client;
@@ -379,15 +320,6 @@ void localMqttCallback(char* topic, byte* payload, unsigned int length) {
   }
 }
 
-void cloudMqttCallback(char* topic, byte* payload, unsigned int length) {
-
-  StaticJsonDocument<512> doc;
-
-  if (deserializeJson(doc, payload, length) == DeserializationError::Ok) {
-    handleCommand(doc);
-  }
-}
-
 // ======================================================
 // SENSOR
 // ======================================================
@@ -441,10 +373,6 @@ void sendSensorData() {
     localMqttClient.publish(LOCAL_SENSOR_TOPIC, buffer);
   }
 
-  if (cloudMqttClient.connected()) {
-    cloudMqttClient.publish(CLOUD_SENSOR_TOPIC, buffer);
-  }
-
   Serial.println("Sensor sent");
 }
 
@@ -465,17 +393,12 @@ void sendHeartbeat() {
   doc["free_heap"] = ESP.getFreeHeap();
   doc["ip_address"] = WiFi.localIP();  // FIXED: no .toString()
   doc["local_mqtt"] = localMqttClient.connected();
-  doc["cloud_mqtt"] = cloudMqttClient.connected();
 
   char buffer[512];
   serializeJson(doc, buffer);
 
   if (localMqttClient.connected()) {
     localMqttClient.publish(LOCAL_HEARTBEAT_TOPIC, buffer);
-  }
-
-  if (cloudMqttClient.connected()) {
-    cloudMqttClient.publish(CLOUD_HEARTBEAT_TOPIC, buffer);
   }
 
   Serial.println("Heartbeat sent");
@@ -503,16 +426,14 @@ void setup() {
 
   // MQTT
   localMqttClient.setServer(LOCAL_MQTT_SERVER, LOCAL_MQTT_PORT);
-  cloudMqttClient.setServer(CLOUD_MQTT_SERVER, CLOUD_MQTT_PORT);
 
   localMqttClient.setCallback(localMqttCallback);
-  cloudMqttClient.setCallback(cloudMqttCallback);
 
-  localMqttClient.setKeepAlive(15);
-  cloudMqttClient.setKeepAlive(15);
+  // keepalive 60s → broker timeout ~90s. Was 15s which caused LWT spam
+  // when telemetry jitter delayed PINGREQ, marking ESP offline every ~22s.
+  localMqttClient.setKeepAlive(60);
 
   localMqttClient.setSocketTimeout(3);
-  cloudMqttClient.setSocketTimeout(3);
 
   // WATCHDOG
   esp_task_wdt_config_t wdt_config = {
@@ -547,10 +468,8 @@ void loop() {
 
   // MQTT
   connectLocalMqtt();
-  connectCloudMqtt();
 
   localMqttClient.loop();
-  cloudMqttClient.loop();
 
   // OTA
   if (otaPending) {
