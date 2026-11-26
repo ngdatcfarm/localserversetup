@@ -1095,4 +1095,36 @@ const API = {
         unackEvent(id) { return API.post(`/api/security/events/${id}/unack`); },
         testAlert(id) { return API.post(`/api/security/test-alert/${id}`); },
     },
+
+    // Admin console (giai đoạn 1): kiểm soát kho real-time + query workbench
+    admin: {
+        warehouseOverview(days = 7) {
+            return API.get('/api/admin/warehouse-overview?days=' + days);
+        },
+        query(sql) { return API.post('/api/admin/query', { sql }); },
+        savedViews() { return API.get('/api/admin/saved-views'); },
+        createView(d) { return API.post('/api/admin/saved-views', d); },
+        updateView(id, d) { return API.put('/api/admin/saved-views/' + id, d); },
+        deleteView(id) { return API.del('/api/admin/saved-views/' + id); },
+        async downloadCsv(sql) {
+            const res = await fetch('/api/admin/query/csv', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                body: JSON.stringify({ sql }),
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({ detail: res.statusText }));
+                throw new Error(err.detail || 'Tải CSV thất bại');
+            }
+            const blob = await res.blob();
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'cfarm-query.csv';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(a.href);
+        },
+    },
 };

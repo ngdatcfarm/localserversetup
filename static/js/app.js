@@ -101,6 +101,9 @@ const router = createRouter({
         { path: '/density-label', component: () => loadPage('density_label') },
         { path: '/dimmer', component: () => loadPage('dimmer') },
         { path: '/chat', component: () => loadPage('chat') },
+        // Admin console (giai đoạn 1) — không gate role, mọi session đăng nhập dùng được
+        { path: '/admin/warehouse', component: () => loadPage('admin-warehouse') },
+        { path: '/admin/workbench', component: () => loadPage('admin-workbench') },
     ],
 });
 
@@ -191,6 +194,8 @@ const app = createApp({
             { path: '/security', icon: '🛡️', label: 'An ninh' },
             { path: '/density-label', icon: '🎯', label: 'Density Label' },
             { path: '/chat', icon: '💬', label: 'AI Chat' },
+            { path: '/admin/warehouse', icon: '🛠️', label: 'Admin · Kho' },
+            { path: '/admin/workbench', icon: '🔎', label: 'Admin · Workbench' },
         ];
 
         const externalLinks = [

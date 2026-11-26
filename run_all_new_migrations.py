@@ -101,6 +101,12 @@ SCRIPTS = [
     "108_dimmer_brain.sql",
     "109_dimmer_firmware_101.sql",
     "110_dimmer_ramp_and_presets.sql",
+    "111_pwr_watchdog_device_type.sql",
+    "112_pwr_watchdog_mother_firmware.sql",
+    "113_pwr_receiver_device_type.sql",
+    "114_pwr_receiver_mother_firmware.sql",
+    "115_pwr_watchdog_firmware_101.sql",
+    "117_admin_saved_views.sql",
 ]
 
 SCRIPTS_DIR = Path(__file__).parent / "scripts"
