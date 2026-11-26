@@ -8,6 +8,11 @@ Endpoints (all auth-required via require_auth, router-level):
     GET  /api/admin/consumption?days=14       — dải đo hiệu suất ăn theo đàn:
                                                 g/con/ngày, hụt/thụt so với baseline,
                                                 ngày đứt ghi, phủ dữ liệu nước
+    GET  /api/admin/medications?days=14       — sổ thuốc theo đàn: timeline ngày × thuốc,
+                                                tổng theo thuốc × unit, ngày kháng sinh.
+                                                (log_medication là pure log — KHÔNG trừ
+                                                kho, nên đây là dải đo sử dụng, không phải
+                                                kế toán)
     POST /api/admin/query                     — workbench SELECT-only {sql} → columns/rows
     POST /api/admin/query/csv                 — cùng SQL, trả text/csv (UTF-8 BOM, mở Excel)
     GET  /api/admin/saved-views               — danh sách truy vấn lưu
@@ -29,7 +34,7 @@ import json
 import logging
 import re
 import time
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Optional
 
@@ -541,5 +546,109 @@ async def consumption(days: int = 14):
         "window": {"days": days, "from": since.isoformat(), "to": today.isoformat()},
         "thresholds": {"drop_ratio": DROP_RATIO, "spike_ratio": SPIKE_RATIO,
                        "baseline_days": BASELINE_N},
+        "cycles": reports,
+    }
+
+
+# ── Medication panel (sổ thuốc theo đàn) ─────────────────────
+#
+# log_medication là PURE LOG — không trừ kho (care_service.py:163), nên đây là
+# dải đo MỨC DÙNG thuốc (khi nào, thuốc gì, bao nhiêu), không phải kế toán.
+# Ba danh tính của một dòng (product_id | medication_id-alias | custom_name) —
+# canonical ưu tiên: medication_name (đã qua alias) > custom_name > product.name.
+# Unit tự do (g/ml/liều) ⇒ TỔNG CHỈ CÓ NGHĨA trong cùng (thuốc × unit).
+
+def canonical_drug(row: dict) -> str:
+    return (row.get("medication_name") or row.get("custom_name")
+            or row.get("product_name") or "(ẩn danh)").strip()
+
+
+def build_med_report(cycle: dict, rows: list, since, today) -> dict:
+    """Pure — testable. rows: dicts {med_date, med_type, quantity, unit, method,
+    shift, medication_name, custom_name, product_name}, đã lọc theo cửa sổ."""
+    drugs: dict = {}          # (drug, unit) -> aggregated
+    days_map: dict = {}       # iso date -> list of entry dicts
+    for r in rows:
+        d = r["med_date"]
+        name = canonical_drug(r)
+        unit = (r.get("unit") or "").strip() or "-"
+        key = (name, unit)
+        agg = drugs.setdefault(key, {
+            "drug": name, "unit": unit, "med_types": set(),
+            "total": 0.0, "days": set(), "methods": set(), "last_date": None,
+        })
+        agg["total"] += float(r["quantity"] or 0)
+        agg["med_types"].add(r["med_type"])
+        agg["days"].add(d)
+        if r.get("method"):
+            agg["methods"].add(r["method"])
+        agg["last_date"] = max(agg["last_date"] or d, d)
+        days_map.setdefault(d.isoformat(), []).append({
+            "drug": name,
+            "qty": float(r["quantity"] or 0),
+            "unit": unit,
+            "type": r["med_type"],
+            "method": r.get("method"),
+            "shift": r.get("shift"),
+        })
+
+    antibiotic_dates = sorted({
+        ds for ds, es in days_map.items() if any(e["type"] == "antibiotic" for e in es)
+    })
+    drug_list = sorted(
+        ({**v, "med_types": sorted(v["med_types"]), "days": len(v["days"]),
+          "days_used": sorted(x.isoformat() for x in v["days"]),
+          "methods": sorted(v["methods"]), "total": round(v["total"], 1),
+          "last_date": v["last_date"].isoformat()}
+         for v in drugs.values()),
+        key=lambda x: (-x["total"], x["drug"]))
+
+    return {
+        "cycle_id": cycle["id"],
+        "name": cycle.get("name") or cycle.get("code") or f"#{cycle['id']}",
+        "barn_id": cycle["barn_id"],
+        "entries": len(rows),
+        "days_used": len(days_map),
+        "antibiotic_days": len(antibiotic_dates),
+        "antibiotic_dates": antibiotic_dates,
+        # đang KS = có dòng antibiotic trong 3 ngày gần nhất của cửa sổ
+        "antibiotic_active": any(
+            (today - date.fromisoformat(ds)).days <= 2 for ds in antibiotic_dates),
+        "last_med_date": max(days_map) if days_map else None,
+        "drugs": drug_list,
+        "daily": [
+            {"date": ds, "entries": es} for ds, es in sorted(days_map.items(), reverse=True)
+        ],
+    }
+
+
+@router.get("/medications")
+async def medications(days: int = 14):
+    """Sổ thuốc theo đàn đang nuôi: ngày × thuốc (canonical), tổng theo thuốc×unit,
+    chuỗi ngày kháng sinh. days 3..90 (thuốc dùng theo phác đồ dài hơn cám)."""
+    days = max(3, min(days, 90))
+    today = now_hcm().date()
+    since = today - timedelta(days=days - 1)
+
+    cycles = await db.fetch(
+        """SELECT id, name, code, barn_id, start_date, initial_count
+           FROM cycles WHERE status = 'active' AND start_date IS NOT NULL
+           ORDER BY id""")
+    rows = await db.fetch(
+        """SELECT m.cycle_id, m.med_date, m.med_type, m.quantity, m.unit,
+                  m.method, m.shift, m.medication_name, m.custom_name, p.name AS product_name
+           FROM care_medications m
+           LEFT JOIN products p ON p.id = m.product_id
+           WHERE m.med_date >= $1 AND m.cycle_id IS NOT NULL
+           ORDER BY m.cycle_id, m.med_date, m.id""", since)
+
+    by_cycle: dict = {}
+    for r in rows:
+        by_cycle.setdefault(r["cycle_id"], []).append(dict(r))
+
+    reports = [build_med_report(dict(c), by_cycle.get(c["id"], []), since, today)
+               for c in cycles]
+    return {
+        "window": {"days": days, "from": since.isoformat(), "to": today.isoformat()},
         "cycles": reports,
     }

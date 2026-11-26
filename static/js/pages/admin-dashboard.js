@@ -19,6 +19,7 @@ const WH_KEY = 'cfarm_admin_days';
 export default {
     setup() {
         const cons = ref(null);      // /api/admin/consumption
+        const meds = ref(null);      // /api/admin/medications
         const wh = ref(null);        // /api/admin/warehouse-overview
         const views = ref([]);       // /api/admin/saved-views
         const loading = ref(true);
@@ -31,12 +32,14 @@ export default {
             const cd = Number(localStorage.getItem(CONS_KEY) || 14);
             const wd = Number(localStorage.getItem(WH_KEY) || 7);
             try {
-                const [c, w, v] = await Promise.all([
+                const [c, m, w, v] = await Promise.all([
                     API.admin.consumption(cd),
+                    API.admin.medications(cd),
                     API.admin.warehouseOverview(wd),
                     API.admin.savedViews().catch(() => []),   // phụ — không chặn trang
                 ]);
                 cons.value = c;
+                meds.value = m;
                 wh.value = w;
                 views.value = Array.isArray(v) ? v : (v.views || []);
             } catch (e) {
@@ -72,10 +75,27 @@ export default {
             return `đều (${c.recorded_days}/${c.series.length} ngày ghi)`;
         }
 
+        // Đàn × thuốc: tên thuốc dùng trong 3 ngày cuối cửa sổ
+        const medFlocks = computed(() => {
+            if (!meds.value) return [];
+            const end = new Date(meds.value.window.to + 'T00:00:00');
+            const cutoff = new Date(end); cutoff.setDate(cutoff.getDate() - 2);
+            const iso = cutoff.toISOString().slice(0, 10);
+            return meds.value.cycles
+                .filter(c => c.entries > 0)
+                .map(c => ({
+                    ...c,
+                    recent: c.drugs.filter(d => d.last_date >= iso),
+                    recentAb: c.drugs.filter(d => d.last_date >= iso && d.med_types.includes('antibiotic')),
+                }))
+                .sort((a, b) => (b.antibiotic_active ? 1 : 0) - (a.antibiotic_active ? 1 : 0));
+        });
+
         const kpi = computed(() => {
             const cs = flocks.value;
             const rows = wh.value ? (wh.value.rows || []) : [];
             return {
+                abActive: meds.value ? meds.value.cycles.filter(c => c.antibiotic_active).length : 0,
                 drop: cs.filter(c => c.flags.includes('feed_drop_days')).length,
                 gaps: cs.filter(c => c.flags.includes('feed_gaps') || c.flags.includes('no_feed_records')).length,
                 orphans: wh.value ? (wh.value.orphan_barns || []).length : 0,
@@ -87,7 +107,7 @@ export default {
 
         onMounted(load);
 
-        return { cons, wh, views, loading, refreshing, error, load, flocks, dotColor,
+        return { cons, meds, medFlocks, wh, views, loading, refreshing, error, load, flocks, dotColor,
                  flockNote, kpi, consDays, whDays, fmtNum, fmtDate: d => d ? new Date(d + 'T00:00:00').toLocaleDateString('vi-VN') : '—' };
     },
     template: `
@@ -120,6 +140,12 @@ export default {
         <span class="cf-stat-label">Đàn thụt ăn</span>
         <div class="cf-stat-val-row">
           <span class="cf-stat-val" :class="kpi.drop ? 'val-rose' : ''">{{ kpi.drop }}</span>
+        </div>
+      </div>
+      <div class="cf-stat-card">
+        <span class="cf-stat-label">Đàn đang kháng sinh</span>
+        <div class="cf-stat-val-row">
+          <span class="cf-stat-val" :class="kpi.abActive ? 'val-rose' : ''">{{ kpi.abActive }}</span>
         </div>
       </div>
       <div class="cf-stat-card">
@@ -169,6 +195,33 @@ export default {
           <span class="text-gray-500">{{ flockNote(c) }}</span>
           <span style="color:#0f172a;font-weight:600">
             {{ c.avg_g_per_bird === null ? '—' : fmtNum(c.avg_g_per_bird, 1) + ' g/con' }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Medications: what the flocks are on right now -->
+    <div v-if="meds" class="card mb-4">
+      <div class="flex items-center justify-between mb-3">
+        <h3 class="font-semibold text-primary">Thuốc đang dùng · {{ consDays }} ngày</h3>
+        <a href="#/admin/medications" class="text-xs" style="color:#2563eb">chi tiết →</a>
+      </div>
+      <div v-if="!medFlocks.length" class="text-sm text-gray-500">
+        Không đàn nào có dòng ghi thuốc trong cửa sổ.
+      </div>
+      <div v-for="c in medFlocks" :key="c.cycle_id"
+           class="flex items-center justify-between py-2 text-sm flex-wrap gap-2"
+           style="border-bottom:1px solid #f1f5f9">
+        <div class="flex items-center gap-2">
+          <span :style="{ width:'8px', height:'8px', borderRadius:'50%', display:'inline-block',
+                         background: c.antibiotic_active ? '#dc2626' : '#3b82f6' }"></span>
+          <span class="font-medium">{{ c.name }}</span>
+          <span v-if="c.antibiotic_active" class="badge badge-red">đang KS</span>
+        </div>
+        <div class="text-xs text-gray-500 flex flex-wrap gap-1 items-center">
+          <span v-for="d in c.recent" :key="d.drug + d.unit" class="badge"
+                :class="d.med_types.includes('antibiotic') ? 'badge-red' : 'badge-blue'">
+            {{ d.drug }} {{ Math.round(d.total) }}{{ d.unit }}</span>
+          <span v-if="!c.recent.length" class="text-gray-400">ngừng {{ (c.last_med_date || '').slice(5) }}</span>
         </div>
       </div>
     </div>

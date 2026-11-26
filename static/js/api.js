@@ -1104,6 +1104,9 @@ const API = {
         consumption(days = 14) {
             return API.get('/api/admin/consumption?days=' + days);
         },
+        medications(days = 14) {
+            return API.get('/api/admin/medications?days=' + days);
+        },
         query(sql) { return API.post('/api/admin/query', { sql }); },
         savedViews() { return API.get('/api/admin/saved-views'); },
         createView(d) { return API.post('/api/admin/saved-views', d); },
