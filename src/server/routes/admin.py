@@ -1,14 +1,24 @@
-"""Admin console API — giai đoạn 1 (kiểm soát dữ liệu, không phân quyền thêm).
+"""Admin console API — kiểm soát dữ liệu (không phân quyền thêm).
 
 Endpoints (all auth-required via require_auth, router-level):
 
-    GET  /api/admin/warehouse-overview?days=7 — tồn kho × burn-rate × flags bất thường
+    GET  /api/admin/warehouse-overview?days=7 — gương của sổ tay kho (flags = tham
+                                                chiếu xám, KHÔNG phải cảnh báo —
+                                                đầu vào do sổ tay quản lý, see below)
+    GET  /api/admin/consumption?days=14       — dải đo hiệu suất ăn theo đàn:
+                                                g/con/ngày, hụt/thụt so với baseline,
+                                                ngày đứt ghi, phủ dữ liệu nước
     POST /api/admin/query                     — workbench SELECT-only {sql} → columns/rows
     POST /api/admin/query/csv                 — cùng SQL, trả text/csv (UTF-8 BOM, mở Excel)
     GET  /api/admin/saved-views               — danh sách truy vấn lưu
     POST /api/admin/saved-views               — tạo {name, description?, sql}
     PUT  /api/admin/saved-views/{id}          — sửa
     DELETE /api/admin/saved-views/{id}        — xóa
+
+Kiến trúc hai sổ (operator chốt 26/11): SỔ TAY = kế toán kho vật lý (đầu vào),
+APP = dải đo tiêu thụ (đầu ra) để bắt bất thường ăn + hồi quy với nước sau này.
+Vì app không ghi đầu vào, tồn kho trong DB mất tư cách "số thật" — mọi đối chiếu
+kho-vs-tiêu-thụ chỉ còn giá trị tham khảo, không phải lỗi cần sửa.
 
 An toàn workbench: chỉ SELECT/WITH, một câu, chạy trong READ ONLY transaction
 với statement_timeout — kể cả SQL lồng thủ thuật cũng không ghi được.
@@ -312,15 +322,18 @@ async def warehouse_overview(days: int = 7):
         import_qty = float(tx["import_qty"] or 0) if tx else 0.0
         days_left = round(qty / burn, 1) if burn > 0 else None
 
-        flags = []
+        # Flags THAM CHIẾU (xám), không phải cảnh báo: đầu vào do sổ tay quản lý
+        # nên app cố ý không có import — mọi lệch ở đây đều là hệ quả thiết kế.
+        notes = []
         if qty < 0:
-            flags.append("negative")
+            notes.append("negative")
         if feed_qty > 0 and export_qty == 0:
-            flags.append("no_stock_movement")   # ghi cho ăn mà kho không nhúc nhích
+            notes.append("no_stock_movement")
         if burn > 0 and export_qty > 1.5 * feed_qty + 10:
-            flags.append("unexpected_drop")     # kho tụt nhanh hơn lượng ghi ăn
+            notes.append("unexpected_drop")
         if qty > 0 and days_left is not None and days_left < LOW_SUPPLY_DAYS:
-            flags.append("running_low")
+            notes.append("running_low")
+        flags = notes  # giữ key cho FE cũ; semantic = ghi chú đối chiếu sổ tay
 
         rows.append({
             "warehouse_id": s["warehouse_id"],
@@ -387,6 +400,7 @@ async def warehouse_overview(days: int = 7):
 
     return {
         "window": {"days": days, "from": since.isoformat(), "to": today.isoformat()},
+        "ledger_policy": "mirror",  # kho thật = sổ tay; flags chỉ tham chiếu, không alarm
         "barn_flows": barn_flows,
         "orphan_barns": orphan_barns,
         "rows": rows,
@@ -394,4 +408,138 @@ async def warehouse_overview(days: int = 7):
                           "records": int(unmapped_feed["n"] or 0)},
         "feed_product_coverage_pct": coverage,
         "low_supply_days": LOW_SUPPLY_DAYS,
+    }
+
+
+# ── Consumption panel (dải đo hiệu suất ăn) ──────────────────
+#
+# Đầu RA là dải đo thật của app (đầu vào thuộc sổ tay) — nên bất thường ở
+# ĐÂY mới đáng màu: thụt ăn là tín hiệu bệnh/sốt nhiệt sớm hơn quan sát mắt.
+# Bẫy đã kết luận 24/10 (flock-comparison memory): ngày KHÔNG ghi ≠ ngày
+# không ăn — chim ăn đồ tồn. Nên đứt ghi là cờ RIÊNG, không được tính là
+# "0 g/con" và không được loại khỏi trung bình cửa sổ.
+
+DROP_RATIO = 0.7    # < 70% baseline → thụt
+SPIKE_RATIO = 1.6   # > 160% baseline → nhảy (nghỉ: ghi trùng / đổi cám)
+BASELINE_N = 7      # số ngày CÓ GHI liền trước dùng làm trung động
+
+
+def build_cycle_report(cycle: dict, feed_map: dict, water_map: dict,
+                       death_map: dict, sale_map: dict,
+                       since, today) -> dict:
+    """Pure — testable. feed_map/water_map/death_map/sale_map: {date: số lượng}.
+    death/sale phải là TOÀN BỘ lịch sử (đàn đếm suy từ ngày nuôi)."""
+    start = cycle["start_date"]
+    initial = cycle["initial_count"] or 0
+    d0 = max(start, since)
+    g_series = []          # [(date, g_per_bird)] ngày có ghi
+    missing_days = []
+    series = []
+    for i in range((today - d0).days + 1):
+        d = d0 + timedelta(days=i)
+        birds = initial - sum(v for k, v in death_map.items() if k < d) \
+                        - sum(v for k, v in sale_map.items() if k < d)
+        birds = max(birds, 0)
+        has_feed = d in feed_map
+        kg = float(feed_map.get(d) or 0)
+        g = round(kg * 1000 / birds, 1) if has_feed and birds > 0 else None
+        flag = None
+        if g is not None:
+            base_vals = [v for _, v in g_series[-BASELINE_N:]]
+            if base_vals:
+                base = sum(base_vals) / len(base_vals)
+                if base > 0:
+                    if g < base * DROP_RATIO:
+                        flag = "drop"
+                    elif g > base * SPIKE_RATIO:
+                        flag = "spike"
+            g_series.append((d, g))
+        elif g_series and d < today:
+            # có ghi trước đó mà hôm nay trống → đứt ghi (ngày hôm nay chưa ghi
+            # thì chưa vội kết luận — có thể chưa tới ca chiều)
+            missing_days.append(d.isoformat())
+        series.append({
+            "date": d.isoformat(),
+            "day_age": (d - start).days + 1,
+            "feed_kg": kg if has_feed else None,
+            "g_per_bird": g,
+            "birds": birds,
+            "water_l": float(water_map[d]) if d in water_map else None,
+            "flag": flag,
+        })
+
+    water_days = sum(1 for s in series if s["water_l"] is not None)
+    flags = []
+    if not g_series:
+        flags.append("no_feed_records")
+    if missing_days:
+        flags.append("feed_gaps")
+    if water_days == 0:
+        flags.append("no_water_data")   # chặn hồi quy nước×cám sau này
+    drops = sum(1 for s in series if s["flag"] == "drop")
+    if drops:
+        flags.append("feed_drop_days")
+
+    return {
+        "cycle_id": cycle["id"],
+        "name": cycle.get("name") or cycle.get("code") or f"#{cycle['id']}",
+        "barn_id": cycle["barn_id"],
+        "start_date": start.isoformat(),
+        "day_age": (today - start).days + 1,
+        "birds": series[-1]["birds"] if series else 0,
+        "avg_g_per_bird": round(sum(v for _, v in g_series) / len(g_series), 1) if g_series else None,
+        "recorded_days": len(g_series),
+        "missing_days": len(missing_days),
+        "missing_dates": missing_days[-14:],   # đủ nhìn pattern, không tràn payload
+        "water_days": water_days,
+        "drop_days": drops,
+        "flags": flags,
+        "series": series,
+    }
+
+
+@router.get("/consumption")
+async def consumption(days: int = 14):
+    """Dải đo tiêu thụ theo đàn đang nuôi: g/con/ngày, thụt/nhảy, đứt ghi, phủ nước."""
+    days = max(3, min(days, 60))
+    today = now_hcm().date()
+    since = today - timedelta(days=days - 1)
+
+    cycles = await db.fetch(
+        """SELECT id, name, code, barn_id, start_date, initial_count
+           FROM cycles WHERE status = 'active' AND start_date IS NOT NULL
+           ORDER BY id""")
+    feeds = await db.fetch(
+        """SELECT cycle_id, feed_date, SUM(quantity) AS kg FROM care_feeds
+           WHERE feed_date >= $1 GROUP BY 1, 2""", since)
+    waters = await db.fetch(
+        """SELECT cycle_id, water_date, SUM(consumption_liters) AS l
+           FROM care_water_logs WHERE water_date >= $1 GROUP BY 1, 2""", since)
+    deaths = await db.fetch(
+        "SELECT cycle_id, death_date, SUM(count) AS n FROM care_deaths GROUP BY 1, 2")
+    sales = await db.fetch(
+        "SELECT cycle_id, sale_date, SUM(count) AS n FROM care_sales GROUP BY 1, 2")
+
+    def by_cycle(rows, val, dcol):
+        out: dict[int, dict] = {}
+        for r in rows:
+            out.setdefault(r["cycle_id"], {})[r[dcol]] = out.get(
+                r["cycle_id"], {}).get(r[dcol], 0) + (r[val] or 0)
+        return out
+
+    fm = by_cycle(feeds, "kg", "feed_date")
+    wm = by_cycle(waters, "l", "water_date")
+    dm = by_cycle(deaths, "n", "death_date")
+    sm = by_cycle(sales, "n", "sale_date")
+
+    reports = [
+        build_cycle_report(dict(c), fm.get(c["id"], {}), wm.get(c["id"], {}),
+                           dm.get(c["id"], {}), sm.get(c["id"], {}), since, today)
+        for c in cycles
+    ]
+    return {
+        "window": {"days": days, "from": since.isoformat(), "to": today.isoformat()},
+        "thresholds": {"drop_ratio": DROP_RATIO, "spike_ratio": SPIKE_RATIO,
+                       "baseline_days": BASELINE_N},
+        "cycles": reports,
     }

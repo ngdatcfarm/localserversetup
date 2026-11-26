@@ -1,31 +1,29 @@
 /**
- * Admin — Bảng điều khiển kho real-time (giai đoạn 1).
+ * Admin — Gương kho (mirror của sổ tay).
  *
- * Đối chiếu hai dòng sổ đang chạy song song (xem memory accounting-inventory):
- *   care_feeds (ghi cho ăn, luôn có) vs inventory/inventory_transactions (kho).
- * Flags chỉ là TÍN HIỆU để kiểm tra, không phải phán quyết — sản phẩm chưa
- * ánh xạ feed_type→product thì burn theo product bằng 0 thật, page nói rõ.
- *
- * Lớp barn dùng barn_id (luôn có trong care_feeds) để phát hiện
- * "ghi cho ăn mà kho không nhúc nhích" mà không cần product map.
+ * Kiến trúc hai sổ (operator chốt 26/11): kho VẬT LÝ do sổ tay quản lý —
+ * app cố ý không ghi đầu vào, tồn kho trong DB không phải "số thật".
+ * Mọi cờ trang này là GHI CHÚ ĐỐI CHIẾU (xám), không phải cảnh báo.
+ * Bất thường thật nằm ở trang Tiêu thụ (dải đo đầu ra).
  */
 const { ref, computed, onMounted } = Vue;
 
 const FLAG_LABELS = {
-    'negative': 'Tồn âm',
-    'negative_stock': 'Tồn âm',
-    'no_stock_movement': 'Ăn không trừ kho',
-    'unexpected_drop': 'Tụt bất thường',
-    'stock_lt_window_consumption': 'Tồn < lượng ăn cửa sổ',
-    'running_low': 'Sắp cạn',
+    'negative': 'Tồn âm so với sổ app',
+    'negative_stock': 'Tồn âm so với sổ app',
+    'no_stock_movement': 'Chưa ghi nhập kỳ này',
+    'unexpected_drop': 'Xuất > ghi ăn',
+    'stock_lt_window_consumption': 'Sổ app < lượng ăn cửa sổ',
+    'running_low': 'Sổ app sắp cạn',
 };
+// Policy 'mirror' (backend ledger_policy): tất cả tham chiếu → xám
 const FLAG_BADGE = {
-    'negative': 'badge-red',
-    'negative_stock': 'badge-red',
-    'no_stock_movement': 'badge-red',
-    'unexpected_drop': 'badge-yellow',
-    'stock_lt_window_consumption': 'badge-yellow',
-    'running_low': 'badge-blue',
+    'negative': 'badge-gray',
+    'negative_stock': 'badge-gray',
+    'no_stock_movement': 'badge-gray',
+    'unexpected_drop': 'badge-gray',
+    'stock_lt_window_consumption': 'badge-gray',
+    'running_low': 'badge-gray',
 };
 
 export default {
@@ -87,7 +85,7 @@ export default {
     template: `
 <div class="page">
   <div class="page-header">
-    <h2 class="page-title">🛠️ Admin · Kiểm soát kho</h2>
+    <h2 class="page-title">🛠️ Admin · Gương kho</h2>
     <div class="flex items-center gap-2">
       <div class="flex gap-1">
         <button v-for="d in [7, 14, 30]" :key="d" @click="setDays(d)"
@@ -103,6 +101,12 @@ export default {
        style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca">
     <span>⚠️ {{ error }}</span>
     <button @click="load" class="btn btn-sm btn-ghost">Thử lại</button>
+  </div>
+
+  <div class="mb-4 p-3 rounded-lg text-xs" style="background:#f1f5f9;color:#475569;border:1px solid #e2e8f0">
+    📖 <b>Kho vật lý do sổ tay quản lý</b> — app chỉ ghi đầu ra tiêu thụ, cố ý không ghi
+    đầu vào. Số tồn và các ghi chú xám dưới đây là <b>gương đối chiếu</b>, lệch là thiết kế,
+    không phải lỗi. Bất thường đàn nằm ở <a href="#/admin/consumption" style="color:#2563eb">Admin · Tiêu thụ</a>.
   </div>
 
   <!-- First load: skeleton -->
@@ -129,9 +133,9 @@ export default {
         <div class="cf-stat-val-row"><span class="cf-stat-val">{{ fmtNum(kpi.exportLogged) }}</span><span class="cf-stat-unit">kg</span></div>
       </div>
       <div class="cf-stat-card">
-        <span class="cf-stat-label">Dòng bất thường</span>
+        <span class="cf-stat-label">Dòng lệch sổ</span>
         <div class="cf-stat-val-row">
-          <span class="cf-stat-val" :class="kpi.flagged ? 'val-rose' : 'val-emerald'">{{ kpi.flagged }}</span>
+          <span class="cf-stat-val" style="color:#64748b">{{ kpi.flagged }}</span>
         </div>
       </div>
       <div class="cf-stat-card">
@@ -178,7 +182,7 @@ export default {
               </td>
               <td>
                 <span v-for="f in b.flags" :key="f" class="badge mr-1" :class="flagBadge(f)">{{ flagLabel(f) }}</span>
-                <span v-if="!b.flags.length" class="badge badge-green">OK</span>
+                <span v-if="!b.flags.length" class="text-gray-400">—</span>
               </td>
             </tr>
           </tbody>
@@ -223,7 +227,7 @@ export default {
                 {{ r.stock_updated_at ? new Date(r.stock_updated_at).toLocaleDateString('vi-VN') : '—' }}</td>
               <td>
                 <span v-for="f in r.flags" :key="f" class="badge mr-1" :class="flagBadge(f)">{{ flagLabel(f) }}</span>
-                <span v-if="!r.flags.length" class="badge badge-green">OK</span>
+                <span v-if="!r.flags.length" class="text-gray-400">—</span>
               </td>
             </tr>
           </tbody>

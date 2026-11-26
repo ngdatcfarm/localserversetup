@@ -103,6 +103,7 @@ const router = createRouter({
         { path: '/chat', component: () => loadPage('chat') },
         // Admin console (giai đoạn 1) — không gate role, mọi session đăng nhập dùng được
         { path: '/admin/warehouse', component: () => loadPage('admin-warehouse') },
+        { path: '/admin/consumption', component: () => loadPage('admin-consumption') },
         { path: '/admin/workbench', component: () => loadPage('admin-workbench') },
     ],
 });
@@ -194,7 +195,8 @@ const app = createApp({
             { path: '/security', icon: '🛡️', label: 'An ninh' },
             { path: '/density-label', icon: '🎯', label: 'Density Label' },
             { path: '/chat', icon: '💬', label: 'AI Chat' },
-            { path: '/admin/warehouse', icon: '🛠️', label: 'Admin · Kho' },
+            { path: '/admin/warehouse', icon: '🛠️', label: 'Admin · Gương kho' },
+            { path: '/admin/consumption', icon: '📉', label: 'Admin · Tiêu thụ' },
             { path: '/admin/workbench', icon: '🔎', label: 'Admin · Workbench' },
         ];
 
