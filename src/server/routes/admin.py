@@ -13,6 +13,17 @@ Endpoints (all auth-required via require_auth, router-level):
                                                 (log_medication là pure log — KHÔNG trừ
                                                 kho, nên đây là dải đo sử dụng, không phải
                                                 kế toán)
+    GET  /api/admin/ledger?days=30            — sổ cái sản lượng × kho × sản phẩm
+                                                (đầu kỳ/cuối kỳ, nhập/xuất/chuyển,
+                                                tiêu thụ app, giá VND = ƯỚC TÍNH có nhãn
+                                                price_source; form điền giá qua PUT /prices)
+    PUT  /api/admin/prices                    — điền giá: products.price_per_unit và/hoặc
+                                                admin_settings.feed_price_per_kg (write đầu
+                                                tiên của admin console — có kiểm soát)
+    GET  /api/admin/analysis?days=60          — tổng hợp + phân tích đàn: chuỗi ngày × đàn
+                                                (cám/nước/chết/nhiệt từ cycle_daily_snapshots),
+                                                tăng trọng + FCR (gate WEIGHT_FRESH_DAYS),
+                                                kinh tế ước tính, bảng so sánh giữa đàn
     POST /api/admin/query                     — workbench SELECT-only {sql} → columns/rows
     POST /api/admin/query/csv                 — cùng SQL, trả text/csv (UTF-8 BOM, mở Excel)
     GET  /api/admin/saved-views               — danh sách truy vấn lưu
@@ -42,6 +53,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from src.farm.cycle_service import WEIGHT_FRESH_DAYS
 from src.server.auth import require_auth
 from src.services.database.db import db
 from src.utils.timezone import now_hcm
@@ -651,4 +663,630 @@ async def medications(days: int = 14):
     return {
         "window": {"days": days, "from": since.isoformat(), "to": today.isoformat()},
         "cycles": reports,
+    }
+
+
+# ── Ledger (sổ cái sản lượng × kho × sản phẩm) ───────────────
+#
+# Sản lượng (kg/con) là thước CHÍNH — VND chỉ là ƯỚC TÍNH gắn nhãn price_source
+# (operator chốt 27/11: giá VND gần trống, sửa được trong trang qua PUT /prices).
+# Bốn nguồn giá, ưu tiên giảm dần:
+#   manual   — products.price_per_unit điền qua form (đ/đơn vị sản phẩm)
+#   txn      — unit_price của dòng import gần nhất (đ/đơn vị mua, vd 'goi')
+#   catalog  — feed_types.price_per_bag ÷ feed_brands.kg_per_bag → quy về đơn vị sp
+#   default  — admin_settings.feed_price_per_kg / med_price_default (chỉ quy đổi
+#              được khi unit dịch được từ kg — bao/túi bỏ trống, không giả số)
+
+_KG_LIKE_UNITS = ("kg", "l", "lít", "lit", "")          # 1 L ≈ 1 kg — ước tính, có nhãn
+_G_UNITS = ("g", "gr", "ml")
+_BAG_UNITS = ("bao", "bag", "túi", "tui")
+
+
+def _kg_to_per_unit(per_kg: float, unit, bag_kg=None):
+    """Quy đổi đ/kg → đ/đơn vị sản phẩm. None nếu unit không dịch được."""
+    u = (unit or "").strip().lower()
+    if u in _KG_LIKE_UNITS:
+        return per_kg
+    if u in _G_UNITS:
+        return per_kg / 1000.0
+    if u in ("tấn", "tan"):
+        return per_kg * 1000.0
+    if u in _BAG_UNITS and bag_kg:
+        return per_kg * float(bag_kg)
+    return None
+
+
+def _per_unit_to_kg(per_unit: float, unit):
+    """Chiều ngược lại: đ/đơn vị → đ/kg (None nếu không dịch được)."""
+    u = (unit or "").strip().lower()
+    if u in _KG_LIKE_UNITS:
+        return per_unit
+    if u in _G_UNITS:
+        return per_unit * 1000.0
+    if u in ("tấn", "tan"):
+        return per_unit / 1000.0
+    return None
+
+
+def resolve_prices(products, txn_prices, catalog, feed_default, med_default):
+    """Pure — testable. → {product_id: entry}.
+    products:     [{id, product_type, unit, price_per_unit}]
+    txn_prices:   {pid: {'unit_price', 'unit', 'unit_size'}}  (import gần nhất có giá)
+    catalog:      {pid: {'price_per_kg', 'bag_kg'}}           (feed_types × brands)
+    feed_default / med_default: float | None (đ/kg)
+    entry: {'price_per_unit', 'price_unit', 'price_per_kg', 'price_source'}
+    """
+    out: dict = {}
+    for p in products:
+        pid = p["id"]
+        unit = p.get("unit")
+        ptype = (p.get("product_type") or "").strip().lower()
+        manual = p.get("price_per_unit")
+        if manual and float(manual) > 0:
+            pu, u = float(manual), (unit or "").strip().lower()
+            out[pid] = {"price_per_unit": pu, "price_unit": unit or "kg",
+                        "price_per_kg": _per_unit_to_kg(pu, u), "price_source": "manual"}
+            continue
+        t = txn_prices.get(pid)
+        if t and t.get("unit_price"):
+            up = float(t["unit_price"])
+            tu = (t.get("unit") or unit or "").strip()
+            size = t.get("unit_size")
+            per_kg = None
+            if size and float(size) > 0 and tu.lower() not in _KG_LIKE_UNITS:
+                per_kg = up / (float(size) / 1000.0)   # unit_size = gam trên mỗi đơn vị mua
+            elif tu.lower() in _KG_LIKE_UNITS:
+                per_kg = up
+            out[pid] = {"price_per_unit": up, "price_unit": tu or unit or "kg",
+                        "price_per_kg": per_kg, "price_source": "txn"}
+            continue
+        cat = catalog.get(pid)
+        if cat:
+            pk = float(cat["price_per_kg"])
+            out[pid] = {"price_per_unit": _kg_to_per_unit(pk, unit, cat.get("bag_kg")),
+                        "price_unit": unit or "kg", "price_per_kg": pk,
+                        "price_source": "catalog"}
+            continue
+        default = feed_default if ptype == "feed" else (med_default if ptype == "medicine" else None)
+        if default:
+            pk = float(default)
+            out[pid] = {"price_per_unit": _kg_to_per_unit(pk, unit),
+                        "price_unit": unit or "kg", "price_per_kg": pk,
+                        "price_source": "default"}
+    return out
+
+
+def build_ledger_rows(stock, txn_rows, consumed_feed, consumed_med, prices, idle=False):
+    """Pure — testable. Một dòng per (warehouse, product).
+    stock:          [{warehouse_id, warehouse_name, product_id, product_name, unit, quantity}]
+    txn_rows:       [{warehouse_id, product_id, transaction_type, quantity,
+                      from_warehouse_id, to_warehouse_id}]  (trong cửa sổ)
+    consumed_feed:  {pid: kg}        (care_feeds, cửa sổ — quantity luôn hiểu là kg)
+    consumed_med:   {pid: {'qty', 'unit'}}
+    prices:         resolve_prices output
+    idle:           sổ kho nghỉ ghi trước cửa sổ → dòng không có giao dịch nào
+                    KHÔNG suy được đầu kỳ (không rõ "đứng" hay "quên ghi") → null
+    Đầu kỳ = cuối kỳ − (nhập − xuất + chuyển_vào − chuyển_ra). Xuất đã âm ở DB → abs."""
+    agg: dict = {}
+
+    def slot(wh, pid):
+        return agg.setdefault((wh, pid), {"import": 0.0, "export": 0.0,
+                                          "transfer_in": 0.0, "transfer_out": 0.0})
+
+    for t in txn_rows:
+        pid = t["product_id"]
+        if pid is None:
+            continue
+        q = float(t["quantity"] or 0)
+        typ = t["transaction_type"]
+        if typ == "import":
+            slot(t["warehouse_id"], pid)["import"] += q
+        elif typ == "export":
+            slot(t["warehouse_id"], pid)["export"] += abs(q)
+        elif typ == "transfer":
+            if t.get("to_warehouse_id"):
+                slot(t["to_warehouse_id"], pid)["transfer_in"] += abs(q)
+            if t.get("from_warehouse_id"):
+                slot(t["from_warehouse_id"], pid)["transfer_out"] += abs(q)
+
+    rows = []
+    for s in stock:
+        pid = s["product_id"]
+        a = agg.get((s["warehouse_id"], pid),
+                    {"import": 0.0, "export": 0.0, "transfer_in": 0.0, "transfer_out": 0.0})
+        closing = float(s["quantity"] or 0)
+        net = a["import"] - a["export"] + a["transfer_in"] - a["transfer_out"]
+        no_movement = not (a["import"] or a["export"] or a["transfer_in"] or a["transfer_out"])
+        opening = None if (idle and no_movement) else round(closing - net, 2)
+        pr = prices.get(pid) or {}
+        pk = pr.get("price_per_kg")
+        feed_kg = float(consumed_feed.get(pid, 0.0))
+        med = consumed_med.get(pid) or {}
+        med_qty = float(med.get("qty") or 0)
+        med_unit = med.get("unit")
+        # thuốc: chỉ nhân được giá khi đơn vị ghi sổ khớp đơn vị giá (g ≠ chai)
+        med_cost = None
+        if med_qty and pr.get("price_per_unit") and med_unit and \
+                (med_unit or "").strip().lower() == (pr.get("price_unit") or "").strip().lower():
+            med_cost = round(med_qty * pr["price_per_unit"])
+        rows.append({
+            "warehouse_id": s["warehouse_id"],
+            "warehouse_name": s["warehouse_name"],
+            "product_id": pid,
+            "product_name": s["product_name"],
+            "unit": s["unit"],
+            "opening": opening,
+            "closing": round(closing, 2),
+            "import_qty": round(a["import"], 2),
+            "export_qty": round(a["export"], 2),
+            "transfer_in": round(a["transfer_in"], 2),
+            "transfer_out": round(a["transfer_out"], 2),
+            "consumed_feed_kg": round(feed_kg, 2),
+            "consumed_med_qty": round(med_qty, 2),
+            "consumed_med_unit": med_unit,
+            "price_per_unit": pr.get("price_per_unit"),
+            "price_unit": pr.get("price_unit"),
+            "price_per_kg": pk,
+            "price_source": pr.get("price_source"),
+            "est_cost_feed": round(feed_kg * pk) if (pk and feed_kg) else (0 if pk else None),
+            "est_cost_med": med_cost,
+        })
+    return rows
+
+
+def build_data_gaps(rows, unmapped_kg, unmapped_n, last_txn, total_revenue, today):
+    """Pure — khối 'trung thực' của ledger: những gì SỐ KHÔNG nói lên."""
+    gaps = []
+    n_no_price = sum(1 for r in rows if not r.get("price_source"))
+    if n_no_price:
+        gaps.append({"key": "missing_price",
+                     "label": f"{n_no_price}/{len(rows)} dòng chưa có giá — VND là ước tính",
+                     "value": n_no_price})
+    if unmapped_n:
+        gaps.append({"key": "unmapped_feed",
+                     "label": f"{round(unmapped_kg, 1)} kg cám chưa ánh xạ sản phẩm "
+                              f"({unmapped_n} dòng) — chỉ ước được theo giá mặc định",
+                     "value": round(unmapped_kg, 1)})
+    if last_txn:
+        last = last_txn if isinstance(last_txn, date) else date.fromisoformat(str(last_txn)[:10])
+        idle = (today - last).days
+        if idle > 7:
+            gaps.append({"key": "ledger_stale",
+                         "label": f"Sổ kho nghỉ từ {last.isoformat()} ({idle} ngày) — "
+                                  "đầu kỳ/cuối kỳ chỉ phản ánh chênh lệch app ghi",
+                         "value": idle})
+    if not total_revenue:
+        gaps.append({"key": "no_revenue",
+                     "label": "Doanh thu = 0 toàn hệ thống — phiếu xuất bán chưa được nhập",
+                     "value": 0})
+    return gaps
+
+
+def _to_float(v):
+    try:
+        f = float(v)
+        return f if f > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def _load_price_context():
+    """Nạp 4 nguồn giá + settings → (prices map, feed_default, med_default).
+    Dùng chung cho ledger + analysis — một resolver duy nhất, hai tab khớp số."""
+    products = await db.fetch(
+        "SELECT id, product_type, unit, price_per_unit FROM products")
+    txn_price_rows = await db.fetch(
+        """SELECT DISTINCT ON (product_id) product_id, unit_price, unit, unit_size
+           FROM inventory_transactions
+           WHERE transaction_type = 'import' AND unit_price > 0 AND product_id IS NOT NULL
+           ORDER BY product_id, created_at DESC""")
+    catalog_rows = await db.fetch(
+        """SELECT ft.product_id, ft.price_per_bag / fb.kg_per_bag AS price_per_kg,
+                  fb.kg_per_bag AS bag_kg
+           FROM feed_types ft
+           JOIN feed_brands fb ON fb.id = ft.feed_brand_id
+           WHERE ft.product_id IS NOT NULL AND ft.price_per_bag > 0 AND fb.kg_per_bag > 0""")
+    settings = {r["key"]: r["value"]
+                for r in await db.fetch("SELECT key, value FROM admin_settings")}
+    feed_default = _to_float(settings.get("feed_price_per_kg"))
+    med_default = _to_float(settings.get("med_price_default"))
+    prices = resolve_prices(
+        [dict(p) for p in products],
+        {r["product_id"]: dict(r) for r in txn_price_rows},
+        {r["product_id"]: {"price_per_kg": float(r["price_per_kg"]),
+                           "bag_kg": float(r["bag_kg"]) if r["bag_kg"] else None}
+         for r in catalog_rows},
+        feed_default, med_default)
+    return prices, feed_default, med_default
+
+
+@router.get("/ledger")
+async def ledger(days: int = 30):
+    """Sổ cái sản lượng × kho × sản phẩm, giá VND = ước tính có nhãn."""
+    days = max(7, min(days, 120))
+    today = now_hcm().date()
+    since = today - timedelta(days=days - 1)
+
+    stock = await db.fetch(
+        """SELECT w.id AS warehouse_id, w.name AS warehouse_name,
+                  p.id AS product_id, p.name AS product_name, p.unit, i.quantity
+           FROM inventory i
+           JOIN warehouses w ON w.id = i.warehouse_id
+           JOIN products p ON p.id = i.product_id
+           WHERE w.active
+           ORDER BY w.id, p.name""")
+
+    txn_rows = await db.fetch(
+        """SELECT warehouse_id, product_id, transaction_type, quantity,
+                  from_warehouse_id, to_warehouse_id
+           FROM inventory_transactions
+           WHERE created_at >= $1::date AND created_at < ($2::date + 1)""", since, today)
+
+    feed_rows = await db.fetch(
+        """SELECT product_id, SUM(quantity) AS kg FROM care_feeds
+           WHERE feed_date >= $1::date AND feed_date <= $2::date AND product_id IS NOT NULL
+           GROUP BY product_id""", since, today)
+    med_rows = await db.fetch(
+        """SELECT product_id, SUM(quantity) AS qty, MAX(unit) AS unit FROM care_medications
+           WHERE med_date >= $1::date AND med_date <= $2::date AND product_id IS NOT NULL
+           GROUP BY product_id""", since, today)
+
+    prices, feed_default, med_default = await _load_price_context()
+    last_txn = await db.fetchval("SELECT MAX(created_at)::date FROM inventory_transactions")
+
+    rows = build_ledger_rows(
+        [dict(s) for s in stock], [dict(t) for t in txn_rows],
+        {r["product_id"]: float(r["kg"] or 0) for r in feed_rows},
+        {r["product_id"]: {"qty": float(r["qty"] or 0), "unit": r["unit"]} for r in med_rows},
+        prices, idle=(last_txn is None or last_txn < since))
+
+    unmapped = await db.fetch(
+        """SELECT COALESCE(c.barn_id, '(chưa gắn chuồng)') AS barn_id,
+                  SUM(c.quantity) AS kg, COUNT(*) AS n
+           FROM care_feeds c
+           WHERE c.feed_date >= $1::date AND c.feed_date <= $2::date AND c.product_id IS NULL
+           GROUP BY 1 ORDER BY 1""", since, today)
+    unmapped_by_barn = [{"barn_id": r["barn_id"], "kg": round(float(r["kg"] or 0), 1),
+                         "records": int(r["n"]),
+                         "est_cost": round(float(r["kg"] or 0) * feed_default) if feed_default else None}
+                        for r in unmapped]
+    unmapped_kg = sum(b["kg"] for b in unmapped_by_barn)
+    unmapped_n = sum(b["records"] for b in unmapped_by_barn)
+
+    total_revenue = await db.fetchval(
+        "SELECT COALESCE(SUM(total_amount), 0) FROM care_sales")
+
+    return {
+        "window": {"days": days, "from": since.isoformat(), "to": today.isoformat()},
+        "price_note": "VND = ước tính theo nguồn ghi nhãn; thước chính là sản lượng kg",
+        "defaults": {"feed_price_per_kg": feed_default, "med_price_default": med_default},
+        "rows": rows,
+        "unmapped_feed": {"by_barn": unmapped_by_barn, "kg": round(unmapped_kg, 1),
+                          "records": unmapped_n,
+                          "est_cost": round(unmapped_kg * feed_default) if feed_default else None},
+        "totals": {
+            "import": round(sum(r["import_qty"] for r in rows), 1),
+            "export": round(sum(r["export_qty"] for r in rows), 1),
+            "consumed_feed": round(sum(r["consumed_feed_kg"] for r in rows), 1),
+            "est_cost": round(sum(r["est_cost_feed"] or 0 for r in rows)
+                              + sum(b["est_cost"] or 0 for b in unmapped_by_barn)),
+        },
+        "data_gaps": build_data_gaps(rows, unmapped_kg, unmapped_n, last_txn,
+                                     float(total_revenue or 0), today),
+        "ledger_last_txn": last_txn.isoformat() if last_txn else None,
+    }
+
+
+class PricesIn(BaseModel):
+    product_id: Optional[int] = None
+    price_per_unit: Optional[float] = Field(default=None, gt=0)
+    feed_default_price: Optional[float] = Field(default=None, gt=0)
+
+
+@router.put("/prices")
+async def put_prices(req: PricesIn):
+    """Form điền giá — write có kiểm soát ĐẦU TIÊN của admin console.
+    price_per_unit: đ/đơn vị sản phẩm (products.price_per_unit, nguồn 'manual').
+    feed_default_price: đ/kg (admin_settings.feed_price_per_kg, nguồn 'default')."""
+    if req.price_per_unit is None and req.feed_default_price is None:
+        raise HTTPException(400, "Cần ít nhất một giá (price_per_unit hoặc feed_default_price)")
+    result = {"ok": True}
+
+    if req.price_per_unit is not None:
+        if req.product_id is None:
+            raise HTTPException(400, "Thiếu product_id cho price_per_unit")
+        prod = await db.fetchrow(
+            "SELECT id, name, unit FROM products WHERE id = $1", req.product_id)
+        if not prod:
+            raise HTTPException(404, f"Không tìm thấy sản phẩm #{req.product_id}")
+        await db.execute(
+            "UPDATE products SET price_per_unit = $1, updated_at = NOW() WHERE id = $2",
+            req.price_per_unit, req.product_id)
+        has_stock = await db.fetchval(
+            "SELECT 1 FROM inventory WHERE product_id = $1 LIMIT 1", req.product_id)
+        result["product"] = {"id": prod["id"], "name": prod["name"], "unit": prod["unit"]}
+        if not has_stock:
+            result["note"] = ("Đã lưu giá — kho chưa có dòng tồn cho sản phẩm này "
+                              "nên gương kho/ledger chưa hiển thị (tab Phân tích vẫn dùng được).")
+
+    if req.feed_default_price is not None:
+        await db.execute(
+            """INSERT INTO admin_settings (key, value, updated_at)
+               VALUES ('feed_price_per_kg', $1, NOW())
+               ON CONFLICT (key) DO UPDATE
+               SET value = EXCLUDED.value, updated_at = NOW()""",
+            str(req.feed_default_price))
+        result["feed_default_price"] = req.feed_default_price
+    return result
+
+
+# ── Analysis (tổng hợp + phân tích đàn) ──────────────────────
+#
+# Nguồn chính: cycle_daily_snapshots (care_data đủ 100% trong cửa sổ snapshot).
+# Bẫy đã kết luận (flock-comparison memory): ngày không ghi ≠ đàn không ăn —
+# trung bình g/con/ngày CHIA CẢ số ngày cửa sổ, đứt ghi là cờ riêng.
+# FCR gate theo WEIGHT_FRESH_DAYS (chuẩn src/farm/cycle_service.py:356-373);
+# đàn đóng lâu: cân cũ là bình thường, weight_age tính đến ngày kết thúc.
+
+def compute_fcr(total_feed_kg, alive, latest_weight_g, weight_age_days,
+                fresh_days=WEIGHT_FRESH_DAYS):
+    """Pure — cùng chuẩn cycle_service: FCR = cám(kg) / thịt(kg), None khi cân cũ."""
+    if not (latest_weight_g and alive and alive > 0
+            and weight_age_days is not None and weight_age_days <= fresh_days):
+        return None
+    meat_kg = alive * float(latest_weight_g) / 1000.0
+    if not total_feed_kg or meat_kg <= 0:
+        return None   # FCR = 0 với đàn chưa ghi cám nào là số vô nghĩa
+    return round(total_feed_kg / meat_kg, 2)
+
+
+def _snap_num(care_data, key):
+    if not isinstance(care_data, dict):
+        return None
+    v = care_data.get(key)
+    return float(v) if v is not None else None
+
+
+def build_cycle_analysis(cycle, snaps, wrows, totals, price_feed, today, since):
+    """Pure — testable. Một đàn → chuỗi ngày + KPI cửa sổ + FCR toàn kỳ.
+    snaps:  [{snapshot_date, day_age, current_count, deaths_today, care_data, sensor_data}]
+    wrows:  [{weigh_date, avg_weight}] TOÀN BỘ lịch sử (window cho chart, full cho FCR)
+    totals: {'feed_kg','deaths','sold','revenue'} toàn kỳ
+    price_feed: {'price_per_kg','price_source'} | {} (rỗng → chưa có giá)"""
+    start = cycle["start_date"]
+    end_ref = cycle.get("actual_end_date") or today
+    w_start, w_end = max(since, start), min(today, end_ref)
+    # đàn đóng TRƯỚC cửa sổ → w_end < w_start: cửa sổ rỗng, không phải số âm
+    window_days = max((w_end - w_start).days + 1, 0)
+
+    series, weight_points = [], []
+    feed_window = 0.0
+    water_window = 0.0
+    feed_days = 0
+    temps = []
+    for s in snaps:
+        d = s["snapshot_date"]
+        if not (w_start <= d <= w_end):
+            continue
+        fk = _snap_num(s["care_data"], "feed_kg") or 0.0
+        wl = _snap_num(s["care_data"], "water_liters")
+        temp = None
+        sd = s.get("sensor_data")
+        if isinstance(sd, dict) and isinstance(sd.get("temperature"), dict):
+            temp = sd["temperature"].get("avg")
+        series.append({"date": d.isoformat(), "day_age": s["day_age"],
+                       "feed_kg": fk, "water_l": wl,
+                       "deaths": int(s["deaths_today"] or 0),
+                       "count": s["current_count"], "temp": temp})
+        feed_window += fk
+        water_window += wl or 0
+        if fk > 0:
+            feed_days += 1
+        if temp is not None:
+            temps.append(float(temp))
+    for w in wrows:
+        d = w["weigh_date"]
+        if d and w_start <= d <= w_end and w.get("avg_weight"):
+            weight_points.append({"date": d.isoformat(), "g": float(w["avg_weight"])})
+
+    latest_w = wrows[-1] if wrows else None
+    weight_age = (end_ref - latest_w["weigh_date"]).days \
+        if latest_w and latest_w.get("weigh_date") else None
+    # tuổi cân cho NHÃN FE: đàn đang nuôi so với hôm nay, đàn đóng so với ngày kết thúc
+    stale_label_age = (today - latest_w["weigh_date"]).days \
+        if latest_w and latest_w.get("weigh_date") else None
+
+    initial = cycle["initial_count"] or 0
+    deaths = int(totals.get("deaths") or 0)
+    sold = int(totals.get("sold") or 0)
+    alive = max(initial - deaths - sold, 0)
+    birds_now = series[-1]["count"] if series else None
+    if birds_now is None:
+        birds_now = alive if cycle["status"] == "closed" else None
+    avg_g = round(feed_window * 1000 / window_days / birds_now, 1) \
+        if (birds_now and window_days > 0) else None
+    gap_days = max(window_days - feed_days, 0) if window_days > 0 else 0
+
+    pk = (price_feed or {}).get("price_per_kg")
+    feed_total = float(totals.get("feed_kg") or 0)
+    fcr = compute_fcr(feed_total, alive,
+                      float(latest_w["avg_weight"]) if latest_w and latest_w.get("avg_weight") else None,
+                      weight_age)
+
+    flags = []
+    if window_days == 0:
+        flags.append("before_window")   # đàn đóng trước cửa sổ — số là toàn kỳ, chuỗi trống
+    elif not series:
+        flags.append("no_snapshots")
+    if not wrows:
+        flags.append("no_weights")
+    elif stale_label_age is not None and cycle["status"] == "active" \
+            and stale_label_age > WEIGHT_FRESH_DAYS:
+        flags.append("stale_flock")
+    if window_days > 0 and gap_days > max(2, window_days * 0.2):
+        flags.append("feed_gaps")
+    if not (totals.get("revenue") or 0):
+        flags.append("no_revenue")
+
+    return {
+        "cycle_id": cycle["id"],
+        "name": cycle.get("name") or cycle.get("code") or f"#{cycle['id']}",
+        "barn_id": cycle["barn_id"],
+        "status": cycle["status"],
+        "start_date": start.isoformat(),
+        "end_date": cycle["actual_end_date"].isoformat() if cycle.get("actual_end_date") else None,
+        "initial_count": initial,
+        "window_days": window_days,
+        "birds_now": birds_now,
+        "alive": alive,
+        "feed_kg": round(feed_window, 1),
+        "feed_kg_total": round(feed_total, 1),
+        "water_l": round(water_window, 1),
+        "deaths": deaths,
+        "mortality_pct": round(deaths / initial * 100, 2) if initial else None,
+        "avg_g_per_bird_day": avg_g,
+        "gap_days": gap_days,
+        "feed_days": feed_days,
+        "temp_avg": round(sum(temps) / len(temps), 1) if temps else None,
+        "weight_points": weight_points,
+        "latest_weight_g": float(latest_w["avg_weight"]) if latest_w and latest_w.get("avg_weight") else None,
+        "weight_age_days": stale_label_age,
+        "fcr": fcr,
+        "sold": sold,
+        "revenue": round(float(totals.get("revenue") or 0)),
+        "est_feed_cost": round(feed_total * pk) if pk else None,
+        "price_source": (price_feed or {}).get("price_source"),
+        "flags": flags,
+        "series": series,
+    }
+
+
+def build_ledger_cycle_costs(feeds, meds, prices, feed_default):
+    """Pure — giá vốn ước tính toàn kỳ của MỘT đàn từ dòng cám/thuốc theo sản phẩm.
+    cám:  {cycle_id: [(product_id|None, kg)]}     — product NULL → giá mặc định (đ/kg)
+    thuốc:{cycle_id: [(product_id|None, qty, unit)]} — chỉ tính khi giá khớp đơn vị
+    → {cycle_id: {'feed_cost': v|None, 'med_cost': v|None, 'feed_priced': bool,
+                  'med_partial': bool}}"""
+    out = {}
+    for cid in set(list(feeds.keys()) + list(meds.keys())):
+        feed_cost, feed_priced = 0.0, True
+        for pid, kg in feeds.get(cid, []):
+            pk = (prices.get(pid) or {}).get("price_per_kg") if pid else None
+            if pk is None:
+                pk = feed_default
+            if pk is None:
+                feed_priced = False
+            else:
+                feed_cost += kg * pk
+        med_cost, med_partial = 0.0, False
+        for pid, qty, unit in meds.get(cid, []):
+            pr = prices.get(pid) if pid else None
+            if pr and pr.get("price_per_unit") and unit and \
+                    str(unit).strip().lower() == str(pr.get("price_unit") or "").strip().lower():
+                med_cost += qty * pr["price_per_unit"]
+            else:
+                med_partial = True
+        # tổng một phần (thiếu giá vài dòng) còn giả dối hơn cả không có số → None
+        out[cid] = {"feed_cost": round(feed_cost) if (feeds.get(cid) and feed_priced) else None,
+                    "med_cost": round(med_cost) if med_cost else None,
+                    "feed_priced": feed_priced,
+                    "med_partial": med_partial}
+    return out
+
+
+@router.get("/analysis")
+async def analysis(days: int = 60, include_closed: int = 1):
+    """Tổng hợp + phân tích đàn — thay ~80% script _diag so sánh đàn dạng lặp."""
+    days = max(14, min(days, 120))
+    today = now_hcm().date()
+    since = today - timedelta(days=days - 1)
+
+    # đàn đang nuôi + đàn đóng trong 120 ngày qua (fixed, không phụ thuộc days —
+    # so sánh lịch sử cần thấy cả đàn vừa tắt)
+    cycles = await db.fetch(
+        """SELECT id, name, code, barn_id, start_date, actual_end_date, status, initial_count
+           FROM cycles WHERE start_date IS NOT NULL
+             AND (status = 'active' OR (status = 'closed' AND actual_end_date >= $1))
+           ORDER BY id""", today - timedelta(days=120))
+    if not include_closed:
+        cycles = [c for c in cycles if c["status"] == "active"]
+
+    snaps = await db.fetch(
+        """SELECT cycle_id, snapshot_date, day_age, current_count, deaths_today,
+                  care_data, sensor_data
+           FROM cycle_daily_snapshots
+           WHERE snapshot_date >= $1::date AND snapshot_date <= $2::date
+           ORDER BY cycle_id, snapshot_date""", since, today)
+    # TOÀN BỘ cân (chart lọc cửa sổ trong hàm pure; FCR/đàn đóng cần lịch sử đầy đủ)
+    weights = await db.fetch(
+        "SELECT cycle_id, weigh_date, avg_weight FROM care_weights ORDER BY cycle_id, weigh_date")
+    feed_tot = await db.fetch(
+        """SELECT cycle_id, SUM(quantity) AS kg FROM care_feeds
+           WHERE cycle_id IS NOT NULL GROUP BY cycle_id""")
+    death_tot = await db.fetch("SELECT cycle_id, SUM(count) AS n FROM care_deaths GROUP BY cycle_id")
+    sale_tot = await db.fetch(
+        """SELECT cycle_id, SUM(count) AS n, COALESCE(SUM(total_amount), 0) AS amt
+           FROM care_sales GROUP BY cycle_id""")
+    # dòng cám/thuốc theo đàn × sản phẩm (giá vốn ước tính toàn kỳ)
+    feed_lines = await db.fetch(
+        """SELECT cycle_id, product_id, SUM(quantity) AS kg FROM care_feeds
+           WHERE cycle_id IS NOT NULL GROUP BY cycle_id, product_id""")
+    med_lines = await db.fetch(
+        """SELECT cycle_id, product_id, SUM(quantity) AS qty, MAX(unit) AS unit
+           FROM care_medications WHERE cycle_id IS NOT NULL GROUP BY cycle_id, product_id""")
+
+    # giá: dùng lại đúng resolver của ledger (manual → txn → catalog → default)
+    prices, feed_default, _med_default = await _load_price_context()
+
+    snaps_by: dict = {}
+    for s in snaps:
+        d = dict(s)
+        # asyncpg trả jsonb dạng str nếu pool chưa gắn JSON codec — chuẩn hóa cả hai
+        for k in ("care_data", "sensor_data"):
+            if isinstance(d.get(k), str):
+                try:
+                    d[k] = json.loads(d[k])
+                except (ValueError, TypeError):
+                    d[k] = {}
+        snaps_by.setdefault(d["cycle_id"], []).append(d)
+    w_by: dict = {}
+    for w in weights:
+        w_by.setdefault(w["cycle_id"], []).append(dict(w))
+    feed_map = {r["cycle_id"]: float(r["kg"] or 0) for r in feed_tot}
+    death_map = {r["cycle_id"]: int(r["n"] or 0) for r in death_tot}
+    sale_map = {r["cycle_id"]: (int(r["n"] or 0), float(r["amt"] or 0)) for r in sale_tot}
+    feed_lines_by: dict = {}
+    for r in feed_lines:
+        feed_lines_by.setdefault(r["cycle_id"], []).append(
+            (r["product_id"], float(r["kg"] or 0)))
+    med_lines_by: dict = {}
+    for r in med_lines:
+        med_lines_by.setdefault(r["cycle_id"], []).append(
+            (r["product_id"], float(r["qty"] or 0), r["unit"]))
+    cost_by_cycle = build_ledger_cycle_costs(
+        feed_lines_by, med_lines_by, prices, feed_default)
+
+    flocks = []
+    for c in cycles:
+        c = dict(c)
+        cid = c["id"]
+        sold, rev = sale_map.get(cid, (0, 0.0))
+        totals = {"feed_kg": feed_map.get(cid, 0.0), "deaths": death_map.get(cid, 0),
+                  "sold": sold, "revenue": rev}
+        flock = build_cycle_analysis(c, snaps_by.get(cid, []), w_by.get(cid, []),
+                                     totals, {}, today, since)
+        cc = cost_by_cycle.get(cid, {})
+        flock["est_feed_cost"] = cc.get("feed_cost")
+        flock["est_med_cost"] = cc.get("med_cost")
+        flock["feed_priced"] = cc.get("feed_priced", True)
+        flock["med_partial"] = cc.get("med_partial", False)
+        flock["price_source"] = "mixed" if flock["est_feed_cost"] is not None else None
+        flocks.append(flock)
+
+    return {
+        "window": {"days": days, "from": since.isoformat(), "to": today.isoformat()},
+        "feed_price_per_kg": feed_default,
+        "weight_fresh_days": WEIGHT_FRESH_DAYS,
+        "flocks": flocks,
+        "note": "Kinh tế = ước tính theo giá đã nhãn; ngày đứt ghi KHÔNG tính là đàn không ăn",
     }

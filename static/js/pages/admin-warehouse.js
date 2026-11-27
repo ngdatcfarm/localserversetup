@@ -106,7 +106,7 @@ export default {
   <div class="mb-4 p-3 rounded-lg text-xs" style="background:#f1f5f9;color:#475569;border:1px solid #e2e8f0">
     📖 <b>Kho vật lý do sổ tay quản lý</b> — app chỉ ghi đầu ra tiêu thụ, cố ý không ghi
     đầu vào. Số tồn và các ghi chú xám dưới đây là <b>gương đối chiếu</b>, lệch là thiết kế,
-    không phải lỗi. Bất thường đàn nằm ở <a href="#/admin/consumption" style="color:#2563eb">Admin · Tiêu thụ</a>.
+    không phải lỗi. Bất thường đàn nằm ở <a href="#/admin?tab=consumption" style="color:#2563eb">tab Tiêu thụ</a>.
   </div>
 
   <!-- First load: skeleton -->

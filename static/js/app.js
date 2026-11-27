@@ -101,12 +101,15 @@ const router = createRouter({
         { path: '/density-label', component: () => loadPage('density_label') },
         { path: '/dimmer', component: () => loadPage('dimmer') },
         { path: '/chat', component: () => loadPage('chat') },
-        // Admin console (giai đoạn 1) — không gate role, mọi session đăng nhập dùng được
-        { path: '/admin', component: () => loadPage('admin-dashboard') },
-        { path: '/admin/warehouse', component: () => loadPage('admin-warehouse') },
-        { path: '/admin/consumption', component: () => loadPage('admin-consumption') },
-        { path: '/admin/medications', component: () => loadPage('admin-medications') },
-        { path: '/admin/workbench', component: () => loadPage('admin-workbench') },
+        // Admin console — MỘT trang /admin với tabs (operator chốt 27/11).
+        // Route cũ thành redirect: deep-link + link nội bộ còn sống.
+        { path: '/admin', component: () => loadPage('admin') },
+        { path: '/admin/warehouse', redirect: { path: '/admin', query: { tab: 'warehouse' } } },
+        { path: '/admin/consumption', redirect: { path: '/admin', query: { tab: 'consumption' } } },
+        { path: '/admin/medications', redirect: { path: '/admin', query: { tab: 'medications' } } },
+        { path: '/admin/workbench', redirect: { path: '/admin', query: { tab: 'workbench' } } },
+        { path: '/admin/ledger', redirect: { path: '/admin', query: { tab: 'ledger' } } },
+        { path: '/admin/analysis', redirect: { path: '/admin', query: { tab: 'analysis' } } },
     ],
 });
 
@@ -197,11 +200,7 @@ const app = createApp({
             { path: '/security', icon: '🛡️', label: 'An ninh' },
             { path: '/density-label', icon: '🎯', label: 'Density Label' },
             { path: '/chat', icon: '💬', label: 'AI Chat' },
-            { path: '/admin', icon: '🛠️', label: 'Admin · Tổng quan' },
-            { path: '/admin/warehouse', icon: '📦', label: 'Admin · Gương kho' },
-            { path: '/admin/consumption', icon: '📉', label: 'Admin · Tiêu thụ' },
-            { path: '/admin/medications', icon: '💊', label: 'Admin · Thuốc' },
-            { path: '/admin/workbench', icon: '🔎', label: 'Admin · Workbench' },
+            { path: '/admin', icon: '🛠️', label: 'Admin' },
         ];
 
         const externalLinks = [

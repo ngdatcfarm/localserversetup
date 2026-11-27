@@ -112,8 +112,7 @@ export default {
     },
     template: `
 <div class="page">
-  <div class="page-header">
-    <h2 class="page-title">🛠️ Admin · Tổng quan</h2>
+  <div class="flex justify-end mb-2">
     <button @click="load" class="btn btn-ghost btn-sm" :disabled="refreshing" title="Làm mới">
       <span v-if="refreshing" class="animate-spin">↻</span><span v-else>↻</span>
     </button>
@@ -181,7 +180,7 @@ export default {
     <div class="card mb-4">
       <div class="flex items-center justify-between mb-3">
         <h3 class="font-semibold text-primary">Đàn đang nuôi · tiêu thụ {{ consDays }} ngày</h3>
-        <a href="#/admin/consumption" class="text-xs" style="color:#2563eb">chi tiết →</a>
+        <a href="#/admin?tab=consumption" class="text-xs" style="color:#2563eb">chi tiết →</a>
       </div>
       <div v-for="c in flocks" :key="c.cycle_id"
            class="flex items-center justify-between py-2 text-sm"
@@ -203,7 +202,7 @@ export default {
     <div v-if="meds" class="card mb-4">
       <div class="flex items-center justify-between mb-3">
         <h3 class="font-semibold text-primary">Thuốc đang dùng · {{ consDays }} ngày</h3>
-        <a href="#/admin/medications" class="text-xs" style="color:#2563eb">chi tiết →</a>
+        <a href="#/admin?tab=medications" class="text-xs" style="color:#2563eb">chi tiết →</a>
       </div>
       <div v-if="!medFlocks.length" class="text-sm text-gray-500">
         Không đàn nào có dòng ghi thuốc trong cửa sổ.
@@ -230,7 +229,7 @@ export default {
     <div class="card mb-4">
       <div class="flex items-center justify-between mb-3">
         <h3 class="font-semibold text-primary">Gương kho · đối chiếu {{ whDays }} ngày</h3>
-        <a href="#/admin/warehouse" class="text-xs" style="color:#2563eb">chi tiết →</a>
+        <a href="#/admin?tab=warehouse" class="text-xs" style="color:#2563eb">chi tiết →</a>
       </div>
       <div v-if="!wh.orphan_barns.length && !kpi.grayNotes" class="text-sm text-gray-500">
         Sổ app khớp gương — không ghi chú lệch.
@@ -250,7 +249,7 @@ export default {
     <div class="card">
       <div class="flex items-center justify-between mb-3">
         <h3 class="font-semibold text-primary">Workbench</h3>
-        <a href="#/admin/workbench" class="text-xs" style="color:#2563eb">mở →</a>
+        <a href="#/admin?tab=workbench" class="text-xs" style="color:#2563eb">mở →</a>
       </div>
       <div v-if="!views.length" class="text-sm text-gray-500">
         Chưa có view lưu — câu hỏi số liệu lặp lại nên lưu thành view ở Workbench.

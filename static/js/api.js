@@ -1107,6 +1107,13 @@ const API = {
         medications(days = 14) {
             return API.get('/api/admin/medications?days=' + days);
         },
+        ledger(days = 30) {
+            return API.get('/api/admin/ledger?days=' + days);
+        },
+        setPrices(body) { return API.put('/api/admin/prices', body); },
+        analysis(days = 60, includeClosed = true) {
+            return API.get('/api/admin/analysis?days=' + days + '&include_closed=' + (includeClosed ? 1 : 0));
+        },
         query(sql) { return API.post('/api/admin/query', { sql }); },
         savedViews() { return API.get('/api/admin/saved-views'); },
         createView(d) { return API.post('/api/admin/saved-views', d); },

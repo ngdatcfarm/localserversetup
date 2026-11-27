@@ -107,6 +107,7 @@ SCRIPTS = [
     "114_pwr_receiver_mother_firmware.sql",
     "115_pwr_watchdog_firmware_101.sql",
     "117_admin_saved_views.sql",
+    "118_admin_settings.sql",
 ]
 
 SCRIPTS_DIR = Path(__file__).parent / "scripts"
