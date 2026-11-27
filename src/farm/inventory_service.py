@@ -270,7 +270,12 @@ class InventoryService:
         return quantity
 
     async def import_stock(self, data: dict) -> dict:
-        """Import goods into warehouse."""
+        """Import goods into warehouse.
+
+        Nguồn sự thật giá (giai đoạn 2): nếu client gửi total_price, backend
+        TỰ tính unit_price = total_price / quantity_kg (VND/kg) — unit_price
+        client gửi bị bỏ qua. Không có total_price → giữ unit_price như gửi.
+        unit_size_type='bag' → quantity_kg suy từ số bao × kg_per_bag (brand)."""
         unit_size = data.get("unit_size")
         unit_size_type = data.get("unit_size_type", 'kg')
         product_id = data["product_id"]
@@ -286,19 +291,26 @@ class InventoryService:
                 product_id, abs(data.get("quantity") or 0), unit_size or abs(data.get("quantity") or 0), unit_size_type
             )
 
+        total_price = data.get("total_price")
+        unit_price = data.get("unit_price")
+        if total_price is not None and quantity_kg and quantity_kg > 0:
+            unit_price = float(total_price) / quantity_kg   # chuẩn hóa: VND/kg
+
         # Create transaction
         # unit_size must be stored as string since the column is VARCHAR
         await db.execute(
             """INSERT INTO inventory_transactions
             (warehouse_id, product_id, transaction_type, quantity,
              reference_type, supplier, unit_price, batch_number,
-             expiry_date, notes, created_by, unit_size, unit_size_type)
-            VALUES ($1, $2, 'import', $3, 'purchase', $4, $5, $6, $7, $8, $9, $10, $11)""",
+             expiry_date, notes, created_by, unit_size, unit_size_type,
+             unit, total_price)
+            VALUES ($1, $2, 'import', $3, 'purchase', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)""",
             data["warehouse_id"], data["product_id"], quantity_kg,
-            data.get("supplier"), data.get("unit_price"),
+            data.get("supplier"), unit_price,
             data.get("batch_number"), data.get("expiry_date"),
             data.get("notes"), data.get("created_by"),
             str(unit_size) if unit_size is not None else None, unit_size_type,
+            data.get("unit"), total_price,
         )
 
         # Update inventory
@@ -319,7 +331,9 @@ class InventoryService:
             "unit_size": unit_size,
             "unit_size_type": unit_size_type,
             "supplier": data.get("supplier"),
-            "unit_price": data.get("unit_price"),
+            "unit_price": unit_price,
+            "unit": data.get("unit"),
+            "total_price": total_price,
             "batch_number": data.get("batch_number"),
             "expiry_date": data.get("expiry_date"),
             "notes": data.get("notes"),
@@ -561,6 +575,77 @@ class InventoryService:
             *params,
         )
         return [dict(r) for r in rows]
+
+    # ── Reversal (đối ứng giao dịch) ────────────────────────────────────
+
+    async def reverse_transaction(self, txn_id: int, created_by: str = None) -> dict:
+        """Hủy một giao dịch nhập/xuất bằng dòng ĐỐI ỨNG — không xóa cứng.
+
+        Dòng mới giữ nguyên transaction_type, quantity = -qty (UPSERT inventory
+        `+= quantity` tự đúng chiều cả hai), unit_price/total_price đảo dấu nếu có
+        (để resolve_prices bỏ nó — chỉ nhìn unit_price > 0),
+        reference_type='reversal', reference_id = id dòng cũ.
+        Guard: hoàn tác làm tồn âm → 409. Chuyển kho (2 dòng paired) → 400, giai đoạn 3.
+        Trả {ok, status?, message?} — route đổi status thành HTTPException."""
+        txn = await db.fetchrow(
+            "SELECT * FROM inventory_transactions WHERE id = $1", txn_id)
+        if not txn:
+            return {"ok": False, "status": 404, "message": "Không tìm thấy giao dịch"}
+        if (txn["transaction_type"] not in ("import", "export")
+                or txn["reference_type"] == "transfer"
+                or txn["from_warehouse_id"] or txn["to_warehouse_id"]):
+            return {"ok": False, "status": 400,
+                    "message": "Chỉ hoàn tác được dòng nhập/xuất thường. "
+                               "Chuyển kho gồm 2 dòng paired — sẽ hỗ trợ ở giai đoạn 3."}
+        if txn["reference_type"] == "reversal":
+            return {"ok": False, "status": 400,
+                    "message": "Dòng đối ứng không thể hoàn tác tiếp"}
+        async with db.transaction() as conn:
+            already = await conn.fetchval(
+                """SELECT 1 FROM inventory_transactions
+                WHERE reference_type = 'reversal' AND reference_id = $1 LIMIT 1""",
+                txn_id)
+            if already:
+                return {"ok": False, "status": 409,
+                        "message": "Giao dịch đã bị đối ứng trước đó"}
+            qty = float(txn["quantity"] or 0)
+            current = await conn.fetchval(
+                """SELECT quantity FROM inventory
+                WHERE warehouse_id = $1 AND product_id = $2 FOR UPDATE""",
+                txn["warehouse_id"], txn["product_id"])
+            if float(current or 0) - qty < 0:
+                return {"ok": False, "status": 409,
+                        "message": f"Hoàn tác sẽ làm tồn âm "
+                                   f"({float(current or 0):.1f} − {abs(qty):.1f})"}
+            row = await conn.fetchrow(
+                """INSERT INTO inventory_transactions
+                (warehouse_id, product_id, transaction_type, quantity,
+                 reference_type, reference_id, supplier, unit_price, batch_number,
+                 expiry_date, notes, created_by, unit, unit_size, unit_size_type,
+                 total_price)
+                VALUES ($1, $2, $3, $4, 'reversal', $5, $6, $7, $8, $9, $10, $11,
+                        $12, $13, $14, $15)
+                RETURNING id""",
+                txn["warehouse_id"], txn["product_id"], txn["transaction_type"], -qty,
+                txn_id, txn["supplier"],
+                -float(txn["unit_price"]) if txn["unit_price"] is not None else None,
+                txn["batch_number"], txn["expiry_date"],
+                f"Đối ứng #{txn_id}", created_by,
+                txn["unit"], txn["unit_size"], txn["unit_size_type"],
+                -float(txn["total_price"]) if txn["total_price"] is not None else None,
+            )
+            await conn.execute(
+                """INSERT INTO inventory (warehouse_id, product_id, quantity, updated_at)
+                VALUES ($1, $2, $3, NOW())
+                ON CONFLICT (warehouse_id, product_id)
+                DO UPDATE SET quantity = inventory.quantity + $3, updated_at = NOW()""",
+                txn["warehouse_id"], txn["product_id"], -qty,
+            )
+        await sync_service.queue_change(
+            "inventory_transactions", f"{txn['warehouse_id']}-{txn['product_id']}-{-qty}",
+            "import" if qty < 0 else "export",
+            {"reversal_of": txn_id, "quantity": -qty})
+        return {"ok": True, "reversal_id": row["id"], "quantity_delta": -qty}
 
     # ── Barn Default Warehouses ─────────────────────────────────────────
 

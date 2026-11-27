@@ -269,6 +269,7 @@ const API = {
         export(d) { return API.post('/api/farm/inventory/export', d); },
         transfer(d) { return API.post('/api/farm/inventory/transfer', d); },
         transactions(whId, limit) { return API.get(`/api/farm/inventory/transactions${whId ? '?warehouse_id=' + whId : ''}${limit ? (whId ? '&' : '?') + 'limit=' + limit : ''}`); },
+        deleteTransaction(id) { return API.del('/api/farm/inventory/transactions/' + id); },
         alerts(whId) { return API.get(`/api/farm/inventory/alerts${whId ? '?warehouse_id=' + whId : ''}`); },
         checkAlerts(whId) { return API.post(`/api/farm/inventory/alerts/check${whId ? '?warehouse_id=' + whId : ''}`); },
         ackAlert(id, by) { return API.post(`/api/farm/inventory/alerts/${id}/acknowledge${by ? '?acknowledged_by=' + by : ''}`); },
@@ -1111,6 +1112,12 @@ const API = {
             return API.get('/api/admin/ledger?days=' + days);
         },
         setPrices(body) { return API.put('/api/admin/prices', body); },
+        catalog() { return API.get('/api/admin/catalog'); },
+        setMapping(d) { return API.put('/api/admin/mappings', d); },
+        createSpec(d) { return API.post('/api/admin/unit-specs', d); },
+        updateSpec(id, d) { return API.put('/api/admin/unit-specs/' + id, d); },
+        deleteSpec(id) { return API.del('/api/admin/unit-specs/' + id); },
+        setProductUnit(id, unit) { return API.put('/api/admin/products/' + id, { unit }); },
         analysis(days = 60, includeClosed = true) {
             return API.get('/api/admin/analysis?days=' + days + '&include_closed=' + (includeClosed ? 1 : 0));
         },

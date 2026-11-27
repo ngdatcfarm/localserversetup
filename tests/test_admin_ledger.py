@@ -40,6 +40,39 @@ def test_txn_price_with_unit_size_grams():
     assert e["price_per_kg"] == 3100000
 
 
+def test_txn_bag_row_legacy_divides_by_kg_per_bag():
+    # Dòng cũ: 310.000đ/bao (unit 'bao', unit_size_type 'bag') + brand 25 kg/bao
+    # → 12.400đ/kg
+    products = [{"id": 6, "product_type": "feed", "unit": "kg", "price_per_unit": 0}]
+    txn = {6: {"unit_price": 310000, "unit": "bao", "unit_size": "20",
+               "unit_size_type": "bag"}}
+    catalog = {6: {"price_per_kg": 12400, "bag_kg": 25}}
+    prices = resolve_prices(products, txn, catalog, 12200, None)
+    e = _pid(prices, 6)
+    assert e["price_source"] == "txn"
+    assert e["price_per_kg"] == 12400
+
+
+def test_txn_bag_row_new_unit_kg_taken_directly():
+    # Dòng mới chuẩn hóa: unit 'kg' dù unit_size_type 'bag' — unit_price đã đ/kg
+    products = [{"id": 6, "product_type": "feed", "unit": "kg", "price_per_unit": 0}]
+    txn = {6: {"unit_price": 12400, "unit": "kg", "unit_size": "20",
+               "unit_size_type": "bag"}}
+    prices = resolve_prices(products, txn, {}, None, None)
+    e = _pid(prices, 6)
+    assert e["price_source"] == "txn" and e["price_per_kg"] == 12400
+
+
+def test_txn_bag_row_without_kg_per_bag_falls_to_default():
+    # Không suy được kg/bao → BỎ nguồn txn, rơi default (đừng chia bừa)
+    products = [{"id": 6, "product_type": "feed", "unit": "kg", "price_per_unit": 0}]
+    txn = {6: {"unit_price": 310000, "unit": "bao", "unit_size": "20",
+               "unit_size_type": "bag"}}
+    prices = resolve_prices(products, txn, {}, 12200, None)
+    e = _pid(prices, 6)
+    assert e["price_source"] == "default" and e["price_per_kg"] == 12200
+
+
 def test_catalog_feed_kg_per_bag():
     # 315.000/bag 25 kg = 12.600/kg; sản phẩm unit 'bao' → 315.000/bao
     products = [{"id": 5, "product_type": "feed", "unit": "bao", "price_per_unit": 0}]

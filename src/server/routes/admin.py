@@ -24,6 +24,13 @@ Endpoints (all auth-required via require_auth, router-level):
                                                 (cám/nước/chết/nhiệt từ cycle_daily_snapshots),
                                                 tăng trọng + FCR (gate WEIGHT_FRESH_DAYS),
                                                 kinh tế ước tính, bảng so sánh giữa đàn
+    GET  /api/admin/catalog                   — danh mục & ánh xạ (products/brands/types/
+                                                meds/specs/warehouses/barns + health)
+    PUT  /api/admin/mappings                  — ánh xạ {kind, id, product_id|null}
+    POST /api/admin/unit-specs                — thêm quy cách đóng gói thuốc
+    PUT  /api/admin/unit-specs/{id}           — sửa
+    DELETE /api/admin/unit-specs/{id}         — xóa
+    PUT  /api/admin/products/{id}             — sửa đơn vị tính (unit) của sản phẩm
     POST /api/admin/query                     — workbench SELECT-only {sql} → columns/rows
     POST /api/admin/query/csv                 — cùng SQL, trả text/csv (UTF-8 BOM, mở Excel)
     GET  /api/admin/saved-views               — danh sách truy vấn lưu
@@ -731,15 +738,28 @@ def resolve_prices(products, txn_prices, catalog, feed_default, med_default):
         if t and t.get("unit_price"):
             up = float(t["unit_price"])
             tu = (t.get("unit") or unit or "").strip()
+            tl = tu.lower()
             size = t.get("unit_size")
+            ust = (t.get("unit_size_type") or "").strip().lower()
             per_kg = None
-            if size and float(size) > 0 and tu.lower() not in _KG_LIKE_UNITS:
+            use_txn = True
+            if ust == "bag" and (tl in _BAG_UNITS or tl == ""):
+                # Dòng bao CŨ: unit_price là đ/bao → chia kg_per_bag (brand của
+                # type map tới product). Không suy được kg/bao → bỏ nguồn txn,
+                # rơi catalog/default (đừng nhân chia số bừa).
+                bk = (catalog.get(pid) or {}).get("bag_kg")
+                if bk:
+                    per_kg = up / float(bk)
+                else:
+                    use_txn = False
+            elif size and float(size) > 0 and tl not in _KG_LIKE_UNITS:
                 per_kg = up / (float(size) / 1000.0)   # unit_size = gam trên mỗi đơn vị mua
-            elif tu.lower() in _KG_LIKE_UNITS:
-                per_kg = up
-            out[pid] = {"price_per_unit": up, "price_unit": tu or unit or "kg",
-                        "price_per_kg": per_kg, "price_source": "txn"}
-            continue
+            elif tl in _KG_LIKE_UNITS:
+                per_kg = up   # dòng mới chuẩn hóa (unit 'kg', bag-flag vẫn đ/kg)
+            if use_txn:
+                out[pid] = {"price_per_unit": up, "price_unit": tu or unit or "kg",
+                            "price_per_kg": per_kg, "price_source": "txn"}
+                continue
         cat = catalog.get(pid)
         if cat:
             pk = float(cat["price_per_kg"])
@@ -876,7 +896,8 @@ async def _load_price_context():
     products = await db.fetch(
         "SELECT id, product_type, unit, price_per_unit FROM products")
     txn_price_rows = await db.fetch(
-        """SELECT DISTINCT ON (product_id) product_id, unit_price, unit, unit_size
+        """SELECT DISTINCT ON (product_id) product_id, unit_price, unit, unit_size,
+                  unit_size_type
            FROM inventory_transactions
            WHERE transaction_type = 'import' AND unit_price > 0 AND product_id IS NOT NULL
            ORDER BY product_id, created_at DESC""")
@@ -1290,3 +1311,256 @@ async def analysis(days: int = 60, include_closed: int = 1):
         "flocks": flocks,
         "note": "Kinh tế = ước tính theo giá đã nhãn; ngày đứt ghi KHÔNG tính là đàn không ăn",
     }
+
+
+# ── Catalog (Danh mục & ánh xạ — giai đoạn 2) ─────────────────
+#
+# Nền cho kế toán: mọi join key (feed_types.product_id, feed_brands.product_id,
+# medications.product_id) đã có sẵn cột — thiếu là CHÍNH SÁCH ánh xạ. Tab Danh mục
+# sửa đúng chỗ đó: % type map, % med bridge, specs, chuồng mồ côi, cám chưa kg.
+
+_PACKAGE_UNITS = {"chai": "chai", "lo": "lọ", "lọ": "lọ", "tui": "túi", "túi": "túi",
+                  "vien": "viên", "viên": "viên", "ong": "ống", "ống": "ống",
+                  "goi": "gói", "gói": "gói", "bao": "bao"}
+_BASE_UNITS = {"ml": "ml", "g": "g", "gr": "g", "gram": "g", "kg": "kg",
+               "lit": "lít", "lít": "lít", "lieu": "liều", "liều": "liều"}
+
+_MAPPING_TABLES = {  # kind → (bảng, nhóm product_type được chấp nhận)
+    "feed_type": ("feed_types", "feed"),
+    "feed_brand": ("feed_brands", "feed"),
+    "medication": ("medications", "medicine"),
+}
+
+
+class MappingIn(BaseModel):
+    kind: str
+    id: int
+    product_id: Optional[int] = None
+
+
+class UnitSpecIn(BaseModel):
+    product_id: int = Field(..., gt=0)
+    package_unit: str = Field(..., min_length=1, max_length=50)
+    package_size: float = Field(..., gt=0)
+    base_unit: str = Field(..., min_length=1, max_length=20)
+    dose_per_package: Optional[int] = Field(None, ge=0)
+    dose_unit: Optional[str] = Field(None, max_length=20)
+    notes: Optional[str] = None
+    active: bool = True
+
+
+class UnitSpecPatchIn(BaseModel):
+    package_unit: Optional[str] = Field(None, min_length=1, max_length=50)
+    package_size: Optional[float] = Field(None, gt=0)
+    base_unit: Optional[str] = Field(None, min_length=1, max_length=20)
+    dose_per_package: Optional[int] = Field(None, ge=0)
+    dose_unit: Optional[str] = Field(None, max_length=20)
+    notes: Optional[str] = None
+    active: Optional[bool] = None
+
+
+class ProductUnitIn(BaseModel):
+    unit: str = Field(..., min_length=1, max_length=20)
+
+
+def _validate_spec_fields(package_unit, base_unit):
+    """Pure — allowlist đơn vị. Trả (package_unit, base_unit) đã chuẩn hóa."""
+    pu = _PACKAGE_UNITS.get((package_unit or "").strip().lower())
+    if not pu:
+        raise HTTPException(400, "package_unit phải thuộc: "
+                                 + ", ".join(sorted(set(_PACKAGE_UNITS.values()))))
+    bu = _BASE_UNITS.get((base_unit or "").strip().lower())
+    if not bu:
+        raise HTTPException(400, "base_unit phải thuộc: "
+                                 + ", ".join(sorted(set(_BASE_UNITS.values()))))
+    return pu, bu
+
+
+def build_catalog_health(feed_types, medications, specs, barns,
+                         barn_ids_with_wh, unmapped_kg, unmapped_n, window_days=30):
+    """Pure — testable. Sức khỏe danh mục cho tab Danh mục.
+    feed_types/medications: [{product_id, ...}]   specs: [row]
+    barns: [{id, name, has_active_cycle}] đang active
+    barn_ids_with_wh: set[str] — chuồng có kho gắn hoặc default
+    unmapped_kg/n: cám đã ghi cửa sổ nhưng chưa ánh xạ sản phẩm."""
+    ft_total = len(feed_types)
+    ft_mapped = sum(1 for t in feed_types if t.get("product_id"))
+    med_total = len(medications)
+    med_bridged = sum(1 for m in medications if m.get("product_id"))
+    return {
+        "feed_types": {"total": ft_total, "mapped": ft_mapped,
+                       "pct": round(100 * ft_mapped / ft_total) if ft_total else None},
+        "medications": {"total": med_total, "bridged": med_bridged,
+                        "pct": round(100 * med_bridged / med_total) if med_total else None},
+        "specs": len(specs),
+        "orphan_barns": [b for b in barns if b["id"] not in barn_ids_with_wh],
+        "unmapped_feed": {"kg": round(float(unmapped_kg or 0), 1),
+                          "records": int(unmapped_n or 0), "days": window_days},
+    }
+
+
+@router.get("/catalog")
+async def get_catalog():
+    """Một payload cho tab Danh mục — danh mục + ánh xạ + sức khỏe."""
+    today = now_hcm().date()
+    since30 = today - timedelta(days=29)
+    since90 = today - timedelta(days=89)
+
+    products = await db.fetch(
+        """SELECT p.id, p.name, p.code, p.product_type, p.unit, p.price_per_unit,
+                  EXISTS(SELECT 1 FROM inventory i WHERE i.product_id = p.id) AS has_stock
+           FROM products p ORDER BY p.product_type, p.name""")
+    brands = await db.fetch(
+        """SELECT b.id, b.name, b.product_id, b.kg_per_bag, b.status,
+                  (SELECT COUNT(*) FROM feed_types ft
+                    WHERE ft.feed_brand_id = b.id AND ft.status = 'active') AS type_count
+           FROM feed_brands b ORDER BY b.name""")
+    types = await db.fetch(
+        """SELECT t.id, t.name, t.code, t.feed_brand_id, b.name AS brand_name,
+                  b.kg_per_bag, t.product_id, t.price_per_bag, t.suggested_stage, t.status
+           FROM feed_types t LEFT JOIN feed_brands b ON b.id = t.feed_brand_id
+           ORDER BY b.name NULLS LAST, t.name""")
+    meds = await db.fetch(
+        """SELECT m.id, m.name, m.unit, m.category, m.product_id, m.price_per_unit,
+                  (SELECT COUNT(*) FROM care_medications c
+                    WHERE c.medication_id = m.id AND c.med_date >= $1::date
+                      AND c.med_date <= $2::date) AS usage_90d
+           FROM medications m WHERE m.status = 'active' ORDER BY m.name""", since90, today)
+    specs = await db.fetch(
+        """SELECT s.id, s.product_id, p.name AS product_name, s.package_unit,
+                  s.package_size, s.base_unit, s.dose_per_package, s.dose_unit,
+                  s.notes, s.active
+           FROM medication_unit_specs s JOIN products p ON p.id = s.product_id
+           ORDER BY p.name, s.package_unit""")
+    warehouses = await db.fetch(
+        """SELECT w.id, w.code, w.name, w.warehouse_type, w.barn_id, w.is_central, w.active
+           FROM warehouses w WHERE w.active = TRUE
+           ORDER BY w.warehouse_type, w.name""")
+    barns = await db.fetch(
+        """SELECT b.id, b.name,
+                  EXISTS(SELECT 1 FROM cycles c
+                          WHERE c.barn_id = b.id AND c.status = 'active') AS has_active_cycle
+           FROM barns b WHERE b.active = TRUE ORDER BY b.name""")
+    defaults = await db.fetch(
+        """SELECT bdw.barn_id, bdw.warehouse_type, bdw.warehouse_id,
+                  w.name AS warehouse_name
+           FROM barn_default_warehouses bdw JOIN warehouses w ON w.id = bdw.warehouse_id""")
+    unmapped = await db.fetchrow(
+        """SELECT COALESCE(SUM(quantity), 0) AS kg, COUNT(*) AS n
+           FROM care_feeds
+           WHERE feed_date >= $1::date AND feed_date <= $2::date AND product_id IS NULL""",
+        since30, today)
+
+    barn_ids_with_wh = ({w["barn_id"] for w in warehouses if w["barn_id"]}
+                        | {d["barn_id"] for d in defaults})
+    health = build_catalog_health(
+        [dict(r) for r in types], [dict(r) for r in meds], [dict(r) for r in specs],
+        [dict(r) for r in barns], barn_ids_with_wh,
+        unmapped["kg"], unmapped["n"], window_days=30)
+
+    return {
+        "window": {"unmapped_days": 30, "usage_days": 90,
+                   "from": since30.isoformat(), "to": today.isoformat()},
+        "products": [dict(r) for r in products],
+        "feed_brands": [dict(r) for r in brands],
+        "feed_types": [dict(r) for r in types],
+        "medications": [dict(r) for r in meds],
+        "unit_specs": [dict(r) for r in specs],
+        "warehouses": [dict(r) for r in warehouses],
+        "barns": [dict(r) for r in barns],
+        "default_warehouses": [dict(r) for r in defaults],
+        "health": health,
+    }
+
+
+@router.put("/mappings")
+async def put_mapping(req: MappingIn):
+    """Ánh xạ danh mục ↔ sản phẩm kho. product_id = null để gỡ bỏ."""
+    spec = _MAPPING_TABLES.get(req.kind)
+    if spec is None:
+        raise HTTPException(400, "kind phải là feed_type | feed_brand | medication")
+    table, group = spec
+    if req.product_id is not None:
+        prod = await db.fetchrow(
+            "SELECT id, name, product_type FROM products WHERE id = $1", req.product_id)
+        if not prod:
+            raise HTTPException(404, f"Không tìm thấy sản phẩm #{req.product_id}")
+        ptype = (prod["product_type"] or "").strip().lower()
+        allowed = {"feed"} if group == "feed" else {"medicine", "medication"}
+        if ptype not in allowed:
+            raise HTTPException(
+                400, f"'{prod['name']}' nhóm '{ptype}' — không khớp '{group}'")
+    row = await db.fetchrow(
+        f"UPDATE {table} SET product_id = $1 WHERE id = $2 RETURNING id, product_id",
+        req.product_id, req.id)
+    if not row:
+        raise HTTPException(404, f"Không tìm thấy {req.kind} #{req.id}")
+    return {"ok": True, "kind": req.kind, "id": row["id"], "product_id": row["product_id"]}
+
+
+@router.post("/unit-specs")
+async def create_unit_spec(req: UnitSpecIn):
+    pu, bu = _validate_spec_fields(req.package_unit, req.base_unit)
+    prod = await db.fetchrow("SELECT id, name FROM products WHERE id = $1", req.product_id)
+    if not prod:
+        raise HTTPException(404, f"Không tìm thấy sản phẩm #{req.product_id}")
+    try:
+        row = await db.fetchrow(
+            """INSERT INTO medication_unit_specs
+            (product_id, package_unit, package_size, base_unit, dose_per_package,
+             dose_unit, notes, active)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *""",
+            req.product_id, pu, req.package_size, bu, req.dose_per_package,
+            req.dose_unit, req.notes, req.active)
+    except Exception as e:
+        if "unique" in str(e).lower():
+            raise HTTPException(409, f"'{prod['name']}' đã có quy cách '{pu}'")
+        raise
+    return {"ok": True, "spec": dict(row)}
+
+
+@router.put("/unit-specs/{spec_id}")
+async def update_unit_spec(spec_id: int, req: UnitSpecPatchIn):
+    old = await db.fetchrow(
+        "SELECT * FROM medication_unit_specs WHERE id = $1", spec_id)
+    if not old:
+        raise HTTPException(404, "Không tìm thấy quy cách")
+    pu, bu = _validate_spec_fields(
+        req.package_unit if req.package_unit is not None else old["package_unit"],
+        req.base_unit if req.base_unit is not None else old["base_unit"])
+    row = await db.fetchrow(
+        """UPDATE medication_unit_specs SET
+               package_unit = $2, package_size = $3, base_unit = $4,
+               dose_per_package = $5, dose_unit = $6, notes = $7, active = $8
+           WHERE id = $1 RETURNING *""",
+        spec_id, pu,
+        req.package_size if req.package_size is not None else float(old["package_size"]),
+        bu,
+        req.dose_per_package if req.dose_per_package is not None else old["dose_per_package"],
+        req.dose_unit if req.dose_unit is not None else old["dose_unit"],
+        req.notes if req.notes is not None else old["notes"],
+        req.active if req.active is not None else old["active"])
+    return {"ok": True, "spec": dict(row)}
+
+
+@router.delete("/unit-specs/{spec_id}")
+async def delete_unit_spec(spec_id: int):
+    n = await db.execute("DELETE FROM medication_unit_specs WHERE id = $1", spec_id)
+    if int(n.split()[-1]) == 0:
+        raise HTTPException(404, "Không tìm thấy quy cách")
+    return {"ok": True}
+
+
+@router.put("/products/{product_id}")
+async def put_product_unit(product_id: int, req: ProductUnitIn):
+    """Chỉ sửa đơn vị tính — giá đã có PUT /prices.
+    Cần cho sản phẩm thuốc unit NULL (BMD/Vetpro): resolve_prices coi null ≈ kg."""
+    unit = req.unit.strip()
+    if not unit:
+        raise HTTPException(400, "unit rỗng")
+    row = await db.fetchrow(
+        "UPDATE products SET unit = $1, updated_at = NOW() WHERE id = $2 RETURNING id, name, unit",
+        unit, product_id)
+    if not row:
+        raise HTTPException(404, f"Không tìm thấy sản phẩm #{product_id}")
+    return {"ok": True, "product": dict(row)}

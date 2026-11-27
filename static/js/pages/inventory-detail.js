@@ -323,17 +323,20 @@ const component = {
                             <th class="text-right">Tổng tiền</th><th>NCC</th><th>Ghi chú</th><th></th>
                         </tr></thead>
                         <tbody>
-                            <tr v-for="t in filterByType('import')" :key="t.id">
+                            <tr v-for="t in filterByType('import')" :key="t.id" :class="isReversal(t) && 'opacity-60'">
                                 <td class="text-xs text-gray-500 whitespace-nowrap">{{ fmtDate(t.created_at) }}</td>
-                                <td>{{ t.product_name || t.product_id }}</td>
-                                <td class="text-right font-semibold text-green-600">+{{ fmtNum(t.quantity, 2) }}</td>
+                                <td>
+                                    {{ t.product_name || t.product_id }}
+                                    <span v-if="isReversal(t)" class="cf-inv-status-pill" style="background:#e5e7eb;color:#4b5563">Đối ứng</span>
+                                </td>
+                                <td class="text-right font-semibold" :class="isReversal(t) ? 'text-gray-500' : 'text-green-600'">{{ isReversal(t) ? '' : '+' }}{{ fmtNum(t.quantity, 2) }}</td>
                                 <td class="text-xs">{{ t.unit || '-' }}</td>
-                                <td class="text-xs">{{ t.unit_size ? t.unit_size + (t.unit_size_type || '') : '-' }}</td>
-                                <td class="text-xs text-right">{{ t.unit_price ? fmtNum(t.unit_price) : '-' }}</td>
+                                <td class="text-xs">{{ t.unit_size ? t.unit_size + (t.unit_size_type === 'bag' ? ' bao' : ' ' + (t.unit_size_type || '')) : '-' }}</td>
+                                <td class="text-xs text-right" :title="priceUnitLabel(t)">{{ t.unit_price ? fmtNum(t.unit_price) + ' ' + priceUnitLabel(t) : '-' }}</td>
                                 <td class="text-xs text-right">{{ t.total_price ? fmtNum(t.total_price) : '-' }}</td>
                                 <td class="text-xs">{{ t.supplier || '-' }}</td>
                                 <td class="text-xs text-gray-500">{{ t.notes || '-' }}</td>
-                                <td><button @click="deleteTransaction(t)" class="btn btn-ghost btn-xs text-red-600">✕</button></td>
+                                <td><button v-if="!isReversal(t)" @click="askDeleteTransaction(t)" class="btn btn-ghost btn-xs text-red-600" title="Đối ứng — ghi dòng trừ lại, giữ lịch sử">✕</button></td>
                             </tr>
                         </tbody>
                     </table>
@@ -350,13 +353,16 @@ const component = {
                             <th>Lý do</th><th>Ghi chú</th><th></th>
                         </tr></thead>
                         <tbody>
-                            <tr v-for="t in filterByType('export')" :key="t.id">
+                            <tr v-for="t in filterByType('export')" :key="t.id" :class="isReversal(t) && 'opacity-60'">
                                 <td class="text-xs text-gray-500 whitespace-nowrap">{{ fmtDate(t.created_at) }}</td>
-                                <td>{{ t.product_name || t.product_id }}</td>
-                                <td class="text-right font-semibold text-red-600">-{{ fmtNum(Math.abs(t.quantity), 2) }}</td>
+                                <td>
+                                    {{ t.product_name || t.product_id }}
+                                    <span v-if="isReversal(t)" class="cf-inv-status-pill" style="background:#e5e7eb;color:#4b5563">Đối ứng</span>
+                                </td>
+                                <td class="text-right font-semibold" :class="isReversal(t) ? 'text-gray-500' : 'text-red-600'">{{ isReversal(t) ? '+' : '-' }}{{ fmtNum(Math.abs(t.quantity), 2) }}</td>
                                 <td class="text-xs">{{ exportTypeLabel(t.export_type) }}</td>
                                 <td class="text-xs text-gray-500">{{ t.notes || '-' }}</td>
-                                <td><button @click="deleteTransaction(t)" class="btn btn-ghost btn-xs text-red-600">✕</button></td>
+                                <td><button v-if="!isReversal(t)" @click="askDeleteTransaction(t)" class="btn btn-ghost btn-xs text-red-600" title="Đối ứng — ghi dòng trả lại kho, giữ lịch sử">✕</button></td>
                             </tr>
                         </tbody>
                     </table>
@@ -384,7 +390,7 @@ const component = {
                                 <td><span class="cf-inv-transfer-source">{{ row.from_name }}</span></td>
                                 <td><span class="cf-inv-transfer-dest">{{ row.to_name }}</span></td>
                                 <td class="text-xs text-gray-500">{{ row.notes || '-' }}</td>
-                                <td><button @click="deleteTransaction(row)" class="btn btn-ghost btn-xs text-red-600">✕</button></td>
+                                <td class="text-xs text-gray-300" title="Chuyển kho gồm 2 dòng paired — hoàn tác sẽ hỗ trợ ở giai đoạn 3">—</td>
                             </tr>
                         </tbody>
                     </table>
@@ -473,6 +479,34 @@ const component = {
                 </div>
             </div>
         </div>
+
+        <!-- ── Reversal Confirm Modal (thay confirm() — đối ứng, không xóa cứng) ── -->
+        <div v-if="deleteTxnTarget" class="cf-modal-overlay" @click.self="cancelDeleteTransaction">
+            <div class="cf-modal-box" style="max-width: 26rem;">
+                <div class="cf-modal-header">
+                    <div class="cf-modal-header-left">
+                        <div class="cf-modal-header-icon" style="background-color: #fee2e2; color: #b91c1c;">↩️</div>
+                        <h3 class="cf-modal-title">Đối ứng giao dịch #{{ deleteTxnTarget.id }}</h3>
+                    </div>
+                </div>
+                <div class="cf-modal-body text-sm space-y-2">
+                    <p>
+                        <strong>{{ deleteTxnTarget.product_name || ('SP #' + deleteTxnTarget.product_id) }}</strong>
+                        — {{ fmtNum(Math.abs(deleteTxnTarget.quantity), 2) }} kg
+                        · {{ fmtDate(deleteTxnTarget.created_at) }}
+                    </p>
+                    <p class="text-gray-600 text-xs">
+                        Hệ thống ghi một dòng đối ứng {{ Math.abs(deleteTxnTarget.quantity) }} kg ngược chiều —
+                        tồn kho được trừ lại, lịch sử giao dịch GIỮ NGUYÊN (không xóa cứng).
+                    </p>
+                </div>
+                <div class="cf-modal-footer">
+                    <button @click="cancelDeleteTransaction" class="btn btn-ghost flex-1">Hủy</button>
+                    <button @click="confirmDeleteTransaction" :disabled="deleteTxnBusy"
+                            class="btn btn-danger flex-1">{{ deleteTxnBusy ? 'Đang ghi...' : 'Đối ứng' }}</button>
+                </div>
+            </div>
+        </div>
     </div>
     `,
 
@@ -518,7 +552,7 @@ const component = {
         });
 
         // Constants
-        const unitOptions = ['chai', 'lọc', 'gói', 'viên', 'liều', 'ml', 'g', 'kg'];
+        const unitOptions = ['chai', 'lọ', 'gói', 'viên', 'liều', 'ml', 'g', 'kg'];
         const sizeUnitOptions = ['ml', 'g', 'kg', 'lít', 'liều'];
 
         // ── Helpers ──
@@ -532,8 +566,10 @@ const component = {
         }
         function getProductIdForFeedType(feedTypeId) {
             const ft = feedTypes.value.find(t => t.id == feedTypeId);
-            return ft?.product_id || 1;
+            return ft?.product_id || null;
         }
+        // Dẫn lối thống nhất: cám chưa ánh xạ sản phẩm → nhắc vào Admin › Danh mục
+        const FEED_UNMAPPED_MSG = 'Cám chưa có ánh xạ sản phẩm — vào Admin › Danh mục';
         function getProductIdForMedication(medId) {
             const m = medications.value.find(x => x.id == medId);
             return m?.product_id;
@@ -730,29 +766,38 @@ const component = {
             if (!detailWh.value || !canImport.value) return;
             try {
                 let product_id, qty = importForm.value.quantity;
+                let importData;
                 if (detailWh.value.warehouse_type === 'feed') {
                     const ft = feedTypes.value.find(t => t.id == importForm.value.feed_type_id);
                     if (!ft) { showToast('Loại cám không tồn tại', 'error'); return; }
-                    product_id = ft.product_id || 1;
+                    if (!ft.product_id) { showToast(FEED_UNMAPPED_MSG, 'error'); return; }
+                    product_id = ft.product_id;
                     if (importForm.value.feed_kg_per_bag) qty = qty * importForm.value.feed_kg_per_bag;
+                    // Sổ chuẩn hóa: số bao + kg + total — backend suy unit_price đ/kg
+                    importData = {
+                        warehouse_id: props.warehouseId,
+                        product_id, quantity: qty,
+                        notes: importForm.value.note,
+                        unit: 'kg',
+                        unit_size: importForm.value.quantity,  // số bao
+                        unit_size_type: 'bag',
+                        total_price: importForm.value.total_price || null,
+                    };
                 } else if (detailWh.value.warehouse_type === 'medication') {
                     const med = medications.value.find(m => m.id == importForm.value.medication_id);
                     if (!med) { showToast('Thuốc không tồn tại', 'error'); return; }
                     if (!med.product_id) { showToast('Thuốc chưa có product mapping', 'error'); return; }
                     product_id = med.product_id;
+                    importData = {
+                        warehouse_id: props.warehouseId,
+                        product_id, quantity: qty,
+                        notes: importForm.value.note,
+                        unit: importForm.value.unit,
+                        unit_size: importForm.value.unit_size,
+                        unit_size_type: importForm.value.unit_size_type,
+                        total_price: importForm.value.total_price || null,
+                    };
                 } else { return; }
-
-                const importData = {
-                    warehouse_id: props.warehouseId,
-                    product_id, quantity: qty,
-                    notes: importForm.value.note,
-                    unit: importForm.value.unit,
-                    unit_size: importForm.value.unit_size,
-                    unit_size_type: importForm.value.unit_size_type,
-                    unit_price: importForm.value.total_price && importForm.value.quantity
-                        ? importForm.value.total_price / importForm.value.quantity : null,
-                    total_price: importForm.value.total_price,
-                };
                 if (detailWh.value.warehouse_type === 'medication' && importForm.value.supplier) {
                     importData.supplier = importForm.value.supplier;
                 }
@@ -771,7 +816,8 @@ const component = {
                 if (detailWh.value.warehouse_type === 'feed') {
                     const ft = feedTypes.value.find(t => t.id == exportForm.value.feed_type_id);
                     if (!ft) { showToast('Loại cám không tồn tại', 'error'); return; }
-                    product_id = ft.product_id || 1;
+                    if (!ft.product_id) { showToast(FEED_UNMAPPED_MSG, 'error'); return; }
+                    product_id = ft.product_id;
                     if (exportForm.value.feed_kg_per_bag) qty = qty * exportForm.value.feed_kg_per_bag;
                 } else if (detailWh.value.warehouse_type === 'medication') {
                     const med = medications.value.find(m => m.id == exportForm.value.medication_id);
@@ -811,7 +857,8 @@ const component = {
                 if (detailWh.value.warehouse_type === 'feed') {
                     const ft = feedTypes.value.find(t => t.id == transferForm.value.feed_type_id);
                     if (!ft) { showToast('Loại cám không tồn tại', 'error'); return; }
-                    product_id = ft.product_id || 1;
+                    if (!ft.product_id) { showToast(FEED_UNMAPPED_MSG, 'error'); return; }
+                    product_id = ft.product_id;
                     if (transferForm.value.feed_kg_per_bag) qty = qty * transferForm.value.feed_kg_per_bag;
                 } else if (detailWh.value.warehouse_type === 'medication') {
                     const med = medications.value.find(m => m.id == transferForm.value.medication_id);
@@ -936,15 +983,35 @@ const component = {
             return { ban: 'Bán hàng', het_han: 'Hết hạn', dung: 'Nội bộ' }[t] || t || '-';
         }
 
-        // ── Delete transaction ──
-        async function deleteTransaction(t) {
-            if (!confirm('Xóa giao dịch này? Số lượng sẽ được trả về kho.')) return;
+        // ── Delete transaction (reversal — ghi dòng đối ứng, không xóa cứng) ──
+        const deleteTxnTarget = ref(null);
+        const deleteTxnBusy = ref(false);
+        function askDeleteTransaction(t) {
+            deleteTxnTarget.value = t;
+        }
+        function cancelDeleteTransaction() {
+            deleteTxnTarget.value = null;
+        }
+        async function confirmDeleteTransaction() {
+            const t = deleteTxnTarget.value;
+            if (!t || deleteTxnBusy.value) return;
+            deleteTxnBusy.value = true;
             try {
                 await API.inventory.deleteTransaction(t.id);
-                showToast('Đã xóa giao dịch');
+                deleteTxnTarget.value = null;
+                showToast('Đã đối ứng — tồn kho được trừ lại, lịch sử giữ nguyên');
                 await Promise.all([loadStock(), loadTransactions()]);
             } catch(e) { showToast('Lỗi: ' + e.message, 'error'); }
+            finally { deleteTxnBusy.value = false; }
         }
+        // Nhãn thứ nguyên đơn giá theo dòng: đ/kg (dòng mới) / đ/bao (bag cũ) / đ/đơn vị mua
+        function priceUnitLabel(t) {
+            const u = (t.unit || '').toLowerCase();
+            if (u === 'kg' || (!u && t.unit_size_type === 'bag')) return 'đ/kg';
+            if (t.unit_size_type === 'bag' || u === 'bao' || u === 'bag') return 'đ/bao';
+            return t.unit ? 'đ/' + t.unit : 'đ';
+        }
+        function isReversal(t) { return t.reference_type === 'reversal'; }
 
         // Watch route change
         watch(() => props.warehouseId, () => {
@@ -968,7 +1035,8 @@ const component = {
             autoFillExportQty, autoFillTransferQty,
             doDetailImport, doDetailExport, doDetailTransfer,
             openAlertRuleForm, saveAlertRule, toggleAlertRule, deleteAlertRule,
-            deleteTransaction, resetForm,
+            deleteTxnTarget, deleteTxnBusy, askDeleteTransaction, cancelDeleteTransaction,
+            confirmDeleteTransaction, priceUnitLabel, isReversal, resetForm,
             tabClass, rowClass, qtyClass, fmtStockQty, statusPillCls, statusPillText, exportTypeLabel,
             fmtNum, fmtDate,
         };

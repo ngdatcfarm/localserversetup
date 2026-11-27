@@ -20,11 +20,12 @@ class CareService:
         """Log a feeding event (pure log, no inventory deduction)."""
         row = await db.fetchrow(
             """INSERT INTO care_feeds
-            (cycle_id, barn_id, feed_date, meal, product_id, quantity, remaining,
-             warehouse_id, notes)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *""",
+            (cycle_id, barn_id, feed_date, meal, product_id, feed_type_id, bags,
+             quantity, remaining, warehouse_id, notes)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *""",
             data["cycle_id"], data["barn_id"], data["feed_date"],
             data.get("meal", "all_day"), data.get("product_id"),
+            data.get("feed_type_id"), data.get("bags"),
             data["quantity"], data.get("remaining"),
             data.get("warehouse_id"), data.get("notes"),
         )

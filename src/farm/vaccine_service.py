@@ -158,15 +158,45 @@ class VaccineService:
         return {"ok": True, "created": created}
 
     async def mark_done(self, schedule_id: int, notes: str = None) -> dict:
-        row = await db.fetchrow(
-            """UPDATE vaccine_schedules SET
-                done = TRUE, done_at = NOW(), notes = COALESCE($2, notes)
-            WHERE id = $1 RETURNING *""",
-            schedule_id, notes,
-        )
-        if not row:
-            return {"ok": False, "message": "Schedule not found"}
-        return {"ok": True, "schedule": dict(row)}
+        """Đánh dấu đã tiêm — UPDATE lịch + ghi sổ thuốc (care_medications)
+        trong MỘT transaction. Số liều = current_count đàn (proxy — số con
+        đang nuôi; unit 'liều'). Idempotent theo marker notes
+        '[vaccine-schedule#<id>]' — bấm lại / lịch cũ đã done không tạo dòng trùng."""
+        marker = f"[vaccine-schedule#{schedule_id}]"
+        async with db.transaction() as conn:
+            row = await conn.fetchrow(
+                """UPDATE vaccine_schedules SET
+                    done = TRUE, done_at = NOW(), notes = COALESCE($2, notes)
+                WHERE id = $1 RETURNING *""",
+                schedule_id, notes,
+            )
+            if not row:
+                return {"ok": False, "message": "Schedule not found"}
+            sched = dict(row)
+
+            logged = await conn.fetchval(
+                """SELECT 1 FROM care_medications
+                WHERE notes LIKE $1 || '%' LIMIT 1""", marker)
+            med_log_id = None
+            if not logged:
+                cycle = await conn.fetchrow(
+                    "SELECT barn_id, current_count FROM cycles WHERE id = $1",
+                    sched["cycle_id"])
+                extra = f" {notes}" if notes else ""
+                med_row = await conn.fetchrow(
+                    """INSERT INTO care_medications
+                    (cycle_id, barn_id, med_date, med_type, medication_name,
+                     custom_name, quantity, unit, purpose, notes)
+                    VALUES ($1, $2, $3, 'vaccine', $4, $4, $5, 'liều', 'tiêm', $6)
+                    RETURNING id""",
+                    sched["cycle_id"],
+                    cycle["barn_id"] if cycle else None,
+                    sched["scheduled_date"], sched["vaccine_name"],
+                    float(cycle["current_count"]) if cycle and cycle["current_count"] else None,
+                    f"{marker}{extra}",
+                )
+                med_log_id = med_row["id"]
+        return {"ok": True, "schedule": sched, "medication_log_id": med_log_id}
 
     async def mark_skipped(self, schedule_id: int, reason: str = None) -> dict:
         row = await db.fetchrow(

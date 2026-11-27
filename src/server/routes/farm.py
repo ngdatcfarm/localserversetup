@@ -149,6 +149,8 @@ class ImportStockRequest(BaseModel):
     notes: Optional[str] = Field(None, max_length=500)
     unit_size: Optional[float] = None  # Số bao (nếu nhập bằng bao)
     unit_size_type: Optional[str] = 'kg'  # 'bag' hoặc 'kg'
+    unit: Optional[str] = Field(None, max_length=50)        # đơn vị mua ('kg', 'goi', 'chai'...)
+    total_price: Optional[float] = Field(None, ge=0)        # tổng tiền VND — backend suy unit_price đ/kg
 
 
 class ExportStockRequest(BaseModel):
@@ -176,6 +178,8 @@ class FeedLogRequest(BaseModel):
     feed_date: date
     meal: FeedMeal = Field(default=FeedMeal.ALL_DAY)
     product_id: Optional[int] = Field(None, gt=0)
+    feed_type_id: Optional[int] = Field(None, gt=0)
+    bags: Optional[float] = Field(None, ge=0)  # số bao (ghi song song với kg)
     quantity: float = Field(..., gt=0)
     remaining: Optional[float] = Field(None, ge=0)
     warehouse_id: Optional[int] = Field(None, gt=0)
@@ -671,6 +675,16 @@ async def transfer_stock(req: TransferStockRequest):
 async def get_transactions(warehouse_id: int = None, product_id: int = None,
                            limit: int = 50):
     return await inventory_service.get_transactions(warehouse_id, product_id, limit)
+
+
+@router.delete("/inventory/transactions/{txn_id}")
+async def reverse_inventory_transaction(txn_id: int, user: dict = Depends(require_auth)):
+    """Hủy giao dịch bằng dòng đối ứng (không xóa cứng — lịch sử giữ nguyên)."""
+    result = await inventory_service.reverse_transaction(
+        txn_id, created_by=user.get("username"))
+    if not result["ok"]:
+        raise HTTPException(result.get("status", 400), result["message"])
+    return result
 
 
 # ══════════════════════════════════════════════════════

@@ -40,9 +40,12 @@ export default {
 
         const feedForm = reactive({
             bag_count: 0, manual_qty: 0,
+            feed_type_id: '',
             feed_name: '',
             notes: ''
         });
+        const feedTypes = ref([]);
+        const feedBrands = ref([]);
         // medForm has no medication_id field — backend derives it from custom_name via
         // alias lookup on save (src/farm/care_service.py:184-202). product_id is the
         // inventory-products FK and stays empty for canonical/alias picks.
@@ -67,8 +70,8 @@ export default {
             vaccine: 'cf-care-med-vaccine', antibiotic: 'cf-care-med-antibiotic',
             vitamin: 'cf-care-med-vitamin', probiotic: 'cf-care-med-probiotic'
         };
-        // Hardcoded feed codes — user picks one of these (no free-text, no inventory lookup)
-        const FEED_TYPES = ['311H', '311', '312', '313'];
+        // Mã cám cũ (notes) — chỉ để ĐỌC tương thích dòng lịch sử; chip thật load từ API
+        const LEGACY_FEED_CODES = ['311H', '311', '312', '313'];
 
         // ── Page-specific computed ───────────────────────
         const medProducts = computed(() => products.value.filter(p =>
@@ -77,9 +80,26 @@ export default {
         const selectedMedProduct = computed(() =>
             medProducts.value.find(p => p.id === medForm.product_id) || null
         );
+        const selectedFeedType = computed(() =>
+            feedTypes.value.find(t => t.id == feedForm.feed_type_id) || null);
+        const feedKgPerBag = computed(() => {
+            const ft = selectedFeedType.value;
+            if (!ft) return 25;
+            const brandKg = ft.kg_per_bag
+                || feedBrands.value.find(b => b.id == ft.feed_brand_id)?.kg_per_bag;
+            return Number(brandKg) || 25;
+        });
+        // kg/bao suy từ brand — nếu brand chưa khai báo thì đang dùng giả định 25 (có nhãn)
+        const feedKgIsFallback = computed(() => {
+            const ft = selectedFeedType.value;
+            if (!ft) return true;
+            const brandKg = ft.kg_per_bag
+                || feedBrands.value.find(b => b.id == ft.feed_brand_id)?.kg_per_bag;
+            return !Number(brandKg);
+        });
         const feedPreviewKg = computed(() => {
             if (!feedForm.bag_count) return 0;
-            return feedForm.bag_count * 25;
+            return feedForm.bag_count * feedKgPerBag.value;
         });
         const feedFinalQty = computed(() => {
             if (feedForm.bag_count > 0) return feedPreviewKg.value;
@@ -156,9 +176,10 @@ export default {
         // ── Submit handlers ─────────────────────────────
         async function saveFeed() {
             const finalQty = feedFinalQty.value;
-            if (!feedForm.feed_name) { showToast('Chọn loại cám', 'error'); return; }
+            if (!feedForm.feed_type_id) { showToast('Chọn loại cám', 'error'); return; }
             if (finalQty <= 0) { showToast('Nhập số lượng cám', 'error'); return; }
 
+            const ft = selectedFeedType.value;
             const barnId = ctx.selectedCycle.value?.barn_id ? String(ctx.selectedCycle.value.barn_id) : '';
             const wasEditing = editingFeedId.value;
             try {
@@ -169,15 +190,26 @@ export default {
                 await API.care.logFeed({
                     cycle_id: Number(ctx.selectedCycleId.value), barn_id: barnId,
                     feed_date: ctx.selectedDate.value, meal: currentShift.value,
+                    feed_type_id: Number(ft.id),
+                    product_id: ft.product_id || null,
+                    bags: feedForm.bag_count > 0 ? feedForm.bag_count : null,
                     quantity: finalQty,
-                    notes: [feedForm.feed_name, feedForm.notes].filter(Boolean).join(' · ') || undefined
+                    notes: feedForm.notes || undefined
                 });
                 showToast(wasEditing ? 'Đã cập nhật: ' + finalQty + ' kg' : 'Đã ghi nhận: ' + finalQty + ' kg', 'success');
+                if (!ft.product_id) {
+                    showToast('⚠ "' + ft.name + '" chưa ánh xạ sản phẩm — vào Admin › Danh mục để nối vào kho', 'error');
+                }
                 feedForm.bag_count = 0; feedForm.manual_qty = 0;
-                feedForm.feed_name = ''; feedForm.notes = '';
+                feedForm.feed_type_id = ''; feedForm.feed_name = ''; feedForm.notes = '';
                 editingFeedId.value = null;
                 await loadLogs();
             } catch (e) { showToast(e.message, 'error'); }
+        }
+
+        function selectFeedType(ft) {
+            feedForm.feed_type_id = ft.id;
+            feedForm.feed_name = ft.name;
         }
 
         async function saveMedication() {
@@ -211,8 +243,16 @@ export default {
         function editFeed(log) {
             // Populate feed form from existing log
             const parsed = parseFeedLog(log);
-            const isFeedCode = FEED_TYPES.includes(parsed.feedCode);
-            feedForm.feed_name = isFeedCode ? parsed.feedCode : '';
+            const ft = log.feed_type_id
+                ? feedTypes.value.find(t => t.id == log.feed_type_id)
+                : feedTypes.value.find(t => t.name === parsed.feedCode);
+            if (ft) {
+                feedForm.feed_type_id = ft.id;
+                feedForm.feed_name = ft.name;
+            } else {
+                feedForm.feed_type_id = '';
+                feedForm.feed_name = parsed.feedCode || '';
+            }
             feedForm.notes = parsed.userNotes || '';
             // Populate bag/quantity: prefer bag_count when total cleanly divides 25, else raw
             const qty = Number(log.quantity) || 0;
@@ -229,6 +269,7 @@ export default {
             editingFeedId.value = null;
             feedForm.bag_count = 0;
             feedForm.manual_qty = 0;
+            feedForm.feed_type_id = '';
             feedForm.feed_name = '';
             feedForm.notes = '';
         }
@@ -275,13 +316,24 @@ export default {
         }
 
         // ── Feed log parsing ─────────────────────────────
+        // Dòng mới: danh tính nằm ở feed_type_id → lấy tên thật từ catalog.
+        // Dòng cũ: tên nhét trong notes 'CODE · ghi chú' — giữ tương thích.
         function parseFeedLog(log) {
+            if (log.feed_type_id) {
+                const ft = feedTypes.value.find(t => t.id == log.feed_type_id);
+                return {
+                    feedCode: ft?.name || log.product_name || ('#' + log.feed_type_id),
+                    userNotes: log.notes || '',
+                    unmapped: !log.product_id
+                };
+            }
             const raw = (log.notes || '').split(' · ');
             const first = raw[0] || '';
-            const isFeedCode = FEED_TYPES.includes(first);
+            const isFeedCode = LEGACY_FEED_CODES.includes(first);
             return {
                 feedCode: isFeedCode ? first : (log.product_name || ''),
-                userNotes: isFeedCode ? raw.slice(1).join(' · ') : (log.notes || '')
+                userNotes: isFeedCode ? raw.slice(1).join(' · ') : (log.notes || ''),
+                unmapped: false
             };
         }
         const parsedFeedLogs = computed(() => feedLogs.value.map(parseFeedLog));
@@ -377,6 +429,11 @@ export default {
         // ── Initial load: products in parallel with cycle auto-select ──
         onMounted(() => ctx.loadInitialData(loadLogs, async () => {
             products.value = await API.products.list();
+            // Catalog cám thật thay danh sách hardcode — fail mềm về rỗng (chip ẩn)
+            Promise.all([
+                API.feedTypes.list().catch(() => []),
+                API.feedBrands.list().catch(() => []),
+            ]).then(([ts, bs]) => { feedTypes.value = ts || []; feedBrands.value = bs || []; });
             autoShift();
             // Lazy-load recent med suggestions ~200ms after page interactive
             setTimeout(loadRecentMeds, 200);
@@ -396,7 +453,8 @@ export default {
             products, feedLogs, medLogs, currentShift,
             feedForm, medForm,
             feedPreviewKg, feedFinalQty, medFinalName, medProducts,
-            FEED_TYPES, medMethodLabels, medTypeLabels, medTypeColour,
+            feedTypes, selectedFeedType, feedKgPerBag, feedKgIsFallback, selectFeedType,
+            medMethodLabels, medTypeLabels, medTypeColour,
             saveFeed, saveMedication, deleteEntry,
             parsedFeedLogs,
             // shift status
@@ -517,6 +575,7 @@ export default {
                             <div class="cf-care-log-main">
                                 <div class="cf-care-log-info">
                                     <span class="cf-care-log-product">{{ parsedFeedLogs[i].feedCode || 'Cám' }}</span>
+                                    <span v-if="parsedFeedLogs[i].unmapped" class="cf-care-feed-unmapped" title="Chưa ánh xạ sản phẩm — vào Admin › Danh mục">⚠</span>
                                     <span class="cf-care-log-time">{{ timeStr(log) }}</span>
                                 </div>
                                 <span class="cf-care-log-qty">+{{ fmtNum(log.quantity, 1) }} kg</span>
@@ -548,11 +607,13 @@ export default {
                         <div class="cf-care-form-group">
                             <label class="cf-care-form-label">Loại cám <span class="cf-care-form-required">*</span></label>
                             <div class="cf-care-product-grid cf-care-feed-grid">
-                                <button v-for="code in FEED_TYPES" :key="code"
-                                    @click="feedForm.feed_name = code"
-                                    :class="['cf-care-product-btn', 'cf-care-feed-btn', feedForm.feed_name === code ? 'selected' : '']">
-                                    <span class="cf-care-product-name">{{ code }}</span>
+                                <button v-for="ft in feedTypes" :key="ft.id"
+                                    @click="selectFeedType(ft)"
+                                    :class="['cf-care-product-btn', 'cf-care-feed-btn', feedForm.feed_type_id == ft.id ? 'selected' : '']">
+                                    <span class="cf-care-product-name">{{ ft.name }}</span>
+                                    <span v-if="!ft.product_id" class="cf-care-feed-unmapped" title="Chưa ánh xạ sản phẩm kho">⚠</span>
                                 </button>
+                                <div v-if="!feedTypes.length" class="cf-care-feed-empty">Đang tải loại cám…</div>
                             </div>
                         </div>
                         <div class="cf-care-qty-row">
@@ -560,7 +621,8 @@ export default {
                                 <label class="cf-care-qty-label">Theo bao</label>
                                 <input v-model.number="feedForm.bag_count" type="number" min="0" class="cf-care-qty-input" placeholder="0">
                                 <span v-if="feedForm.bag_count > 0" class="cf-care-qty-preview">
-                                    = {{ feedPreviewKg }} kg
+                                    = {{ fmtNum(feedPreviewKg, 1) }} kg
+                                    <template v-if="feedForm.feed_type_id && feedKgIsFallback"> ({{ feedKgPerBag }} kg/bao — brand chưa khai báo)</template>
                                 </span>
                             </div>
                             <div class="cf-care-qty-group">

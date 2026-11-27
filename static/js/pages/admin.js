@@ -8,6 +8,7 @@
 import Overview from './admin-dashboard.js';
 import Consumption from './admin-consumption.js';
 import Medications from './admin-medications.js';
+import Catalog from './admin-catalog.js';
 import Ledger from './admin-ledger.js';
 import Analysis from './admin-analysis.js';
 import Warehouse from './admin-warehouse.js';
@@ -18,6 +19,7 @@ const TABS = [
     { key: 'overview', label: 'Tổng quan', comp: 'tab-overview' },
     { key: 'consumption', label: 'Tiêu thụ', comp: 'tab-consumption' },
     { key: 'medications', label: 'Thuốc', comp: 'tab-medications' },
+    { key: 'catalog', label: 'Danh mục', comp: 'tab-catalog' },
     { key: 'ledger', label: 'Kế toán', comp: 'tab-ledger' },
     { key: 'analysis', label: 'Phân tích', comp: 'tab-analysis' },
     { key: 'warehouse', label: 'Gương kho', comp: 'tab-warehouse' },
@@ -30,6 +32,7 @@ export default {
         'tab-overview': Overview,
         'tab-consumption': Consumption,
         'tab-medications': Medications,
+        'tab-catalog': Catalog,
         'tab-ledger': Ledger,
         'tab-analysis': Analysis,
         'tab-warehouse': Warehouse,
