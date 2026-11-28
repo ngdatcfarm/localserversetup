@@ -123,6 +123,11 @@ CLOUDFLARED_RESTART_MARKER = os.path.join(LOG_DIR, "cloudflared.restart")
 # of repeated attempts at 30s HEALTH_INTERVAL). Prevents log spam when
 # a service is misconfigured (e.g. missing SSL cert files).
 CRASH_LOOP_THRESHOLD = int(os.environ.get("CRASH_LOOP_THRESHOLD", "5"))
+# Cooldown retry: when crash-loop locked, make ONE respawn attempt per this many
+# seconds instead of refusing forever. 2026-11-26: a transient DNS outage
+# (argotunnel.com timeout) tripped the lock and the tunnel stayed dead 2+ days
+# even after the network recovered — the lock had no way to heal itself.
+CRASH_LOOP_RETRY_SECONDS = int(os.environ.get("CRASH_LOOP_RETRY_SECONDS", "3600"))
 
 # Dependency gate (2026-10-03). app_8002 cannot start without TimescaleDB.
 # That morning the Docker/WSL VM hung 03:58–06:43: dockerd stopped forwarding
@@ -220,6 +225,9 @@ class Service:
     # Used to suppress log spam (and eventually stop restarting) when a
     # service is misconfigured (e.g. missing cert files for app_8443_https).
     consecutive_boot_recoveries: int = 0
+    # Timestamp of the last cooldown respawn attempt while crash-loop locked.
+    # None = lock freshly engaged (no retry scheduled yet).
+    crash_loop_last_retry: Optional[float] = None
     health_url: Optional[str] = None  # B2/P2: override HTTP/HTTPS health URL
     # Dependency gate: this service needs the database to start. When the DB
     # port is refused, spawning is pointless — main.py blocks for 5 minutes on
@@ -1344,14 +1352,35 @@ def main():
                 # stop restarting until the operator fixes the config.
                 # Reset on the next successful health check.
                 if svc.consecutive_boot_recoveries >= CRASH_LOOP_THRESHOLD:
-                    log.error(
-                        f"{svc.name}: CRASH-LOOP detected ({svc.consecutive_boot_recoveries} "
-                        f"consecutive immediate deaths). NOT restarting. "
-                        f"Likely misconfiguration — check cert files, port availability, "
-                        f"or startup logs in {svc.name}.stdout.log / .stderr.log. "
-                        f"Once fixed, restart guardian (`cfarm.bat restart`)."
+                    now = time.time()
+                    if svc.crash_loop_last_retry is None:
+                        # Lock freshly engaged: record it, stay silent on
+                        # further ticks until the cooldown expires.
+                        svc.crash_loop_last_retry = now
+                        log.error(
+                            f"{svc.name}: CRASH-LOOP detected ({svc.consecutive_boot_recoveries} "
+                            f"consecutive immediate deaths). NOT restarting. "
+                            f"Likely misconfiguration — check cert files, port availability, "
+                            f"or startup logs in {svc.name}.stdout.log / .stderr.log. "
+                            f"Sẽ tự thử respawn lại mỗi {CRASH_LOOP_RETRY_SECONDS // 60} phút; "
+                            f"khắc phục xong có thể restart sớm hơn (`cfarm.bat restart`)."
+                        )
+                        continue
+                    if now - svc.crash_loop_last_retry < CRASH_LOOP_RETRY_SECONDS:
+                        log.debug(
+                            f"{svc.name} crash-loop locked, next retry in "
+                            f"{(CRASH_LOOP_RETRY_SECONDS - (now - svc.crash_loop_last_retry)) / 60:.0f}m"
+                        )
+                        continue
+                    # Cooldown expired — one trial respawn. If it dies
+                    # immediately again, the counter grows past the threshold
+                    # and re-arms the cooldown; if it survives to the health
+                    # check, the counter resets and normal supervision resumes.
+                    svc.crash_loop_last_retry = now
+                    log.warning(
+                        f"{svc.name}: crash-loop cooldown hết hạn — thử respawn lại "
+                        f"(lần thử #{svc.consecutive_boot_recoveries - CRASH_LOOP_THRESHOLD + 1})"
                     )
-                    continue
                 svc.consecutive_boot_recoveries += 1
                 if svc.consecutive_boot_recoveries > 1:
                     # Suppress the verbose log on the first occurrence only.
@@ -1387,6 +1416,7 @@ def main():
                 svc.hung_count = 0  # Reset hung detection on successful health check
                 svc.consecutive_misses = 0  # B2: reset miss counter on success
                 svc.consecutive_boot_recoveries = 0  # Service is healthy now
+                svc.crash_loop_last_retry = None  # disengage cooldown-retry clock
                 log.debug(f"Health check OK: {svc.name}")
             else:
                 svc.failure_count += 1
