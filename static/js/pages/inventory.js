@@ -27,6 +27,7 @@ export default {
         const showProdModal = ref(false);
         const whForm = ref({});
         const prodForm = ref({});
+        const confirmBox = ref(null);   // { title, message, action, busy } — thay native confirm
 
         // ── Computed ───────────────────────────────────
         const activeWarehouses = computed(() =>
@@ -170,14 +171,33 @@ export default {
             } catch (e) { if (typeof showToast === 'function') showToast(e.message, 'error'); }
         }
 
-        async function removeWh(w) {
-            if (!confirm('Xóa kho "' + w.name + '"?')) return;
+        // ── Confirm modal (thay native confirm — quy ước ui_style_guide) ──
+        function askConfirm(title, message, action) {
+            confirmBox.value = { title, message, action, busy: false };
+        }
+        function closeConfirm() { confirmBox.value = null; }
+        async function runConfirm() {
+            const c = confirmBox.value;
+            if (!c || c.busy) return;
+            c.busy = true;
             try {
-                await API.warehouses.del(w.id);
-                if (typeof showToast === 'function') showToast('Đã xóa kho', 'success');
-                await load();
-                await loadStockForAll();
-            } catch (e) { if (typeof showToast === 'function') showToast(e.message, 'error'); }
+                await c.action();
+                confirmBox.value = null;
+            } catch (e) {
+                if (typeof showToast === 'function') showToast(e.message, 'error');
+                c.busy = false;
+            }
+        }
+
+        function removeWh(w) {
+            askConfirm('Xóa kho',
+                `Xóa kho "${w.name}"? Hành động này không thể hoàn tác.`,
+                async () => {
+                    await API.warehouses.del(w.id);
+                    if (typeof showToast === 'function') showToast('Đã xóa kho', 'success');
+                    await load();
+                    await loadStockForAll();
+                });
         }
 
         // ── Alert panel ────────────────────────────────
@@ -188,13 +208,12 @@ export default {
                 alerts.value = await API.inventory.alerts();
             } catch (e) { if (typeof showToast === 'function') showToast(e.message, 'error'); }
         }
-        async function delAlert(a) {
-            if (!confirm('Xóa cảnh báo này?')) return;
-            try {
+        function delAlert(a) {
+            askConfirm('Xóa cảnh báo', 'Xóa cảnh báo này?', async () => {
                 await API.inventory.deleteAlert(a.id);
                 if (typeof showToast === 'function') showToast('Đã xóa', 'success');
                 alerts.value = await API.inventory.alerts();
-            } catch (e) { if (typeof showToast === 'function') showToast(e.message, 'error'); }
+            });
         }
 
         // ── Navigation ─────────────────────────────────
@@ -224,6 +243,7 @@ export default {
             openWhForm, closeWhModal, saveWh, removeWh,
             openProdForm, closeProdModal, saveProd,
             ackAlert, delAlert, goToDetail, fmtNum,
+            confirmBox, closeConfirm, runConfirm,
         };
     },
 
@@ -506,6 +526,30 @@ export default {
                             <button type="submit" class="cf-btn-primary" style="background-color: #d97706;">Lưu sản phẩm</button>
                         </div>
                     </form>
+                </div>
+            </div>
+        </teleport>
+
+        <!-- ── MODAL: XÁC NHẬN XÓA (thay native confirm) ── -->
+        <teleport to="body">
+            <div v-if="confirmBox" class="cf-modal-overlay" @click.self="closeConfirm">
+                <div class="cf-modal-box" style="max-width: 420px;">
+                    <div class="cf-modal-header">
+                        <div class="cf-modal-header-left">
+                            <div class="cf-modal-header-icon" style="background-color: #fee2e2; color: #b91c1c;">🗑️</div>
+                            <h3 class="cf-modal-title">{{ confirmBox.title }}</h3>
+                        </div>
+                        <button @click="closeConfirm" class="cf-modal-close-btn">✕</button>
+                    </div>
+                    <div class="cf-modal-body">
+                        <p style="margin: 0;">{{ confirmBox.message }}</p>
+                    </div>
+                    <div class="cf-modal-footer">
+                        <button type="button" @click="closeConfirm" class="cf-btn-secondary">Hủy bỏ</button>
+                        <button type="button" @click="runConfirm" class="btn btn-danger" :disabled="confirmBox.busy">
+                            {{ confirmBox.busy ? 'Đang xóa...' : 'Xóa' }}
+                        </button>
+                    </div>
                 </div>
             </div>
         </teleport>

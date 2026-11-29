@@ -109,6 +109,7 @@ SCRIPTS = [
     "117_admin_saved_views.sql",
     "118_admin_settings.sql",
     "119_inventory_txn_units.sql",
+    "120_txn_export_type.sql",
 ]
 
 SCRIPTS_DIR = Path(__file__).parent / "scripts"

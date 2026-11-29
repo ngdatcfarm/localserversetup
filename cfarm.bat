@@ -102,32 +102,37 @@ for /f "tokens=5" %%a in ('netstat -ano ^| findstr :8002 ^| findstr LISTENING') 
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr :8003 ^| findstr LISTENING') do taskkill /PID %%a /F >nul 2>&1
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr :2000 ^| findstr LISTENING') do taskkill /PID %%a /F >nul 2>&1
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr :8443 ^| findstr LISTENING') do taskkill /PID %%a /F >nul 2>&1
-taskkill //F //IM python.exe //IM cloudflared.exe >nul 2>&1
+REM Cloudflared giết theo tên. KHÔNG giết python.exe hàng loạt (quá rộng) -
+REM python của cfarm được nhắm chính xác ở bước [3/5]-[4/5] bên dưới.
+taskkill /F /IM cloudflared.exe >nul 2>&1
 
-echo [3/5] Stopping watchdog (pythonw.exe running guardian_watchdog.py)...
-REM Only kill pythonw.exe whose command line contains guardian_watchdog.py.
-REM Without this filter, we'd nuke unrelated pythonw processes (B7 fix).
+echo [3/5] Stopping watchdog (python running guardian_watchdog.py)...
+REM WMIC đã bị gỡ khỏi Win11 build 26200 (lệnh cũ chết âm thầm) -> PowerShell CIM.
+REM Tên process trên máy này là python3.12.exe / pythonw3.12.exe nên lọc 'python*'.
+REM Chỉ kill process có CommandLine chứa guardian_watchdog.py - không đụng pythonw lạ (B7 fix).
+REM for /f lồng powershell bị broken quoting của cmd (pipe/caret) -> xuất PID
+REM ra file tạm rồi lặp trên file (đã test trên build 26200).
 set "_wd_killed=0"
-for /f "tokens=2" %%p in ('wmic process where "Name='pythonw.exe' and CommandLine like '%%guardian_watchdog.py%%'" get ProcessId /FORMAT:LIST 2^>nul') do (
-    if not "%%p"=="" if not "%%p"=="ProcessId" (
-        echo   Killing watchdog PID %%p
-        taskkill /F /PID %%p >nul 2>&1
-        set /a "_wd_killed+=1"
-    )
+set "_WD_PIDFILE=%TEMP%\cfarm_wd_pids.txt"
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*guardian_watchdog.py*' } | ForEach-Object { $_.ProcessId }" > "%_WD_PIDFILE%" 2>nul
+for /f "tokens=*" %%p in ('type "%_WD_PIDFILE%" 2^>nul') do (
+    echo   Killing watchdog PID %%p
+    taskkill /F /PID %%p >nul 2>&1
+    set /a "_wd_killed+=1"
 )
+del "%_WD_PIDFILE%" >nul 2>&1
 if !_wd_killed!==0 (
     echo   No watchdog process found
 )
 
-echo [4/5] Force stopping any pythonw.exe that still references cfarm...
-REM Belt-and-braces: kill any orphan pythonw whose CommandLine touches
+echo [4/5] Force stopping any python process that still references cfarm...
+REM Belt-and-braces: kill any orphan python/pythonw whose CommandLine touches
 REM cfarm paths. Prevents the next start_guardian from seeing a stale
 REM port-bound process and looping.
-for /f "tokens=2" %%p in ('wmic process where "Name='pythonw.exe' and (CommandLine like '%%E:\\cfarm%%' or CommandLine like '%%cfarm%%')" get ProcessId /FORMAT:LIST 2^>nul') do (
-    if not "%%p"=="" if not "%%p"=="ProcessId" (
-        taskkill /F /PID %%p >nul 2>&1
-    )
-)
+set "_CF_PIDFILE=%TEMP%\cfarm_py_pids.txt"
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*cfarm*' } | ForEach-Object { $_.ProcessId }" > "%_CF_PIDFILE%" 2>nul
+for /f "tokens=*" %%p in ('type "%_CF_PIDFILE%" 2^>nul') do taskkill /F /PID %%p >nul 2>&1
+del "%_CF_PIDFILE%" >nul 2>&1
 
 echo [5/5] Stopping Docker containers...
 docker-compose down 2>nul

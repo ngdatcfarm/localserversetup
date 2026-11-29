@@ -194,6 +194,50 @@ class InventoryService:
         )
         return {"ok": True, "product": dict(row)}
 
+    async def update_product(self, product_id: int, data: dict) -> dict:
+        """PUT /products/{id} — cập nhật từng phần (chỉ field client gửi lên)."""
+        fields = {k: v for k, v in data.items()
+                  if k in ("code", "name", "product_type", "unit", "description",
+                           "active", "min_stock_alert")}
+        if not fields:
+            return {"ok": False, "status": 400, "message": "Không có trường nào để cập nhật"}
+        sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(fields))
+        row = await db.fetchrow(
+            f"UPDATE products SET {sets} WHERE id = ${len(fields) + 1} RETURNING *",
+            *fields.values(), product_id,
+        )
+        if not row:
+            return {"ok": False, "status": 404, "message": "Không tìm thấy sản phẩm"}
+        return {"ok": True, "product": dict(row)}
+
+    # 13 bảng có cột product_id — phải sạch trước khi xóa cứng (12 FK thật
+    # + care_litters/inventory_alert_rules không FK nhưng vẫn gây reference treo).
+    _PRODUCT_REF_TABLES = (
+        "inventory", "inventory_transactions", "care_feeds", "care_medications",
+        "feed_brands", "feed_types", "medications", "medication_unit_specs",
+        "vaccine_programs", "equipment_types", "inventory_alerts",
+        "inventory_alert_rules", "care_litters",
+    )
+
+    async def delete_product(self, product_id: int) -> dict:
+        """DELETE /products/{id} — xóa cứng CH khi không còn dòng nào tham chiếu."""
+        prod = await db.fetchrow("SELECT name FROM products WHERE id = $1", product_id)
+        if not prod:
+            return {"ok": False, "status": 404, "message": "Không tìm thấy sản phẩm"}
+        counts = {}
+        for table in self._PRODUCT_REF_TABLES:
+            n = await db.fetchval(
+                f"SELECT COUNT(*) FROM {table} WHERE product_id = $1", product_id)
+            if n:
+                counts[table] = n
+        if counts:
+            detail = ", ".join(f"{t}: {n}" for t, n in counts.items())
+            return {"ok": False, "status": 409,
+                    "message": f"Không thể xóa — sản phẩm đang được tham chiếu ({detail}). "
+                               "Nếu ngừng dùng, hãy tắt active thay vì xóa."}
+        await db.execute("DELETE FROM products WHERE id = $1", product_id)
+        return {"ok": True, "deleted_id": product_id, "name": prod["name"]}
+
     # ── Inventory (Tồn kho) ──────────────────────────
 
     async def get_stock(self, warehouse_id: int = None,
@@ -377,12 +421,14 @@ class InventoryService:
         await db.execute(
             """INSERT INTO inventory_transactions
             (warehouse_id, product_id, transaction_type, quantity,
-             reference_type, reference_id, notes, created_by, unit_size, unit_size_type)
-            VALUES ($1, $2, 'export', $3, $4, $5, $6, $7, $8, $9)""",
+             reference_type, reference_id, notes, created_by, unit_size, unit_size_type,
+             export_type)
+            VALUES ($1, $2, 'export', $3, $4, $5, $6, $7, $8, $9, $10)""",
             data["warehouse_id"], data["product_id"], -quantity_kg,
             data.get("reference_type", "manual"), data.get("reference_id"),
             data.get("notes"), data.get("created_by"),
             str(unit_size) if unit_size is not None else None, unit_size_type,
+            data.get("export_type"),
         )
 
         # Update inventory
@@ -403,6 +449,7 @@ class InventoryService:
             "reference_type": data.get("reference_type", "manual"),
             "reference_id": data.get("reference_id"),
             "notes": data.get("notes"),
+            "export_type": data.get("export_type"),
         }
         await sync_service.queue_change("inventory_transactions", f"{data['warehouse_id']}-{data['product_id']}-{-quantity_kg}", "export", payload)
 
@@ -622,9 +669,9 @@ class InventoryService:
                 (warehouse_id, product_id, transaction_type, quantity,
                  reference_type, reference_id, supplier, unit_price, batch_number,
                  expiry_date, notes, created_by, unit, unit_size, unit_size_type,
-                 total_price)
+                 total_price, export_type)
                 VALUES ($1, $2, $3, $4, 'reversal', $5, $6, $7, $8, $9, $10, $11,
-                        $12, $13, $14, $15)
+                        $12, $13, $14, $15, $16)
                 RETURNING id""",
                 txn["warehouse_id"], txn["product_id"], txn["transaction_type"], -qty,
                 txn_id, txn["supplier"],
@@ -633,6 +680,7 @@ class InventoryService:
                 f"Đối ứng #{txn_id}", created_by,
                 txn["unit"], txn["unit_size"], txn["unit_size_type"],
                 -float(txn["total_price"]) if txn["total_price"] is not None else None,
+                txn["export_type"],
             )
             await conn.execute(
                 """INSERT INTO inventory (warehouse_id, product_id, quantity, updated_at)

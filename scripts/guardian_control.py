@@ -420,9 +420,11 @@ def cmd_service(name, action):
         elif name == "cloudflared":
             print("Restarting cloudflared requires guardian...")
             if is_guardian_running():
-                # Trigger via signal or file
-                Path("cloudflared.restart").touch()
-                print("Restart signal sent")
+                # Marker phải nằm đúng LOG_DIR — guardian đọc LOG_DIR/cloudflared.restart,
+                # touch ở CWD trước đây là escape hatch gãy (không bao giờ được đọc).
+                marker = Path(LOG_DIR) / "cloudflared.restart"
+                marker.touch()
+                print(f"Restart signal sent → {marker}")
             else:
                 print(red("Guardian not running, cannot restart cloudflared"))
 

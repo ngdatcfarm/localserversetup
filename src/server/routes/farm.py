@@ -160,6 +160,7 @@ class ExportStockRequest(BaseModel):
     notes: Optional[str] = Field(None, max_length=500)
     unit_size: Optional[float] = None  # Số bao (nếu xuất bằng bao)
     unit_size_type: Optional[str] = 'kg'  # 'bag' hoặc 'kg'
+    export_type: Optional[str] = Field(None, max_length=30)  # ban | het_han | dung
 
 
 class TransferStockRequest(BaseModel):
@@ -640,6 +641,36 @@ async def list_products(product_type: str = None):
 async def create_product(req: ProductRequest):
     result = await inventory_service.create_product(req.model_dump())
     return result["product"]
+
+
+class UpdateProductRequest(BaseModel):
+    """PUT /products/{id} — tất cả field optional (partial update)."""
+    code: Optional[str] = Field(None, min_length=1, max_length=50)
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    product_type: Optional[ProductType] = None
+    unit: Optional[str] = Field(None, max_length=20)
+    description: Optional[str] = Field(None, max_length=1000)
+    active: Optional[bool] = None
+    min_stock_alert: Optional[float] = Field(None, ge=0)  # form inventory.js có ô này
+
+
+@router.put("/products/{product_id}")
+async def update_product(product_id: int, req: UpdateProductRequest):
+    """Sửa sản phẩm — frontend (inventory.js) đã gọi API này từ lâu (PUT từng trả 405)."""
+    result = await inventory_service.update_product(
+        product_id, req.model_dump(exclude_unset=True))
+    if not result["ok"]:
+        raise HTTPException(result.get("status", 400), result["message"])
+    return result["product"]
+
+
+@router.delete("/products/{product_id}")
+async def delete_product(product_id: int):
+    """Xóa sản phẩm — chỉ khi không còn dòng tham chiếu (13 bảng), ngược lại 409."""
+    result = await inventory_service.delete_product(product_id)
+    if not result["ok"]:
+        raise HTTPException(result.get("status", 400), result["message"])
+    return result
 
 
 @router.get("/inventory")

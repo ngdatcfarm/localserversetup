@@ -1167,7 +1167,7 @@ def _can_respawn() -> bool:
 def _kill_other_guardians() -> int:
     """Kill all OTHER guardian.py processes (singleton enforcement).
 
-    Uses WMIC to find processes running guardian.py, then kills
+    Uses psutil to find processes running guardian.py, then kills
     all except our own PID. This prevents zombie guardians from accumulating
     when multiple layers (self-respawn, watchdog, Task Scheduler) try to
     start guardian simultaneously.
