@@ -310,8 +310,10 @@ async def warehouse_overview(days: int = 7):
 
     txns = await db.fetch(
         """SELECT warehouse_id, product_id,
-                  SUM(ABS(quantity)) FILTER (WHERE transaction_type='export') AS export_qty,
-                  SUM(quantity) FILTER (WHERE transaction_type='import') AS import_qty,
+                  SUM(ABS(quantity)) FILTER (WHERE transaction_type='export'
+                      AND reference_type IS DISTINCT FROM 'stocktake') AS export_qty,
+                  SUM(quantity) FILTER (WHERE transaction_type='import'
+                      AND reference_type IS DISTINCT FROM 'stocktake') AS import_qty,
                   MAX(created_at) AS last_txn_at
            FROM inventory_transactions
            WHERE created_at >= $1

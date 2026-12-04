@@ -268,6 +268,7 @@ const API = {
         import(d) { return API.post('/api/farm/inventory/import', d); },
         export(d) { return API.post('/api/farm/inventory/export', d); },
         transfer(d) { return API.post('/api/farm/inventory/transfer', d); },
+        stocktake(d) { return API.post('/api/farm/inventory/stocktake', d); },
         transactions(whId, limit) { return API.get(`/api/farm/inventory/transactions${whId ? '?warehouse_id=' + whId : ''}${limit ? (whId ? '&' : '?') + 'limit=' + limit : ''}`); },
         deleteTransaction(id) { return API.del('/api/farm/inventory/transactions/' + id); },
         alerts(whId) { return API.get(`/api/farm/inventory/alerts${whId ? '?warehouse_id=' + whId : ''}`); },

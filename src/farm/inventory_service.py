@@ -1140,5 +1140,88 @@ class InventoryService:
             return {"ok": False, "message": "Rule not found"}
         return {"ok": True, "rule": dict(row)}
 
+    # ── Stocktake (Kiểm kê cuối đàn) ────────────────────────────────────
+
+    async def stocktake_adjust(self, data: dict, created_by: str = None) -> dict:
+        """Ghi sổ kiểm kê: chênh lệch sổ-sách-vs-thực = dòng import/export.
+
+        Diff dương (thực > sổ) → dòng import; diff âm → dòng export. Mọi dòng
+        mang reference_type='stocktake', reference_id=cycle_id để sổ cái và
+        cờ bất thường nhận diện. Dùng db.transaction + FOR UPDATE để đọc sổ
+        và ghi khớp nhau atomic. Trả {ok, adjusted, rows}.
+        """
+        warehouse_id = data["warehouse_id"]
+        cycle_id = data.get("cycle_id")
+        reason = data.get("reason")
+        items = data.get("items") or []
+
+        async with db.transaction() as conn:
+            rows_book = await conn.fetch(
+                """SELECT product_id, quantity FROM inventory
+                WHERE warehouse_id = $1 FOR UPDATE""", warehouse_id)
+            book_map = {r["product_id"]: float(r["quantity"] or 0) for r in rows_book}
+            try:
+                diffs = build_stocktake_rows(book_map, items, reason=reason)
+            except ValueError as exc:
+                return {"ok": False, "status": 400, "message": str(exc)}
+            for d in diffs:
+                await conn.execute(
+                    """INSERT INTO inventory_transactions
+                    (warehouse_id, product_id, transaction_type, quantity,
+                     reference_type, reference_id, notes, created_by, unit)
+                    VALUES ($1, $2, $3, $4, 'stocktake', $5, $6, $7, 'kg')""",
+                    warehouse_id, d["product_id"], d["transaction_type"],
+                    d["quantity"], cycle_id, d["notes"], created_by,
+                )
+                await conn.execute(
+                    """INSERT INTO inventory (warehouse_id, product_id, quantity, updated_at)
+                    VALUES ($1, $2, $3, NOW())
+                    ON CONFLICT (warehouse_id, product_id)
+                    DO UPDATE SET quantity = inventory.quantity + $3, updated_at = NOW()""",
+                    warehouse_id, d["product_id"], d["quantity"],
+                )
+        for d in diffs:
+            await sync_service.queue_change(
+                "inventory_transactions",
+                f"{warehouse_id}-{d['product_id']}-{d['quantity']}",
+                d["transaction_type"],
+                {"stocktake_of": cycle_id, "quantity": d["quantity"],
+                 "book": d["book"], "physical": d["physical"]})
+        return {"ok": True, "adjusted": len(diffs), "rows": diffs}
+
+
+def build_stocktake_rows(book_map: dict, items: list, reason: str = None) -> list:
+    """Pure: so sổ sách (book_map: product_id→kg) với số thực kiểm kê (items).
+
+    Mỗi item {product_id, physical_kg}. Bỏ qua diff==0. Trả list diff:
+    {product_id, book, physical, quantity (signed), transaction_type, notes}.
+    Validation (ValueError): physical < 0, product không có trong kho (book_map).
+    physical==0 khi sổ âm → diff dương (import bù).
+    """
+    rows = []
+    for it in items:
+        pid = it["product_id"]
+        physical = float(it["physical_kg"])
+        if physical < 0:
+            raise ValueError(f"Số thực kiểm kê không thể âm (sp {pid}: {physical:g})")
+        if pid not in book_map:
+            raise ValueError(f"Sản phẩm {pid} không có trong kho này")
+        book = float(book_map[pid])
+        diff = physical - book
+        if abs(diff) < 1e-9:
+            continue
+        notes = f"Kiểm kê: sổ {book:g} → thực {physical:g}"
+        if reason:
+            notes += f" — {reason}"
+        rows.append({
+            "product_id": pid,
+            "book": book,
+            "physical": physical,
+            "quantity": diff,
+            "transaction_type": "import" if diff > 0 else "export",
+            "notes": notes,
+        })
+    return rows
+
 
 inventory_service = InventoryService()

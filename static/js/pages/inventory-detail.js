@@ -278,7 +278,13 @@ const component = {
 
         <!-- ── Current Stock Table ── -->
         <div v-if="detailWh" class="bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
-            <h3 class="font-semibold mb-3 text-sm">📦 Tồn kho hiện tại</h3>
+            <div class="flex items-center justify-between mb-3">
+                <h3 class="font-semibold text-sm">📦 Tồn kho hiện tại</h3>
+                <button @click="openStocktake" :disabled="!detailWhStock.length"
+                        class="btn btn-ghost btn-sm" title="Đối chiếu sổ sách với số thực đếm — ghi diff thành dòng nhập/xuất">
+                    📋 Kiểm kê
+                </button>
+            </div>
             <div v-if="detailWhStock.length" class="overflow-x-auto">
                 <table class="cf-inv-stock-table">
                     <thead><tr>
@@ -328,6 +334,7 @@ const component = {
                                 <td>
                                     {{ t.product_name || t.product_id }}
                                     <span v-if="isReversal(t)" class="cf-inv-status-pill" style="background:#e5e7eb;color:#4b5563">Đối ứng</span>
+                                    <span v-if="isStocktake(t)" class="cf-inv-status-pill" style="background:#dbeafe;color:#1d4ed8">Kiểm kê</span>
                                 </td>
                                 <td class="text-right font-semibold" :class="isReversal(t) ? 'text-gray-500' : 'text-green-600'">{{ isReversal(t) ? '' : '+' }}{{ fmtNum(t.quantity, 2) }}</td>
                                 <td class="text-xs">{{ t.unit || '-' }}</td>
@@ -358,6 +365,7 @@ const component = {
                                 <td>
                                     {{ t.product_name || t.product_id }}
                                     <span v-if="isReversal(t)" class="cf-inv-status-pill" style="background:#e5e7eb;color:#4b5563">Đối ứng</span>
+                                    <span v-if="isStocktake(t)" class="cf-inv-status-pill" style="background:#dbeafe;color:#1d4ed8">Kiểm kê</span>
                                 </td>
                                 <td class="text-right font-semibold" :class="isReversal(t) ? 'text-gray-500' : 'text-red-600'">{{ isReversal(t) ? '+' : '-' }}{{ fmtNum(Math.abs(t.quantity), 2) }}</td>
                                 <td class="text-xs">{{ exportTypeLabel(t.export_type) }}</td>
@@ -504,6 +512,58 @@ const component = {
                     <button @click="cancelDeleteTransaction" class="btn btn-ghost flex-1">Hủy</button>
                     <button @click="confirmDeleteTransaction" :disabled="deleteTxnBusy"
                             class="btn btn-danger flex-1">{{ deleteTxnBusy ? 'Đang ghi...' : 'Đối ứng' }}</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ── Stocktake Modal ── -->
+        <div v-if="showStocktakeModal" class="cf-modal-overlay" @click.self="showStocktakeModal=false">
+            <div class="cf-modal-box" style="max-width: 40rem;">
+                <div class="cf-modal-header">
+                    <div class="cf-modal-header-left">
+                        <div class="cf-modal-header-icon" style="background-color: #dbeafe; color: #1d4ed8;">📋</div>
+                        <h3 class="cf-modal-title">Kiểm kê — {{ detailWh?.name }}</h3>
+                    </div>
+                </div>
+                <div class="cf-modal-body space-y-3">
+                    <p class="text-xs text-gray-500">
+                        Nhập <strong>số thực</strong> đếm được. Chênh lệch sẽ ghi thành dòng nhập/xuất
+                        (gắn nhãn kiểm kê) — dòng thừa thành nhập, thiếu thành xuất. Bỏ trống = giữ nguyên sổ.
+                    </p>
+                    <div class="cf-inv-field">
+                        <label>Lý do (không bắt buộc)</label>
+                        <input v-model="stocktakeReason" class="form-input" placeholder="vd: chốt số cuối đàn">
+                    </div>
+                    <div class="overflow-x-auto max-h-[50vh] overflow-y-auto">
+                        <table class="cf-inv-stock-table">
+                            <thead><tr>
+                                <th>Sản phẩm</th>
+                                <th class="text-right">Sổ sách (kg)</th>
+                                <th class="text-right">Số thực (kg)</th>
+                                <th class="text-right">Chênh</th>
+                            </tr></thead>
+                            <tbody>
+                                <tr v-for="row in stocktakeRows" :key="row.product_id">
+                                    <td class="font-medium">{{ row.product_name }}</td>
+                                    <td class="text-right text-gray-500">{{ fmtNum(row.book, 1) }}</td>
+                                    <td class="text-right">
+                                        <input v-model="row.physical" type="number" step="0.1" min="0"
+                                               class="form-input text-right w-24" style="display:inline-block;">
+                                    </td>
+                                    <td class="text-right font-semibold" :class="stocktakeDiffClass(row)">
+                                        {{ stocktakeDiffText(row) }}
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="cf-modal-footer">
+                    <button @click="showStocktakeModal=false" class="btn btn-ghost flex-1">Hủy</button>
+                    <button @click="submitStocktake" :disabled="stocktakeBusy || !stocktakeHasDiff"
+                            class="btn btn-primary flex-1">
+                        {{ stocktakeBusy ? 'Đang ghi...' : 'Ghi kiểm kê (' + stocktakeDiffCount + ')' }}
+                    </button>
                 </div>
             </div>
         </div>
@@ -1012,6 +1072,64 @@ const component = {
             return t.unit ? 'đ/' + t.unit : 'đ';
         }
         function isReversal(t) { return t.reference_type === 'reversal'; }
+        function isStocktake(t) { return t.reference_type === 'stocktake'; }
+
+        // ── Stocktake (kiểm kê — ghi diff sổ-vs-thực) ──
+        const showStocktakeModal = ref(false);
+        const stocktakeRows = ref([]);       // [{product_id, product_name, book, physical}]
+        const stocktakeReason = ref('');
+        const stocktakeBusy = ref(false);
+
+        function openStocktake() {
+            stocktakeRows.value = detailWhStock.value.map(s => ({
+                product_id: s.product_id,
+                product_name: s.product_name || ('SP #' + s.product_id),
+                book: Number(s.quantity) || 0,
+                physical: '',   // bỏ trống = giữ nguyên sổ
+            }));
+            stocktakeReason.value = '';
+            showStocktakeModal.value = true;
+        }
+        function stocktakeDiff(row) {
+            if (row.physical === '' || row.physical === null || isNaN(Number(row.physical))) return 0;
+            return Number(row.physical) - row.book;
+        }
+        function stocktakeDiffText(row) {
+            const d = stocktakeDiff(row);
+            if (Math.abs(d) < 1e-9) return '0';
+            return (d > 0 ? '+' : '') + fmtNum(d, 1);
+        }
+        function stocktakeDiffClass(row) {
+            const d = stocktakeDiff(row);
+            if (Math.abs(d) < 1e-9) return 'text-gray-400';
+            return d > 0 ? 'text-blue-600' : 'text-red-600';
+        }
+        const stocktakeDiffCount = computed(() => stocktakeRows.value.filter(r => Math.abs(stocktakeDiff(r)) > 1e-9).length);
+        const stocktakeHasDiff = computed(() => stocktakeDiffCount.value > 0);
+
+        async function submitStocktake() {
+            if (stocktakeBusy.value) return;
+            const items = [];
+            for (const r of stocktakeRows.value) {
+                const d = stocktakeDiff(r);
+                if (Math.abs(d) < 1e-9) continue;
+                if (Number(r.physical) < 0) { showToast('Số thực không thể âm', 'error'); return; }
+                items.push({ product_id: r.product_id, physical_kg: Number(r.physical) });
+            }
+            if (!items.length) { showToast('Không chênh lệch — không ghi gì'); return; }
+            stocktakeBusy.value = true;
+            try {
+                const res = await API.inventory.stocktake({
+                    warehouse_id: Number(props.warehouseId),
+                    items,
+                    reason: stocktakeReason.value || null,
+                });
+                showStocktakeModal.value = false;
+                showToast(`Đã ghi ${res.adjusted} dòng kiểm kê`);
+                await Promise.all([loadStock(), loadTransactions()]);
+            } catch(e) { showToast('Lỗi: ' + e.message, 'error'); }
+            finally { stocktakeBusy.value = false; }
+        }
 
         // Watch route change
         watch(() => props.warehouseId, () => {
@@ -1036,7 +1154,10 @@ const component = {
             doDetailImport, doDetailExport, doDetailTransfer,
             openAlertRuleForm, saveAlertRule, toggleAlertRule, deleteAlertRule,
             deleteTxnTarget, deleteTxnBusy, askDeleteTransaction, cancelDeleteTransaction,
-            confirmDeleteTransaction, priceUnitLabel, isReversal, resetForm,
+            confirmDeleteTransaction, priceUnitLabel, isReversal, isStocktake, resetForm,
+            showStocktakeModal, stocktakeRows, stocktakeReason, stocktakeBusy,
+            openStocktake, stocktakeDiff, stocktakeDiffText, stocktakeDiffClass,
+            stocktakeDiffCount, stocktakeHasDiff, submitStocktake,
             tabClass, rowClass, qtyClass, fmtStockQty, statusPillCls, statusPillText, exportTypeLabel,
             fmtNum, fmtDate,
         };

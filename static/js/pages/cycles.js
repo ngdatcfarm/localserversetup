@@ -32,6 +32,8 @@ export default{
         // (bắt buộc tick xác nhận), >0 = đã có phiếu (không chặn).
         const closeSaleCount = ref(null);
         const closeSaleConfirmed = ref(false);
+        // Banner gợi ý kiểm kê kho sau khi đóng đàn
+        const stocktakeHint = ref(false);
 
         const form = reactive({
             barn_id: '',
@@ -304,6 +306,7 @@ export default{
                     force: closeForm.force
                 });
                 if (typeof showToast === 'function') showToast('Đã khóa sổ kết thúc đợt nuôi thành công! ✅');
+                stocktakeHint.value = true;  // nhắc kiểm kê kho — không chặn luồng đóng
                 closeCloseModal();
                 await Promise.all([loadCycles(), loadBarnsAndFarms()]);
             } catch (e) {
@@ -363,7 +366,8 @@ export default{
             fmtDate,
             cycleToClose,
             closeSaleCount,
-            closeSaleConfirmed
+            closeSaleConfirmed,
+            stocktakeHint
         };
     },
 
@@ -389,6 +393,17 @@ export default{
                 </svg>
                 Tạo đợt nuôi mới
             </button>
+        </div>
+
+        <!-- Gợi ý kiểm kê sau đóng đàn (không chặn luồng) -->
+        <div v-if="stocktakeHint" class="flex items-start gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm">
+            <span>📋</span>
+            <div class="flex-1">
+                Đàn đã đóng — vào
+                <a href="#/inventory" class="font-medium text-blue-700 underline">Chi tiết kho › Kiểm kê</a>
+                để chốt số thực tế tồn (ghi diff sổ-vs-thực vào sổ kho).
+            </div>
+            <button @click="stocktakeHint=false" class="text-blue-400 hover:text-blue-600" title="Đóng gợi ý">✕</button>
         </div>
 
         <!-- Bento Overview Statistics Panel -->

@@ -163,6 +163,18 @@ class ExportStockRequest(BaseModel):
     export_type: Optional[str] = Field(None, max_length=30)  # ban | het_han | dung
 
 
+class StocktakeItem(BaseModel):
+    product_id: int = Field(..., gt=0)
+    physical_kg: float = Field(..., ge=0)  # số thực đếm được (kg)
+
+
+class StocktakeRequest(BaseModel):
+    warehouse_id: int = Field(..., gt=0)
+    cycle_id: Optional[int] = Field(None, gt=0)
+    reason: Optional[str] = Field(None, max_length=500)
+    items: list[StocktakeItem] = Field(..., min_length=1)
+
+
 class TransferStockRequest(BaseModel):
     from_warehouse_id: int = Field(..., gt=0)
     to_warehouse_id: int = Field(..., gt=0)
@@ -706,6 +718,16 @@ async def transfer_stock(req: TransferStockRequest):
 async def get_transactions(warehouse_id: int = None, product_id: int = None,
                            limit: int = 50):
     return await inventory_service.get_transactions(warehouse_id, product_id, limit)
+
+
+@router.post("/inventory/stocktake")
+async def stocktake(req: StocktakeRequest, user: dict = Depends(require_auth)):
+    """Kiểm kê cuối đàn — ghi diff sổ-vs-thực thành dòng import/export."""
+    result = await inventory_service.stocktake_adjust(
+        req.model_dump(), created_by=user.get("username"))
+    if not result["ok"]:
+        raise HTTPException(result.get("status", 400), result["message"])
+    return result
 
 
 @router.delete("/inventory/transactions/{txn_id}")
