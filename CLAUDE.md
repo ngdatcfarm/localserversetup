@@ -132,6 +132,14 @@ Page templates are JS template literals. `\n` inside them becomes a real newline
 :title="(reasons).join('\\n')"
 ```
 
+Nested backticks in a Vue directive also break the outer template literal. Use string concatenation instead of an inner `` `...${x}...` ``:
+```html
+<!-- BROKEN: inner backtick terminates the template -->
+{{ busy ? '...' : `Ghi (${count})` }}
+<!-- FIXED: concatenation -->
+{{ busy ? '...' : 'Ghi (' + count + ')' }}
+```
+
 ### Database Operations
 Use `db.transaction()` for multi-statement atomic operations — never chain separate `db.execute()` calls expecting atomicity. Each `db.execute()` acquires an independent connection from the pool.
 
