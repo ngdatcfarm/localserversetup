@@ -76,6 +76,13 @@ except ImportError:
     ProcessLock = None  # type: ignore
     LockBusy = None  # type: ignore
 
+# Push alert độc lập (không qua app) — xem scripts/operator_alert.py.
+# Import lỗi không được phép làm chết guardian → None, các hook tự bỏ qua.
+try:
+    import operator_alert  # noqa: E402
+except ImportError:
+    operator_alert = None  # type: ignore
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Configuration (from environment)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -128,6 +135,11 @@ CRASH_LOOP_THRESHOLD = int(os.environ.get("CRASH_LOOP_THRESHOLD", "5"))
 # (argotunnel.com timeout) tripped the lock and the tunnel stayed dead 2+ days
 # even after the network recovered — the lock had no way to heal itself.
 CRASH_LOOP_RETRY_SECONDS = int(os.environ.get("CRASH_LOOP_RETRY_SECONDS", "3600"))
+# Push alerts cho operator (chống "chết im lặng" — 2026-12-04):
+# dịch vụ chết quá N phút mà tự cứu chưa xong → 1 cảnh báo; khóa crash-loop
+# kéo dài → nhắc lại mỗi M giờ (dedup 24h trong operator_alert chặn trùng).
+APP_DOWN_ALERT_MINUTES = int(os.environ.get("APP_DOWN_ALERT_MINUTES", "15"))
+CRASH_LOOP_REMIND_HOURS = int(os.environ.get("CRASH_LOOP_REMIND_HOURS", "24"))
 
 # Dependency gate (2026-10-03). app_8002 cannot start without TimescaleDB.
 # That morning the Docker/WSL VM hung 03:58–06:43: dockerd stopped forwarding
@@ -228,6 +240,14 @@ class Service:
     # Timestamp of the last cooldown respawn attempt while crash-loop locked.
     # None = lock freshly engaged (no retry scheduled yet).
     crash_loop_last_retry: Optional[float] = None
+    # Push-alert state (2026-12-04, chống "chết im lặng"):
+    # crash_loop_locked = lock đang bật (đã alert, cần recovery alert).
+    # crash_loop_alerted_at = mốc cho nhắc 24h (CRASH_LOOP_REMIND_HOURS).
+    # down_since / downtime_alerted = đồng hồ app-down > APP_DOWN_ALERT_MINUTES.
+    crash_loop_locked: bool = False
+    crash_loop_alerted_at: Optional[float] = None
+    down_since: Optional[float] = None
+    downtime_alerted: bool = False
     health_url: Optional[str] = None  # B2/P2: override HTTP/HTTPS health URL
     # Dependency gate: this service needs the database to start. When the DB
     # port is refused, spawning is pointless — main.py blocks for 5 minutes on
@@ -1338,11 +1358,34 @@ def main():
                 # as soon as the DB accepts connections again. This must come
                 # BEFORE should_restart() so the deferral doesn't spend budget.
                 if svc.requires_db and not is_db_reachable():
+                    # Khi DB chết thì push cũng vô ích (DB là nguồn subs) —
+                    # không tính thời gian defer vào đồng hồ downtime.
+                    svc.down_since = None
                     log.warning(
                         f"{svc.name} is down but {DB_HOST}:{DB_PORT} is unreachable — "
                         f"deferring start, restart budget untouched"
                     )
                     continue
+                # App-downtime alert: chết quá APP_DOWN_ALERT_MINUTES mà tự
+                # cứu chưa xong (và chưa bị crash-loop khóa — case đó báo ở
+                # nhánh lock, khỏi đúp).
+                if svc.down_since is None:
+                    svc.down_since = time.time()
+                down_for = time.time() - svc.down_since
+                if (operator_alert is not None
+                        and not svc.downtime_alerted
+                        and not svc.crash_loop_locked
+                        and down_for > APP_DOWN_ALERT_MINUTES * 60):
+                    svc.downtime_alerted = True
+                    operator_alert.send_async(
+                        f"🟡 {svc.name} DOWN {down_for / 60:.0f} phút",
+                        f"Guardian đã liên tục thử tự cứu trong "
+                        f"{RESTART_WINDOW_SECONDS // 60} phút/cửa sổ "
+                        f"({len(svc.restart_timestamps)} lần restart gần nhất) "
+                        f"mà dịch vụ vẫn chưa hoạt động. "
+                        f"Kiểm tra logs/{svc.name}.stderr.log",
+                        operator_alert.TYPE_APP_DOWN,
+                    )
                 if not svc.should_restart():
                     log.error(f"Restart limit reached for {svc.name}, manual intervention required")
                     continue
@@ -1365,12 +1408,37 @@ def main():
                             f"Sẽ tự thử respawn lại mỗi {CRASH_LOOP_RETRY_SECONDS // 60} phút; "
                             f"khắc phục xong có thể restart sớm hơn (`cfarm.bat restart`)."
                         )
+                        if operator_alert is not None:
+                            svc.crash_loop_locked = True
+                            svc.crash_loop_alerted_at = now
+                            operator_alert.send_async(
+                                f"🔴 {svc.name} crash-loop — ĐÃ KHÓA, không restart nữa",
+                                f"{svc.consecutive_boot_recoveries} lần chết ngay sau khi "
+                                f"khởi động liên tiếp — khả năng cấu hình sai (cert, cổng bận). "
+                                f"Guardian sẽ tự thử lại mỗi {CRASH_LOOP_RETRY_SECONDS // 60} phút. "
+                                f"Xem logs/{svc.name}.stderr.log, sửa xong chạy `cfarm.bat restart`.",
+                                operator_alert.TYPE_CRASH_LOOP,
+                            )
                         continue
                     if now - svc.crash_loop_last_retry < CRASH_LOOP_RETRY_SECONDS:
                         log.debug(
                             f"{svc.name} crash-loop locked, next retry in "
                             f"{(CRASH_LOOP_RETRY_SECONDS - (now - svc.crash_loop_last_retry)) / 60:.0f}m"
                         )
+                        # Nhắc 24h khi lock kéo dài (chống "chết im lặng" lần 2)
+                        if (operator_alert is not None and svc.crash_loop_locked
+                                and svc.crash_loop_alerted_at is not None
+                                and now - svc.crash_loop_alerted_at
+                                >= CRASH_LOOP_REMIND_HOURS * 3600):
+                            svc.crash_loop_alerted_at = now
+                            operator_alert.send_async(
+                                f"🟡 {svc.name} vẫn còn khóa crash-loop",
+                                f"Khóa đã kéo dài "
+                                f"{CRASH_LOOP_REMIND_HOURS}+ giờ. Lần thử lại kế tiếp sau "
+                                f"{(CRASH_LOOP_RETRY_SECONDS - (now - svc.crash_loop_last_retry)) / 60:.0f} phút. "
+                                f"Cần can thiệp: xem logs/{svc.name}.stderr.log.",
+                                operator_alert.TYPE_CRASH_LOOP,
+                            )
                         continue
                     # Cooldown expired — one trial respawn. If it dies
                     # immediately again, the counter grows past the threshold
@@ -1411,6 +1479,18 @@ def main():
             if ok:
                 if svc.failure_count > 0:
                     log.info(f"{svc.name} recovered (was {svc.failure_count} failures)")
+                # Recovery push — CHỈ khi từng bị crash-loop khóa (không spam
+                # mọi lần recovered), và trước khi zero counters.
+                if svc.crash_loop_locked and operator_alert is not None:
+                    operator_alert.send_async(
+                        f"✅ {svc.name} hồi phục sau crash-loop",
+                        "Health check đã đạt, guardian tiếp tục giám sát bình thường.",
+                        operator_alert.TYPE_RECOVERY,
+                    )
+                svc.crash_loop_locked = False
+                svc.crash_loop_alerted_at = None
+                svc.down_since = None          # downtime clock only while dead
+                svc.downtime_alerted = False
                 svc.failure_count = 0
                 svc._grace_start = None  # Reset grace period
                 svc.hung_count = 0  # Reset hung detection on successful health check

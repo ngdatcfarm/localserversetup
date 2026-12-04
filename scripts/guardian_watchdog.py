@@ -56,6 +56,12 @@ except ImportError:
     ProcessLock = None  # type: ignore
     LockBusy = None  # type: ignore
 
+# Push alert độc lập (không qua app) — xem scripts/operator_alert.py
+try:
+    import operator_alert  # noqa: E402
+except ImportError:
+    operator_alert = None  # type: ignore
+
 # Suppress console window flash on Windows when shelling out to console apps
 # (tasklist.exe, taskkill.exe, powershell.exe, netstat.exe).
 # Without this flag, each call briefly allocates a new conhost.exe which the
@@ -511,6 +517,21 @@ def main():
                 if len(respawn_times) >= MAX_RESPAWNS_PER_HOUR:
                     log(f"ERROR: Guardian has died {len(respawn_times)} times in the last hour. "
                         f"Refusing to respawn — manual intervention required.")
+                    # Push cho operator trước khi thoát — đây là kịch bản
+                    # "chết im lặng" (mọi tầng tự động đều đã dừng).
+                    # Sync (watchdog sắp exit, thread daemon sẽ bị nuốt).
+                    if operator_alert is not None:
+                        try:
+                            operator_alert.send(
+                                "🔴 Watchdog chạm cap respawn — guardian chết dồn dập",
+                                f"Guardian chết {len(respawn_times)} lần trong giờ qua "
+                                f"(cap {MAX_RESPAWNS_PER_HOUR}/giờ). Watchdog ngừng respawn, "
+                                f"mọi tự động dừng — cần can thiệp thủ công. "
+                                f"Xem logs/guardian.log + logs/guardian.watchdog.crash.log",
+                                operator_alert.TYPE_WATCHDOG_CAP,
+                            )
+                        except Exception:
+                            pass
                     break
 
                 if current_pid:
