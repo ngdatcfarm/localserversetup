@@ -70,7 +70,12 @@ class MqttListener:
         # "mode_transition", "heap_low". Stored as last_diagnostic_event
         # (JSONB) on the device row + a warning log on abnormal boots.
         mqtt_client.subscribe("cfarm/+/diagnostic", self._handle_diagnostic)
-        logger.info("MqttListener: Registered handlers for heartbeat, status, sensor data, lwt, diagnostic")
+        # Bat-8 Relay (2026-12-08): simple per-channel command ack on
+        # cfarm/{code}/cmd_ack. The brooder cmd_ack_tracker ALSO listens on
+        # this topic but skips payloads without `cmd_id` (its namespace), so
+        # the two handlers coexist — see _handle_cmd_ack.
+        mqtt_client.subscribe("cfarm/+/cmd_ack", self._handle_cmd_ack)
+        logger.info("MqttListener: Registered handlers for heartbeat, status, sensor data, lwt, diagnostic, cmd_ack")
 
     def _queue_work(self, handler_name: str, device_topic: str, payload: dict):
         """Queue work to be processed by the asyncio event loop."""
@@ -101,6 +106,8 @@ class MqttListener:
                     await self._store_heartbeat_minimal(device_topic)
                 elif handler_name == "_store_delta":
                     await self._store_delta(device_topic, payload)
+                elif handler_name == "_store_relay_ack":
+                    await self._store_relay_ack(device_topic, payload)
             except Exception as e:
                 logger.error(f"MqttListener: Error processing queue: {e}")
 
@@ -191,6 +198,13 @@ class MqttListener:
             else:
                 logger.warning(f"MqttListener: Invalid LWT payload from {topic}: {payload!r}")
                 return
+        # Bat-8 Relay (2026-12-08): firmware publishes retained
+        # {"status":"online"} on its own LWT topic after connecting, to
+        # clear a stale retained "offline" will. Never route that through
+        # the offline flip — treat it as a presence bump instead.
+        if payload.get("status") == "online":
+            self._queue_work("_store_heartbeat_minimal", device_topic, payload)
+            return
         self._queue_work("_store_lwt", device_topic, payload)
 
     def _handle_delta(self, topic: str, payload):
@@ -225,6 +239,68 @@ class MqttListener:
                     now, device_id, stype, value, unit,
                     barn_id, payload.get("cycle_id"), "a",
                 )
+
+    def _handle_cmd_ack(self, topic: str, payload):
+        """Bat-8 Relay simple command ack on cfarm/{code}/cmd_ack (2026-12-08).
+
+        Coexists with brooder cmd_ack_tracker on the same wildcard topic:
+        the tracker skips payloads WITHOUT `cmd_id` (its own namespace —
+        brooder_service.py L416-418), this handler skips payloads WITH
+        `cmd_id` and only processes `action == "relay"` acks.
+        """
+        if not isinstance(payload, dict):
+            return
+        if payload.get("cmd_id") is not None:
+            return  # cmd_ack_tracker's namespace — not ours
+        if payload.get("action") != "relay":
+            return
+        device_topic = self._extract_device_topic(topic)
+        self._queue_work("_store_relay_ack", device_topic, payload)
+
+    async def _store_relay_ack(self, device_topic: str, payload: dict):
+        """Flip the newest matching 'sent' relay command to 'acknowledged'.
+
+        Match by channel + state (text compare — the /relay API stores
+        state as "on"/"off" strings in the jsonb payload). 'acknowledged'
+        is the existing convention from _store_status's seq handling.
+        Echoed `seq`/`cmd_id` never arrive here (filtered upstream).
+        """
+        if not db.pool:
+            return
+        channel = payload.get("channel")
+        state = payload.get("state")
+        if channel is None or state is None:
+            return
+        if isinstance(state, bool):
+            state = "on" if state else "off"
+        state = str(state).lower()
+        if state not in ("on", "off"):
+            return
+
+        found = await self._get_device_id(device_topic)
+        if not found:
+            logger.debug(f"Relay ack: unknown device {device_topic}")
+            return
+        device_id = found[0]
+
+        updated = await db.execute(
+            """UPDATE device_commands
+               SET status = 'acknowledged', acknowledged_at = NOW(),
+                   delivered_at = NOW(), response_payload = $4::jsonb
+               WHERE id = (
+                   SELECT id FROM device_commands
+                    WHERE device_id = $1 AND command_type = 'relay'
+                      AND status = 'sent'
+                      AND sent_at > NOW() - INTERVAL '60 seconds'
+                      AND payload::jsonb ->> 'channel' = $2
+                      AND lower(payload::jsonb ->> 'state') = $3
+                    ORDER BY sent_at DESC LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+               )""",
+            device_id, str(channel), state, json.dumps(payload),
+        )
+        if updated and "UPDATE 0" not in str(updated):
+            logger.debug(f"Relay ack: {device_topic} ch{channel}={state}")
 
     async def _store_heartbeat(self, device_topic: str, payload: dict):
         """Store heartbeat data to database. Auto-creates device if not exists (MQTT auto-discovery)."""

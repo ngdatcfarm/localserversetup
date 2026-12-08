@@ -22,6 +22,10 @@ topic write cfarm/+/sensor/+
 # Dual-SHT40 derived streams (T_A - T_B for brooder stratification) + retained metadata. 2026-09-19.
 topic write cfarm/+/meta
 topic write cfarm/+/delta
+# Bat-8 Relay command ack (2026-12-08). NOTE: mosquitto.conf currently has
+# acl_file commented out — this line is future-proofing only. Do NOT restart
+# the broker just for this (would drop every connected ESP32).
+topic write cfarm/+/cmd_ack
 topic read cfarm/+/cmd
 topic read cfarm/+/ota
 # Brooder firmware v1.0.5 — 1 SHT40 + 2 DAC SSR controller

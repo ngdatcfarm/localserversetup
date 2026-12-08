@@ -86,7 +86,7 @@ export default {
                 // Load devices for this barn (filter relay_8ch devices)
                 const allDevices = await API.devices.list(selectedBarnId.value);
                 devices.value = allDevices.filter(d =>
-                    d.type_code === 'relay_8ch' || d.channel_count === 8
+                    d.type_code === 'relay_8ch' || d.type_code === 'bat_relay_8ch' || d.channel_count === 8
                 );
             } catch (e) {
                 console.error('Failed to load devices', e);

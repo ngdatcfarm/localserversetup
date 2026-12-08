@@ -152,6 +152,7 @@ CREATE INDEX idx_sync_pending ON sync_queue (synced, created_at) WHERE NOT synce
 INSERT INTO device_types (code, name, channel_count, description) VALUES
     ('relay_4ch', 'Relay 4 Channel', 4, 'ESP32 với 4 relay output'),
     ('relay_8ch', 'Relay 8 Channel', 8, 'ESP32 với 8 relay output'),
+    ('bat_relay_8ch', 'Bat-8 Relay', 8, 'ESP32 8 relay, chỉ nghe server local (fork relay_8ch hybrid)'),
     ('sensor', 'Sensor Only', 0, 'ESP32 chỉ đọc sensor (temp, humidity)'),
     ('mixed', 'Mixed Relay + Sensor', 4, 'ESP32 có cả relay và sensor');
 

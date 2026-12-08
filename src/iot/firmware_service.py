@@ -77,6 +77,7 @@ class FirmwareService:
             "dimmer_brain": "esp32_lux_dimmer",    # 2ch PWM D4184 + BH1750, per barn (added 2026-10-09)
             "pwr_watchdog": "esp32_pwr_watchdog",  # W5500 LAN/UDP power-loss monitor, standalone inventory (added 2026-11-16)
             "pwr_receiver": "esp32_pwr_receiver",  # WiFi/UDP alarm receiver (buzzer+button), standalone inventory (added 2026-11-21)
+            "bat_relay_8ch": "esp32_bat_relay_8ch",  # Bat-8 Relay — local-only fork of relay_8ch hybrid (added 2026-12-08)
         }
         # Case-insensitive lookup — DB may have 'relay_1CH' vs folder 'relay_1ch'
         key = (device_type_code or "").lower()

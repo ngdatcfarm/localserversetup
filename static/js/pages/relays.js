@@ -48,7 +48,7 @@ export default{
         // ── Helpers ───────────────────────────────────
         function getChannelCount(device) {
             if (device.channel_count > 0) return device.channel_count;
-            const map = { relay_4ch: 4, relay_8ch: 8, mixed: 4, sensor: 0 };
+            const map = { relay_4ch: 4, relay_8ch: 8, bat_relay_8ch: 8, mixed: 4, sensor: 0 };
             return map[device.type_code] || 0;
         }
 
