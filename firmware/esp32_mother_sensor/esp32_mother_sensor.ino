@@ -3,7 +3,16 @@
  * CFarm ESP32 Mother Sensor Firmware
  * Stable Reconnect + OTA Version
  * ESP32 Core 3.x Compatible
- * Version: 1.0.3
+ * Version: 1.0.4
+ * 1.0.4 (2026-12-07) audit hardening — the fixes siblings already got:
+ *   - setBufferSize(512): heartbeat payload ~230-260B against PubSubClient's
+ *     default 256 -> silent publish failure class (new_device_checklist).
+ *   - WDT: esp_task_wdt_init is a no-op on Core 3.x (already configured at
+ *     boot); must use esp_task_wdt_reconfigure (pattern: ev_sensor L527).
+ *   - sensor_ok flag: a dead SHT40 used to re-publish the last frozen
+ *     temperature forever with a fresh timestamp — invisible to the
+ *     server's staleness/glitch filters, dangerous as a brooder zone
+ *     sensor input.
  * =========================================================
  */
 
@@ -53,7 +62,7 @@ const char* LOCAL_MQTT_PASS = "cfarm_device_2026";
 // FIRMWARE
 // ======================================================
 
-const char* FIRMWARE_VERSION = "1.0.3";
+const char* FIRMWARE_VERSION = "1.0.4";
 const char* FIRMWARE_NAME = "esp32_mother_sensor";
 
 // ======================================================
@@ -104,6 +113,12 @@ unsigned long lastLocalMqttRetry = 0;
 
 float temperature = 0;
 float humidity = 0;
+
+// 1.0.4: true only while the LAST SHT40 read succeeded. Without this a
+// dead sensor re-published its frozen last value forever with a fresh
+// timestamp — indistinguishable from a stable barn server-side.
+bool sht4Ok = false;
+int sht4FailCount = 0;
 
 int mq135Raw = 0;
 int mq137Raw = 0;
@@ -348,6 +363,13 @@ void readSensors() {
   if (sht4.getEvent(&humidityEvent, &tempEvent)) {
     temperature = tempEvent.temperature;
     humidity = humidityEvent.relative_humidity;
+    sht4Ok = true;
+    sht4FailCount = 0;
+  } else {
+    // values stay frozen deliberately — the flag says so, and the
+    // heartbeat counter exposes how long the sensor has been dead
+    sht4Ok = false;
+    sht4FailCount++;
   }
 }
 
@@ -365,15 +387,16 @@ void sendSensorData() {
   doc["mq135_raw"] = mq135Raw;
   doc["mq137_raw"] = mq137Raw;
   doc["timestamp"] = millis();
+  doc["sensor_ok"] = sht4Ok;           // 1.0.4: frozen-value tell
+  doc["sht4_fail_count"] = sht4FailCount;
 
   char buffer[512];
   serializeJson(doc, buffer);
 
-  if (localMqttClient.connected()) {
-    localMqttClient.publish(LOCAL_SENSOR_TOPIC, buffer);
+  if (localMqttClient.connected() &&
+      localMqttClient.publish(LOCAL_SENSOR_TOPIC, buffer)) {
+    Serial.println("Sensor sent");
   }
-
-  Serial.println("Sensor sent");
 }
 
 // ======================================================
@@ -393,15 +416,16 @@ void sendHeartbeat() {
   doc["free_heap"] = ESP.getFreeHeap();
   doc["ip_address"] = WiFi.localIP();  // FIXED: no .toString()
   doc["local_mqtt"] = localMqttClient.connected();
+  doc["sensor_ok"] = sht4Ok;           // 1.0.4
+  doc["sht4_fail_count"] = sht4FailCount;
 
   char buffer[512];
   serializeJson(doc, buffer);
 
-  if (localMqttClient.connected()) {
-    localMqttClient.publish(LOCAL_HEARTBEAT_TOPIC, buffer);
+  if (localMqttClient.connected() &&
+      localMqttClient.publish(LOCAL_HEARTBEAT_TOPIC, buffer)) {
+    Serial.println("Heartbeat sent");
   }
-
-  Serial.println("Heartbeat sent");
 }
 
 // ======================================================
@@ -429,6 +453,11 @@ void setup() {
 
   localMqttClient.setCallback(localMqttCallback);
 
+  // 1.0.4: heartbeat is ~230-260B — PubSubClient default buffer is 256 and
+  // the publish then fails SILENTLY (return value was ignored). Set it
+  // explicitly; pattern from ev_sensor:516 / dual_sht40:659.
+  localMqttClient.setBufferSize(512);
+
   // keepalive 60s → broker timeout ~90s. Was 15s which caused LWT spam
   // when telemetry jitter delayed PINGREQ, marking ESP offline every ~22s.
   localMqttClient.setKeepAlive(60);
@@ -442,7 +471,12 @@ void setup() {
     .trigger_panic = true
   };
 
-  esp_task_wdt_init(&wdt_config);
+  // 1.0.4: Core 3.x already configured the WDT at boot — esp_task_wdt_init
+  // is a no-op there (timeout silently stayed at the default). Reconfigure
+  // is the documented way to change it (ev_sensor:527, checklist A5).
+  if (esp_task_wdt_reconfigure(&wdt_config) != ESP_OK) {
+    Serial.println("WDT reconfigure FAIL");
+  }
   esp_task_wdt_add(NULL);
 
   Serial.println("System Ready");
