@@ -1,7 +1,17 @@
 /**
  * =========================================================
- * CFarm Bat-8 Relay Firmware — v1.0.0
+ * CFarm Bat-8 Relay Firmware — v1.1.0
  * Date: 2026-12-08
+ *
+ * v1.1.0: per-channel ON-CAP WATCHDOG (self-protection without pairing
+ * knowledge — tarp channel pairs live in the server's bats table).
+ * Static relay state for tarp duty is OFF, so any channel stuck ON beyond
+ * RELAY_MAX_ON_MS is abnormal → forced OFF + /status (source
+ * "fw_watchdog") + /diagnostic (relay_watchdog_off). The constant is
+ * substituted per device by generate_child_firmware from the bound bats'
+ * timeout_seconds; 0 disables. "Two channels of one tarp ON together"
+ * (loss of the server interlock) is NOT detectable here by design — the
+ * server cross-checks heartbeat relay_states against the pairing.
  *
  * 8-channel relay controller, LOCAL-ONLY by design. Forked from
  * esp32_relay_8ch_hybrid v2.0.2, skeleton aligned with
@@ -79,7 +89,7 @@ const char* MQTT_PASS     = "cfarm_device_2026";
 // (pattern: esp32_dual_sht40 v1.0.4 / esp32_mother_sensor 1.0.4).
 const char* SERVER_URL    = "http://192.168.1.9:8002";
 
-const char* FIRMWARE_VERSION = "1.0.0";
+const char* FIRMWARE_VERSION = "1.1.0";
 const char* FIRMWARE_NAME    = "esp32_bat_relay_8ch";
 
 // ======================================================
@@ -94,6 +104,10 @@ const char* RELAY_NAMES[8] = {
 #define STATUS_LED 2
 
 bool relayStates[8] = {false, false, false, false, false, false, false, false};
+// v1.1.0: millis() at which each channel went ON (0 = not ON). Drives the
+// ON-cap watchdog — the only firmware-side protection, deliberately
+// pairing-agnostic (pair knowledge belongs to the server's bats table).
+unsigned long onSinceMs[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
 // ======================================================
 // TIMING
@@ -104,6 +118,18 @@ const unsigned long WIFI_RETRY_MS         = 10000;
 const unsigned long MQTT_RETRY_MS         = 5000;
 const unsigned long WDT_TIMEOUT_S         = 120;     // panic = reboot on hang
 const unsigned long OTA_TIMEOUT_MS        = 300000;  // 5 min download cap
+
+// v1.1.0 — per-channel ON-cap watchdog. A barn-tarp relay is only ever
+// ON while the motor travels; a static state is OFF. So "channel ON for
+// longer than the full stroke + margin" is ALWAYS abnormal, whatever the
+// channel pairing is (pairing lives in the server's bats table, NOT in
+// firmware — the watchdog needs no pairing knowledge). When a channel
+// crosses the cap: force OFF, echo /status (source fw_watchdog) and
+// /diagnostic relay_watchdog_off.
+// The server's generate_child_firmware substitutes this constant per
+// device: (max bats.timeout_seconds of bound bats + 60 s margin).
+// 0 disables the watchdog (device not driving tarps).
+const unsigned long RELAY_MAX_ON_MS = 300000;
 
 // ======================================================
 // OBJECTS
@@ -123,6 +149,12 @@ bool     statusPending = false;
 char     statusPayload[256];
 bool     ackPending = false;
 char     ackPayload[256];
+// v1.1.0: watchdog echoes get their OWN slots so a forced-OFF can never
+// clobber a command echo in flight (and vice versa).
+bool     wdStatusPending = false;
+char     wdStatusPayload[256];
+bool     diagPending = false;
+char     diagPayload[256];
 
 // OTA (push-only)
 bool otaPending = false;
@@ -133,6 +165,7 @@ char TOPIC_CMD[64];
 char TOPIC_HEARTBEAT[64];
 char TOPIC_STATUS[64];
 char TOPIC_ACK[64];
+char TOPIC_DIAG[64];
 char TOPIC_LWT[64];
 
 // ======================================================
@@ -151,6 +184,7 @@ void initRelays() {
 void setRelay(int index, bool state) {
     if (index < 0 || index >= 8) return;
     relayStates[index] = state;
+    onSinceMs[index] = state ? millis() : 0;   // v1.1.0 watchdog clock
     digitalWrite(RELAY_PINS[index], state ? LOW : HIGH);
 }
 
@@ -163,6 +197,7 @@ void buildTopics() {
     snprintf(TOPIC_HEARTBEAT, sizeof(TOPIC_HEARTBEAT), "cfarm/%s/heartbeat", DEVICE_CODE);
     snprintf(TOPIC_STATUS,    sizeof(TOPIC_STATUS),    "cfarm/%s/status",    DEVICE_CODE);
     snprintf(TOPIC_ACK,       sizeof(TOPIC_ACK),       "cfarm/%s/cmd_ack",   DEVICE_CODE);
+    snprintf(TOPIC_DIAG,      sizeof(TOPIC_DIAG),      "cfarm/%s/diagnostic", DEVICE_CODE);
     snprintf(TOPIC_LWT,       sizeof(TOPIC_LWT),       "cfarm/%s/lwt",       DEVICE_CODE);
 }
 
@@ -334,14 +369,30 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 // ======================================================
 
 void publishPendingEcho() {
-    if (!statusPending && !ackPending) return;
+    if (!statusPending && !ackPending && !wdStatusPending && !diagPending) return;
     if (!mqtt.connected()) {
         // Command was applied locally but the echo is lost — log loudly
         // so the operator can see why the UI row stays 'sent'.
         Serial.println("PUB FAIL echo: MQTT offline — status/ack dropped");
         statusPending = false;
         ackPending = false;
+        wdStatusPending = false;
+        diagPending = false;
         return;
+    }
+    // v1.1.0: watchdog echoes go out FIRST — a forced-OFF truth matters
+    // more than an older command echo.
+    if (wdStatusPending) {
+        wdStatusPending = false;
+        if (!mqtt.publish(TOPIC_STATUS, wdStatusPayload)) {
+            Serial.printf("PUB FAIL wd-status rc=%d\n", mqtt.state());
+        }
+    }
+    if (diagPending) {
+        diagPending = false;
+        if (!mqtt.publish(TOPIC_DIAG, diagPayload)) {
+            Serial.printf("PUB FAIL diagnostic rc=%d\n", mqtt.state());
+        }
     }
     if (statusPending) {
         statusPending = false;
@@ -385,6 +436,46 @@ void publishHeartbeat() {
         } else {
             Serial.println("PUB heartbeat");
         }
+    }
+}
+
+// ======================================================
+// ON-CAP WATCHDOG (v1.1.0 — pairing-agnostic self-protection)
+// ======================================================
+
+void checkRelayWatchdog() {
+    if (RELAY_MAX_ON_MS == 0) return;   // disabled by device config
+    unsigned long now = millis();
+    for (int i = 0; i < 8; i++) {
+        if (!relayStates[i] || onSinceMs[i] == 0) continue;
+        unsigned long onMs = now - onSinceMs[i];
+        if (onMs <= RELAY_MAX_ON_MS) continue;
+
+        Serial.printf("WATCHDOG: ch%d ON %lums > cap %lums -> forced OFF\n",
+                      i + 1, onMs, RELAY_MAX_ON_MS);
+        setRelay(i, false);   // clears onSinceMs[i] — capture onMs first
+
+        StaticJsonDocument<256> sdoc;
+        sdoc["channel"] = i + 1;
+        sdoc["state"]   = "off";
+        sdoc["source"]  = "fw_watchdog";
+        size_t n = serializeJson(sdoc, wdStatusPayload, sizeof(wdStatusPayload));
+        wdStatusPending = (n > 0 && n < sizeof(wdStatusPayload));
+
+        // Server already persists this as last_diagnostic_event on the
+        // device row (_store_diagnostic) — zero server change to surface
+        // the trip to the operator.
+        StaticJsonDocument<256> ddoc;
+        ddoc["device_code"] = DEVICE_CODE;
+        ddoc["device_type"] = DEVICE_TYPE;
+        ddoc["event_type"]  = "relay_watchdog_off";
+        ddoc["uptime_s"]    = now / 1000;
+        JsonObject det = ddoc.createNestedObject("details");
+        det["channel"]   = i + 1;
+        det["on_ms"]     = onMs;
+        det["cap_ms"]    = RELAY_MAX_ON_MS;
+        size_t m = serializeJson(ddoc, diagPayload, sizeof(diagPayload));
+        diagPending = (m > 0 && m < sizeof(diagPayload));
     }
 }
 
@@ -456,7 +547,7 @@ void setup() {
     digitalWrite(STATUS_LED, LOW);
 
     Serial.println();
-    Serial.println("=== CFarm Bat-8 Relay v1.0.0 (local-only) ===");
+    Serial.println("=== CFarm Bat-8 Relay v1.1.0 (local-only) ===");
     Serial.printf("Device: %s (type=%s)\n", DEVICE_CODE, DEVICE_TYPE);
 
     buildTopics();
@@ -510,6 +601,10 @@ void loop() {
 
     // Deferred command echoes (published OUTSIDE the MQTT callback).
     publishPendingEcho();
+
+    // v1.1.0: ON-cap watchdog — runs every loop tick (~1ms), so the cap
+    // overshoot is one loop iteration, not a timer-alignment window.
+    checkRelayWatchdog();
 
     // OTA — flash runs here, never inside the callback.
     if (otaPending) {

@@ -156,6 +156,24 @@ class FirmwareService:
             source_code
         )
 
+        # bat_relay_8ch only: ON-cap watchdog constant, derived from the
+        # bound bats' travel timeouts (max + 60 s margin). Pairing (which
+        # two channels drive one tarp) deliberately stays server-side —
+        # the watchdog only needs the time cap. No bats bound → keep the
+        # mother default (300 s).
+        if device_type_code == "bat_relay_8ch" and device.get("id"):
+            max_travel = await db.fetchval(
+                "SELECT MAX(timeout_seconds) FROM bats WHERE device_id = $1",
+                device["id"],
+            )
+            if max_travel:
+                cap_ms = (int(max_travel) + 60) * 1000
+                source_code = re.sub(
+                    r'const unsigned long RELAY_MAX_ON_MS\s*=\s*\d+',
+                    f'const unsigned long RELAY_MAX_ON_MS = {cap_ms}',
+                    source_code,
+                )
+
         # Substitute in buildTopics() function - the mqtt_topic
         source_code = re.sub(
             r'snprintf\(LOCAL_CMD_TOPIC,.*?"cfarm/%s/cmd", DEVICE_CODE\)',

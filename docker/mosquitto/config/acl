@@ -26,6 +26,8 @@ topic write cfarm/+/delta
 # acl_file commented out — this line is future-proofing only. Do NOT restart
 # the broker just for this (would drop every connected ESP32).
 topic write cfarm/+/cmd_ack
+# Bat-8 Relay v1.1.0 watchdog trips (also used by brooder v1.4.6+).
+topic write cfarm/+/diagnostic
 topic read cfarm/+/cmd
 topic read cfarm/+/ota
 # Brooder firmware v1.0.5 — 1 SHT40 + 2 DAC SSR controller

@@ -31,6 +31,8 @@ class MqttListener:
         # path while still refreshing the freshness timestamp frequently
         # enough to stay ahead of the 180s staleness sweep.
         self._last_heartbeat_bump: dict[str, float] = {}
+        # Debounce clock for the relay-pair both-ON correction (monotonic s).
+        self._last_pair_fix: dict[str, float] = {}
 
         # Outdoor EV-Sensor topics (cfarm/{code}). These must NOT reach
         # the `sensor_data` write path: EV devices have barn_id = NULL and
@@ -301,6 +303,60 @@ class MqttListener:
         )
         if updated and "UPDATE 0" not in str(updated):
             logger.debug(f"Relay ack: {device_topic} ch{channel}={state}")
+
+    async def _check_relay_pair_conflict(self, device_topic: str, payload: dict):
+        """Server-side counterpart of the firmware ON-cap watchdog (2026-12-08).
+
+        The firmware watchdog cannot detect "both channels of ONE tarp ON
+        simultaneously" — the pairing (bats.up/down_relay_channel) is free
+        and lives in this DB, not on the board. But the heartbeat carries
+        the device's REAL relay_states, so the server CAN check the
+        invariant and force both channels off.
+
+        Fires only when a tarp's up AND down channels are both on — that
+        is always a fault (lost interlock, out-of-order commands): it
+        brake-shorts the motor. Debounced per device (60 s) so a flapping
+        board can't spam the broker.
+        """
+        states = payload.get("relay_states")
+        if not isinstance(states, list) or len(states) < 2:
+            return
+        if not db.pool:
+            return
+        found = await self._get_device_id(device_topic)
+        if not found:
+            return
+        device_id = found[0]
+
+        # Debounce — one correction burst per device per minute.
+        now = time.monotonic()
+        last = self._last_pair_fix.get(device_topic, 0.0)
+        if now - last < 60:
+            return
+
+        bats = await db.fetch(
+            """SELECT id, name, up_relay_channel, down_relay_channel
+                 FROM bats
+                WHERE device_id = $1
+                  AND up_relay_channel IS NOT NULL
+                  AND down_relay_channel IS NOT NULL""",
+            device_id,
+        )
+        if not bats:
+            return
+
+        for bat in bats:
+            up, down = bat["up_relay_channel"], bat["down_relay_channel"]
+            if not (0 < up <= len(states) and 0 < down <= len(states)):
+                continue
+            if states[up - 1] and states[down - 1]:
+                self._last_pair_fix[device_topic] = now
+                logger.warning(
+                    f"RelayPairWatchdog: {device_topic} bat '{bat['name']}' "
+                    f"(id={bat['id']}) ch{up}+ch{down} BOTH ON — forcing off"
+                )
+                mqtt_client.send_relay_command(device_topic, up, "off")
+                mqtt_client.send_relay_command(device_topic, down, "off")
 
     async def _store_heartbeat(self, device_topic: str, payload: dict):
         """Store heartbeat data to database. Auto-creates device if not exists (MQTT auto-discovery)."""
@@ -596,7 +652,10 @@ class MqttListener:
                 else:
                     logger.error(f"Failed to auto-create device {device_topic}: {e}")
 
+        # v1.1.0 bat_relay_8ch: cross-check the device's real relay states
+        # against the server-owned tarp pairing (bats.up/down_relay_channel).
         logger.debug(f"Heartbeat: {device_topic} rssi={wifi_rssi} ip={ip_address}")
+        await self._check_relay_pair_conflict(device_topic, payload)
 
     async def _store_heartbeat_minimal(self, device_topic: str):
         """Presence-only heartbeat update for corrupted payloads.
