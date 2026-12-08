@@ -315,9 +315,17 @@ void handleCommand(JsonDocument& doc) {
     const char* url = doc["url"] | "";
 
     if (strlen(url) > 0) {
-      strncpy(otaUrl, url, sizeof(otaUrl));
+      // Server may send a relative download path; HTTPClient needs absolute.
+      // 1.0.4: prefix LOCAL_SERVER so the OTA chain works from the server's
+      // /api/firmware/ota/{id} endpoint (trigger_ota sends "/api/...").
+      if (url[0] == '/') {
+        snprintf(otaUrl, sizeof(otaUrl), "%s%s", LOCAL_SERVER, url);
+      } else {
+        strncpy(otaUrl, url, sizeof(otaUrl) - 1);
+        otaUrl[sizeof(otaUrl) - 1] = '\0';
+      }
+      Serial.printf("OTA queued: %s\n", otaUrl);
       otaPending = true;
-      Serial.println("OTA queued");
     }
   }
 }

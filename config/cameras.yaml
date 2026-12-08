@@ -36,6 +36,8 @@ cf_relay:
   snapshot_base_url: https://doihong.io.vn
 brooder:
   profiles_enabled: true
+firmware:
+  ota_base_url: http://192.168.1.9:8002
 cameras:
 - id: cam_001
   name: Camera c?ng

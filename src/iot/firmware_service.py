@@ -277,6 +277,40 @@ class FirmwareService:
             return filepath
         return None
 
+    def ota_base_url(self) -> str:
+        """LAN URL the ESP32s can actually fetch firmware from.
+
+        Explicit override wins over interface probing — this host is multi-homed
+        (eth0/eth4 + a Bluetooth COM stack), so a routing-table guess can pick a
+        NIC the barn VLAN cannot reach.
+        """
+        cfg = {}
+        try:
+            from src.services.storage.config_service import config_service
+            cfg = config_service.load_config() or {}
+        except Exception as e:
+            logger.warning("ota_base_url: config load failed (%s)", e)
+        firmware_cfg = cfg.get("firmware") or {}
+        port = (cfg.get("server") or {}).get("port", 8002)
+        override = (firmware_cfg.get("ota_base_url") or "").strip().rstrip("/")
+        if override:
+            return override
+        ip = self._guess_lan_ip()
+        return f"http://{ip}:{port}"
+
+    @staticmethod
+    def _guess_lan_ip() -> str:
+        """Source address the OS would use for an outbound route (no packets sent)."""
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+        finally:
+            s.close()
+
     async def trigger_ota(self, device_id: int) -> dict:
         """Send OTA update command to a device."""
         device = await db.fetchrow(
@@ -297,12 +331,20 @@ class FirmwareService:
         if not firmware:
             return {"ok": False, "message": f"No firmware available for {type_code}"}
 
-        # Send OTA command via MQTT
-        topic = f"{device['mqtt_topic']}/ota"
-        sent = mqtt_client.publish(topic, {
+        # Send OTA command via MQTT — fleet convention is {mqtt_topic}/cmd
+        # (every sketch subscribes cfarm/{code}/cmd — mother_sensor L208,
+        # dual_sht40; command_coordinator/device_service/dimmer_service all
+        # publish there too). The old "/ota" topic + relative URL meant OTA
+        # NEVER worked end-to-end — no listener, and HTTPClient rejects
+        # relative URLs. URL must be the LAN address the ESP32 can reach.
+        mqtt_topic = device["mqtt_topic"]
+        cmd_topic = (f"{mqtt_topic}/cmd"
+                     if not mqtt_topic.endswith("/cmd") else mqtt_topic)
+        base = self.ota_base_url()
+        sent = mqtt_client.publish(cmd_topic, {
             "action": "ota",
             "version": firmware["version"],
-            "url": f"/api/firmware/download/{firmware['id']}",
+            "url": f"{base}/api/firmware/download/{firmware['id']}",
             "checksum": firmware["checksum"],
             "size": firmware["file_size"],
         })

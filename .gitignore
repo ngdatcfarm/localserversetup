@@ -49,3 +49,7 @@ scripts/_*
 /auto-restart
 /.claude/scheduled_tasks.lock
 /cycle_temp_export.json
+
+# Arduino build artifacts
+build_fw/
+firmware/**/build/
