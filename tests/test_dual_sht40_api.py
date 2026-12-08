@@ -162,6 +162,29 @@ def test_listener_subscribes_to_sensor_wildcard():
     )
 
 
+def test_migration_131_registers_firmware_104():
+    """v1.0.4 binary must be in the OTA registry (build 08/12, 1.087.456 B)."""
+    sql = (
+        Path(__file__).resolve().parents[1]
+        / "scripts" / "131_dual_sht40_104.sql"
+    ).read_text(encoding="utf-8")
+    assert "'dual_sht40', '1.0.4'" in sql
+    assert "ab041aaf3bace70bbb2859640eef85602f72622201bb12766901489258482ce5" in sql
+
+
+def test_listener_subscribes_to_delta():
+    """v1.0.4 (2026-12-08): dual_sht40's /delta stream (20s cadence) had NO
+    subscriber — verified 0 rows ever stored. start() must subscribe."""
+    src = (
+        Path(__file__).resolve().parents[1] / "src" / "iot" / "mqtt_listener.py"
+    )
+    content = src.read_text(encoding="utf-8")
+    assert '"cfarm/+/delta"' in content, (
+        "mqtt_listener.py must subscribe to cfarm/+/delta — firmware-derived T_A−T_B"
+    )
+    assert "_store_delta" in content
+
+
 def test_listener_insert_handles_sub_sensor():
     """_insert_sensor_reading must dual-write to sensor_data AND sensor_latest."""
     src = (
@@ -590,7 +613,7 @@ def _firmware() -> str:
 
 def test_firmware_version_constant():
     fw = _firmware()
-    assert 'const char* FIRMWARE_VERSION = "1.0.0"' in fw
+    assert 'const char* FIRMWARE_VERSION = "1.0.4"' in fw
 
 
 def test_firmware_device_type_constant():
@@ -668,15 +691,18 @@ def test_firmware_delta_topic_for_brooder():
 
 
 def test_firmware_i2c_bus_recovery():
-    """recoverI2C() must toggle SDA/SCL with 9 clock cycles to break stuck slaves.
+    """Bus recovery must toggle SDA/SCL with 9 clock cycles to break stuck
+    slaves — per bus (Wire + Wire1 are physically separate; retail SHT40-AD1B
+    probes are all at 0x44 with no ADR pin).
 
-    Updated 2026-09-19: firmware now uses 2 separate I²C buses (Wire + Wire1)
-    because retail SHT40-AD1B probes are all at 0x44 with no ADR pin. The
-    recovery must touch BOTH buses (a stuck slave on bus 2 won't fix itself
-    when we toggle bus 1's pins).
+    Updated 2026-12-08 (v1.0.4): recovery is EDGE-TRIGGERED (recoverPending
+    flag in readSubSensor) and cooldown-gated in recoverPendingBuses(). The
+    old loop-level `total_fails % 5` condition was level-triggered on a
+    possibly frozen counter — it thrashed end()/begin() every ~1ms tick when
+    the count sat on a multiple of 5, and never ran otherwise.
     """
     fw = _firmware()
-    assert "recoverI2C" in fw
+    assert "recoverPendingBuses" in fw
     # 9 clock cycles is the I²C-spec recovery procedure
     assert "for (int i = 0; i < 9; i++)" in fw or "i < 9;" in fw
     # Both buses must be reinitialised after recovery
@@ -686,9 +712,39 @@ def test_firmware_i2c_bus_recovery():
     assert "Wire1.begin(I2C_SDA_2, I2C_SCL_2" in fw, (
         "BUS 2 not reinitialised after recovery — second probe unreachable after fault"
     )
-    # recoverBus() must be called for both buses from recoverI2C()
-    assert "recoverBus(&Wire" in fw
-    assert "recoverBus(&Wire1" in fw
+    # recoverBus() must be callable per bus
+    assert "recoverBus(&Wire," in fw or "recoverBus(s.bus" in fw
+    assert "recoverBus(&Wire1," in fw or "recoverBus(s.bus" in fw
+    # THE THRASH REGRESSION GUARD: no level-triggered modulo condition in
+    # executable code (changelog comments may mention the old pattern).
+    code = [ln for ln in fw.splitlines()
+            if "total_fails % 5" in ln
+            and not ln.strip().startswith(("//", "*"))]
+    assert not code, (
+        "v1.0.4 removed the %5 thrash — recovery must stay edge-triggered"
+    )
+
+
+def test_firmware_recovery_edge_trigger_and_cooldown():
+    """v1.0.4: recovery flag set only on the fail EDGE (3, then every +10),
+    executed at most once per RECOVERY_COOLDOWN_MS."""
+    fw = _firmware()
+    assert "recoverPending" in fw
+    assert "RECOVERY_COOLDOWN_MS" in fw
+    assert "s.recoverPending = true" in fw
+    # edge conditions, not a level
+    assert "consecutive_fails == MAX_DEGRADED_FAILS" in fw
+    assert "consecutive_fails % 10 == 0" in fw
+
+
+def test_firmware_bad_sensor_redetect_cycle():
+    """v1.0.4: publishSensor skips BAD reads → counters froze forever, so a
+    temporary fault was permanent without a power cycle. BAD subs now get a
+    re-detect attempt every BAD_RETRY_MS."""
+    fw = _firmware()
+    assert "retryBadSub" in fw
+    assert "BAD_RETRY_MS" in fw
+    assert "quality == BAD" in fw
 
 
 def test_firmware_sht40_heater_cycle():
@@ -755,12 +811,38 @@ def test_firmware_sub_sensor_struct():
 
 
 def test_firmware_watchdog_120s():
-    """120s hardware watchdog — panic = reboot on hang."""
+    """120s hardware watchdog — panic = reboot on hang.
+
+    v1.0.4: esp_task_wdt_init is a NO-OP on Arduino Core 3.x (the WDT is
+    already configured at boot) — must use esp_task_wdt_reconfigure, the
+    documented way (checklist A5, pattern ev_sensor:527).
+    """
     fw = _firmware()
-    assert "esp_task_wdt_init" in fw
+    assert "esp_task_wdt_reconfigure" in fw
     assert "WDT_TIMEOUT_S" in fw
     # WDT must be reset every loop iteration
     assert fw.count("esp_task_wdt_reset()") >= 2
+
+
+def test_firmware_buffer_headroom_v104():
+    """v1.0.4: setBufferSize + heartbeat doc/buf 512 → 1024 — payload at
+    the exact buffer size fails SILENTLY (checklist B1, the v1.4.7
+    garbage-heartbeat class). Publish returns are checked too."""
+    fw = _firmware()
+    assert "setBufferSize(1024)" in fw
+    assert "StaticJsonDocument<1024>" in fw
+    assert "char buf[1024]" in fw
+    # every publisher now checks the return value
+    assert fw.count("!mqtt.publish(") >= 3
+
+
+def test_firmware_ota_relative_url_v104():
+    """v1.0.4: server trigger_ota sends '/api/firmware/download/{id}' —
+    HTTPClient rejects relative URLs → must prefix SERVER_URL."""
+    fw = _firmware()
+    assert 'const char* SERVER_URL' in fw
+    assert 'url[0] == ' in fw
+    assert "%s%s\", SERVER_URL, url" in fw
 
 
 def test_firmware_local_first_no_cloud_default():

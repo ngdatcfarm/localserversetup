@@ -53,6 +53,10 @@ class MqttListener:
         mqtt_client.subscribe("cfarm/+/data", self._handle_sensor_data)
         mqtt_client.subscribe("cfarm/+/sensor", self._handle_sensor_data)
         mqtt_client.subscribe("cfarm/+/sensor/+", self._handle_sensor_data)  # sub-sensor variants (a/b)
+        # dual_sht40 derives T_A−T_B every 20s on cfarm/{code}/delta — the
+        # topic had NO subscriber until 2026-12-08, so the whole stream was
+        # silently dropped (verified: 0 rows ever stored).
+        mqtt_client.subscribe("cfarm/+/delta", self._handle_delta)
         # LWT — broker auto-publishes on cfarm/{code}/lwt when the device's
         # MQTT session ends (WiFi drop, power loss, watchdog reset). Gives
         # a sub-second offline signal so the UI doesn't have to wait for
@@ -95,6 +99,8 @@ class MqttListener:
                     await self._store_diagnostic(device_topic, payload)
                 elif handler_name == "_store_heartbeat_minimal":
                     await self._store_heartbeat_minimal(device_topic)
+                elif handler_name == "_store_delta":
+                    await self._store_delta(device_topic, payload)
             except Exception as e:
                 logger.error(f"MqttListener: Error processing queue: {e}")
 
@@ -186,6 +192,39 @@ class MqttListener:
                 logger.warning(f"MqttListener: Invalid LWT payload from {topic}: {payload!r}")
                 return
         self._queue_work("_store_lwt", device_topic, payload)
+
+    def _handle_delta(self, topic: str, payload):
+        """Dual-SHT40 derived stratification delta (T_A − T_B, H_A − H_B)."""
+        if not isinstance(payload, dict):
+            return
+        device_topic = self._extract_device_topic(topic)
+        self._queue_work("_store_delta", device_topic, payload)
+
+    async def _store_delta(self, device_topic: str, payload: dict):
+        """Store the /delta stream as time series (sensor_type temp_delta /
+        hum_delta) — stratification + heater-cycle signal for brooder zones.
+        sub_sensor 'a' is a placeholder: a delta is a PAIR property, and
+        sensor_data has no sub_sensor column (migration 072 design)."""
+        if not db.pool:
+            return
+        found = await self._get_device_id(device_topic)
+        if not found:
+            return
+        device_id, _type_code = found
+        now = datetime.now(timezone.utc)
+        barn_id = await db.fetchval(
+            "SELECT barn_id FROM devices WHERE id = $1", device_id
+        )
+        for key, stype, unit in (
+            ("temp_delta_c", "temp_delta", "°C"),
+            ("hum_delta_pct", "hum_delta", "%"),
+        ):
+            value = payload.get(key)
+            if isinstance(value, (int, float)):
+                await self._insert_sensor_reading(
+                    now, device_id, stype, value, unit,
+                    barn_id, payload.get("cycle_id"), "a",
+                )
 
     async def _store_heartbeat(self, device_topic: str, payload: dict):
         """Store heartbeat data to database. Auto-creates device if not exists (MQTT auto-discovery)."""

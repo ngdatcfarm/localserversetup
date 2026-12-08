@@ -1,6 +1,6 @@
 /**
  * =========================================================
- * CFarm ESP32 Dual-SHT40 Sensor Firmware — Mother Code v1.0.0
+ * CFarm ESP32 Dual-SHT40 Sensor Firmware — v1.0.4
  * Date: 2026-09-19  (refactored: 2-bus I²C for retail SHT40-AD1B probes)
  *
  * One ESP32 + two SHT40 sensors on TWO SEPARATE hardware I²C buses.
@@ -48,7 +48,7 @@
  *   cfarm/{code}/sensor/b       raw T/H from SHT40-B (bus 2, 0x44)
  *   cfarm/{code}/delta          derived T_A − T_B, H_A − H_B
  *   cfarm/{code}/meta           placement + bus address (retained)
- *   cfarm/{code}/heartbeat      parent-scoped, every 60s
+ *   cfarm/{code}/heartbeat      parent-scoped, every 30s (v1.0.3+)
  *   cfarm/{code}/cmd            subscribe: ping / ota
  *
  * ── Two purposes ───────────────────────────────────────────
@@ -61,7 +61,14 @@
  *     - 0–2 consecutive fails → publish with quality="GOOD" (one-off glitch)
  *     - 3–9 consecutive fails → publish with quality="DEGRADED"
  *     - 10+ consecutive fails → quality="BAD", stop publishing (still heartbeat)
- *     - 5+ total fails in window → I²C bus recovery per bus (toggle SDA/SCL)
+ *     - v1.0.4: bus recovery is EDGE-TRIGGERED per bus (consecutive_fails
+ *       hits 3, then every +10) with a 60s cooldown — the old loop-level
+ *       `total_fails % 5` condition re-fired recovery EVERY ~1ms tick once
+ *       a (frozen) count sat on a multiple of 5, thrashing the bus, and
+ *       never fired at all for counts stuck off-multiple.
+ *     - v1.0.4: BAD sub-sensors get a re-detect attempt every 5 min
+ *       (publishSensor skips BAD reads → the fail counter froze forever
+ *       and a temporary fault became permanent without a power cycle).
  *
  * ── Reliability features ────────────────────────────────────
  *   - SHT40 internal heater 30s every 30min (kicks condensation)
@@ -112,6 +119,11 @@ const int   MQTT_PORT     = 1884;
 const char* MQTT_USER     = "cfarm_device";
 const char* MQTT_PASS     = "cfarm_device_2026";
 
+// v1.0.4: HTTP base for relative OTA URLs — server's trigger_ota sends
+// "/api/firmware/download/{id}" and HTTPClient rejects relative URLs
+// (pattern: esp32_mother_sensor 1.0.4).
+const char* SERVER_URL    = "http://192.168.1.9:8002";
+
 // Cloud MQTT (optional — only if USE_CLOUD_MQTT = 1)
 #define USE_CLOUD_MQTT 0
 #if USE_CLOUD_MQTT
@@ -130,7 +142,23 @@ const char* CLOUD_MQTT_PASS   = "Abc@@123";
 //         a single dropped MQTT packet at keepalive=60 (broker timeout
 //         90s) fires LWT on an alive device. With 30s heartbeat, broker
 //         always sees traffic within 30s, well within the 135s budget.
-const char* FIRMWARE_VERSION = "1.0.3";
+// v1.0.4 (2026-12-08):
+//   - FIX bus-recovery thrash: loop-level `total_fails % 5` re-fired
+//     recoverI2C() on every ~1ms tick once a frozen count sat on a
+//     multiple of 5 (end()/pin-toggle/begin() storm), and NEVER fired
+//     when the count sat off-multiple. Now edge-triggered per sub-sensor
+//     (recoverPending flag) + 60s cooldown, per bus.
+//   - FIX BAD-sensor freeze: publishSensor returns early for BAD →
+//     reads stop → counters frozen forever. Periodic re-detect (5 min)
+//     with bus recovery gives temporary faults a way back.
+//   - WDT: esp_task_wdt_init is a no-op on Core 3.x (already configured
+//     at boot) → esp_task_wdt_reconfigure (checklist A5, ev_sensor:527).
+//   - Buffer headroom: setBufferSize 512→1024, heartbeat doc/buf 512→
+//     1024 (payload + JSON allocator overhead was at the limit —
+//     silent-truncation class, new_device_checklist).
+//   - publish() return values checked + logged in all publishers.
+//   - OTA: accept relative download URL (prefix SERVER_URL).
+const char* FIRMWARE_VERSION = "1.0.4";
 const char* FIRMWARE_NAME    = "esp32_dual_sht40";
 
 // ======================================================
@@ -161,9 +189,12 @@ const unsigned long SHT40_HEATER_DURATION = 30000;   // 30s on-time
 const unsigned long WIFI_RETRY_MS         = 10000;
 const unsigned long MQTT_RETRY_MS         = 5000;
 const unsigned long WDT_TIMEOUT_S         = 120;     // 2min watchdog
+// v1.0.4: recovery is edge-triggered + cooldown-gated (thrash fix).
+const unsigned long RECOVERY_COOLDOWN_MS  = 60000;   // min gap between bus recoveries
+const unsigned long BAD_RETRY_MS          = 300000;  // re-detect attempt for BAD subs
 
 // Quality thresholds
-const uint8_t MAX_DEGRADED_FAILS = 3;        // 3 consecutive → DEGRADED
+const uint8_t MAX_DEGRADED_FAILS = 3;        // 3 consecutive → DEGRADED (+ edge recovery)
 const uint8_t MAX_BAD_FAILS      = 10;       // 10 consecutive → BAD
 
 // ======================================================
@@ -215,15 +246,19 @@ struct SubSensor {
     Quality quality;
     float last_temp;
     float last_humidity;
+    // v1.0.4: set once on the fail EDGE in readSubSensor, consumed (and
+    // cleared) by the cooldown-gated recovery in loop. Replaces the old
+    // level-triggered `total_fails % 5` check that thrashed the bus.
+    bool recoverPending;
 };
 
 // SHT40-A → BUS 1 (Wire, GPIO 21/22) — chick-level reference
 SubSensor sensorA = {
-    &Wire, &sht4a, SHT40_ADDR_PRIMARY,   "a", "floor",   false, 0, 0, 0, GOOD, 0, 0
+    &Wire, &sht4a, SHT40_ADDR_PRIMARY,   "a", "floor",   false, 0, 0, 0, GOOD, 0, 0, false
 };
 // SHT40-B → BUS 2 (Wire1, GPIO 18/19) — second probe (ceiling/zone-B/...)
 SubSensor sensorB = {
-    &Wire1, &sht4b, SHT40_ADDR_SECONDARY, "b", "ceiling", false, 0, 0, 0, GOOD, 0, 0
+    &Wire1, &sht4b, SHT40_ADDR_SECONDARY, "b", "ceiling", false, 0, 0, 0, GOOD, 0, 0, false
 };
 
 unsigned long lastSensorMs     = 0;
@@ -233,6 +268,8 @@ unsigned long lastHeaterMs     = 0;
 unsigned long lastDeltaMs      = 0;
 unsigned long lastWifiRetryMs  = 0;
 unsigned long lastMqttRetryMs  = 0;
+unsigned long lastRecoveryMs   = 0;   // v1.0.4: bus-recovery cooldown clock
+unsigned long lastBadRetryMs   = 0;   // v1.0.4: BAD re-detect clock
 
 // OTA
 bool otaPending = false;
@@ -296,6 +333,13 @@ bool readSubSensor(SubSensor& s, float& temp, float& humidity) {
     if (!s.sht->getEvent(&humEvent, &tempEvent)) {
         s.consecutive_fails++;
         s.total_fails++;
+        // v1.0.4 EDGE trigger: flag recovery when the streak first hits
+        // DEGRADED and every 10 fails after — loop() executes it once
+        // (cooldown-gated), never every tick like the old %5 check.
+        if (s.consecutive_fails == MAX_DEGRADED_FAILS ||
+            s.consecutive_fails % 10 == 0) {
+            s.recoverPending = true;
+        }
         if (s.consecutive_fails >= MAX_BAD_FAILS) {
             Serial.printf("WARN: sub_sensor=%s marked BAD after %u consecutive fails\n",
                           s.sub, s.consecutive_fails);
@@ -430,9 +474,16 @@ void handleCommand(JsonDocument& doc) {
     if (strcmp(action, "ota") == 0) {
         const char* url = doc["url"] | "";
         if (strlen(url) > 0) {
-            strncpy(otaUrl, url, sizeof(otaUrl));
+            // v1.0.4: server's trigger_ota sends a relative download path;
+            // HTTPClient needs absolute → prefix SERVER_URL (mother_sensor 1.0.4).
+            if (url[0] == '/') {
+                snprintf(otaUrl, sizeof(otaUrl), "%s%s", SERVER_URL, url);
+            } else {
+                strncpy(otaUrl, url, sizeof(otaUrl) - 1);
+                otaUrl[sizeof(otaUrl) - 1] = '\0';
+            }
             otaPending = true;
-            Serial.println("CMD: OTA queued");
+            Serial.printf("CMD: OTA queued: %s\n", otaUrl);
         }
     }
 }
@@ -468,15 +519,20 @@ void publishSensor(SubSensor& s, const char* topic) {
     char buf[256];
     serializeJson(doc, buf);
 
-    if (mqtt.connected()) {
-        mqtt.publish(topic, buf);
+    // v1.0.4: publish return checked — silent failure was the whole
+    // truncation class documented in new_device_checklist.
+    if (mqtt.connected() && !mqtt.publish(topic, buf)) {
+        Serial.printf("PUB FAIL sensor/%s rc=%d\n", s.sub, mqtt.state());
+    } else {
+        Serial.printf("PUB sensor/%s T=%.2f H=%.2f q=%s\n",
+                      s.sub, t, h, qualityToString(s.quality));
     }
-    Serial.printf("PUB sensor/%s T=%.2f H=%.2f q=%s\n",
-                  s.sub, t, h, qualityToString(s.quality));
 }
 
 void publishHeartbeat() {
-    StaticJsonDocument<512> doc;
+    // v1.0.4: 512→1024 — payload + allocator overhead sat at the 512
+    // limit (same silent-truncation class as v1.4.7 garbage heartbeats).
+    StaticJsonDocument<1024> doc;
     doc["device_code"]      = DEVICE_CODE;
     doc["firmware_version"] = FIRMWARE_VERSION;
     doc["firmware_name"]    = FIRMWARE_NAME;
@@ -500,10 +556,22 @@ void publishHeartbeat() {
     totals["a"] = sensorA.total_fails;
     totals["b"] = sensorB.total_fails;
 
-    char buf[512];
-    serializeJson(doc, buf);
-    if (mqtt.connected()) mqtt.publish(TOPIC_HEARTBEAT, buf);
-    Serial.println("PUB heartbeat");
+    char buf[1024];
+    size_t n = serializeJson(doc, buf, sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) {
+        // v1.0.4: overflow gate — serializeJson truncates silently.
+        // (Do NOT pass `n` to publish(): publish(topic, char*, size_t)
+        // binds to the `retained` overload — new_device_checklist.)
+        Serial.printf("HEARTBEAT SERIALIZATION FAIL n=%u\n", (unsigned)n);
+        return;
+    }
+    if (mqtt.connected()) {
+        if (!mqtt.publish(TOPIC_HEARTBEAT, buf)) {   // v1.0.4: return checked
+            Serial.printf("PUB FAIL heartbeat rc=%d\n", mqtt.state());
+        } else {
+            Serial.println("PUB heartbeat");
+        }
+    }
 }
 
 void publishMeta() {
@@ -529,8 +597,13 @@ void publishMeta() {
 
     char buf[512];
     serializeJson(doc, buf);
-    if (mqtt.connected()) mqtt.publish(TOPIC_META, buf, true);  // retained
-    Serial.println("PUB meta (retained)");
+    if (mqtt.connected()) {
+        if (!mqtt.publish(TOPIC_META, buf, true)) {  // retained; v1.0.4 return checked
+            Serial.printf("PUB FAIL meta rc=%d\n", mqtt.state());
+        } else {
+            Serial.println("PUB meta (retained)");
+        }
+    }
 }
 
 void publishDelta() {
@@ -552,10 +625,15 @@ void publishDelta() {
 
     char buf[256];
     serializeJson(doc, buf);
-    if (mqtt.connected()) mqtt.publish(TOPIC_DELTA, buf);
-    Serial.printf("PUB delta T_A-T_B=%.2f H_A-H_B=%.2f\n",
-                  doc["temp_delta_c"].as<float>(),
-                  doc["hum_delta_pct"].as<float>());
+    if (mqtt.connected()) {
+        if (!mqtt.publish(TOPIC_DELTA, buf)) {  // v1.0.4: return checked
+            Serial.printf("PUB FAIL delta rc=%d\n", mqtt.state());
+        } else {
+            Serial.printf("PUB delta T_A-T_B=%.2f H_A-H_B=%.2f\n",
+                          doc["temp_delta_c"].as<float>(),
+                          doc["hum_delta_pct"].as<float>());
+        }
+    }
 }
 
 // ======================================================
@@ -581,11 +659,37 @@ void recoverBus(TwoWire* bus, int sda_pin, int scl_pin, const char* name) {
     Serial.printf("I2C %s: bus recovered\n", name);
 }
 
-void recoverI2C() {
-    // Recover both buses — called when both sensors have high fail counts.
-    // The fix for one bus won't necessarily fix the other.
-    recoverBus(&Wire,  I2C_SDA_1, I2C_SCL_1, "BUS1");
-    recoverBus(&Wire1, I2C_SDA_2, I2C_SCL_2, "BUS2");
+void recoverPendingBuses() {
+    // v1.0.4: executes the flags raised at the fail EDGE in readSubSensor.
+    // One recovery per flag, cooldown-gated — the old loop condition
+    // (`total_fails % 5 == 0`, level-triggered on a possibly FROZEN
+    // counter) either thrashed end()/begin() every tick or never ran.
+    unsigned long now = millis();
+    if (now - lastRecoveryMs < RECOVERY_COOLDOWN_MS) return;
+    if (!sensorA.recoverPending && !sensorB.recoverPending) return;
+    lastRecoveryMs = now;
+    if (sensorA.recoverPending) {
+        sensorA.recoverPending = false;
+        recoverBus(&Wire, I2C_SDA_1, I2C_SCL_1, "BUS1/A");
+    }
+    if (sensorB.recoverPending) {
+        sensorB.recoverPending = false;
+        recoverBus(&Wire1, I2C_SDA_2, I2C_SCL_2, "BUS2/B");
+    }
+}
+
+void retryBadSub(SubSensor& s, const char* kind) {
+    // v1.0.4: publishSensor skips BAD reads entirely → counters froze →
+    // a temporary fault was permanent without a power cycle. Every
+    // BAD_RETRY_MS: pulse the bus and re-run boot detection.
+    int sda = (s.bus == &Wire) ? I2C_SDA_1 : I2C_SDA_2;
+    int scl = (s.bus == &Wire) ? I2C_SCL_1 : I2C_SCL_2;
+    Serial.printf("RETRY: sub %s BAD — bus recovery + re-detect\n", kind);
+    recoverBus(s.bus, sda, scl, kind);
+    if (initSubSensor(s, kind)) {
+        s.consecutive_fails = 0;
+        s.recoverPending = false;
+    }
 }
 
 // ======================================================
@@ -618,7 +722,7 @@ void setup() {
     digitalWrite(STATUS_LED, LOW);
 
     Serial.println();
-    Serial.println("=== CFarm Dual-SHT40 Mother v1.0.0 ===");
+    Serial.println("=== CFarm Dual-SHT40 v1.0.4 ===");
     Serial.printf("Device: %s (type=%s)\n", DEVICE_CODE, DEVICE_TYPE);
 
     buildTopics();
@@ -656,7 +760,9 @@ void setup() {
     // broker false-positives during the new larger window.
     mqtt.setKeepAlive(90);
     mqtt.setSocketTimeout(3);
-    mqtt.setBufferSize(512);
+    // v1.0.4: 512→1024 — heartbeat payload + overhead approached the
+    // old limit; over-size publishes fail SILENTLY (checklist B1).
+    mqtt.setBufferSize(1024);
 
     #if USE_CLOUD_MQTT
     mqttCloud.setServer(CLOUD_MQTT_SERVER, CLOUD_MQTT_PORT);
@@ -669,7 +775,12 @@ void setup() {
         .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
         .trigger_panic = true
     };
-    esp_task_wdt_init(&wdt_config);
+    // v1.0.4: Core 3.x already configured the WDT at boot —
+    // esp_task_wdt_init is a NO-OP there (timeout silently stayed at the
+    // default). Reconfigure is the documented way (ev_sensor:527, A5).
+    if (esp_task_wdt_reconfigure(&wdt_config) != ESP_OK) {
+        Serial.println("WDT reconfigure FAIL");
+    }
     esp_task_wdt_add(NULL);
 
     Serial.println("Setup complete. Entering loop.\n");
@@ -730,10 +841,16 @@ void loop() {
         runHeaterCycle();
     }
 
-    // Bus recovery — if both sensors hit high fail count, recover bus
-    if (sensorA.total_fails > 0 && sensorB.total_fails > 0
-        && (sensorA.total_fails % 5 == 0 || sensorB.total_fails % 5 == 0)) {
-        recoverI2C();
+    // Bus recovery (v1.0.4) — edge-flagged per sub-sensor, cooldown-gated
+    recoverPendingBuses();
+
+    // BAD re-detect (v1.0.4) — a BAD sub publishes nothing, so without
+    // this the fail counters freeze and recovery can never trigger again
+    if ((sensorA.quality == BAD || sensorB.quality == BAD)
+        && now - lastBadRetryMs >= BAD_RETRY_MS) {
+        lastBadRetryMs = now;
+        if (sensorA.quality == BAD) retryBadSub(sensorA, "A");
+        if (sensorB.quality == BAD) retryBadSub(sensorB, "B");
     }
 
     delay(1);
