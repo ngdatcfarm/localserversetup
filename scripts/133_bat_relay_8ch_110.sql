@@ -21,14 +21,15 @@ BEGIN;
 INSERT INTO firmwares (device_type_code, version, filename, file_size, checksum,
                        changelog, is_latest)
 VALUES ('bat_relay_8ch', '1.1.0', 'bat_relay_8ch_1.1.0_esp32_bat_relay_8ch.ino.bin',
-        1059264,
-        '168411cb25896222bb42b165eef4707c1d5d24c1815ec8e35a9aa54eb2075688',
+        1059520,
+        'a528c0ceb0d259d4b7604217af4a85aefb523c842b1557a08c5327adaa8a30c0',
         'v1.1.0: ON-cap watchdog per kênh (RELAY_MAX_ON_MS generate-able — '
         || 'substitute theo MAX bats.timeout_seconds + 60s margin; 0 = tắt '
         || 'watchdog). Trip → forced OFF + /status source fw_watchdog + '
         || '/diagnostic relay_watchdog_off. Pairing KHÔNG ở firmware (cấu '
         || 'hình cặp kênh là tự do trong bảng bats) — both-ON do server '
-        || 'quét từ heartbeat relay_states.',
+        || 'quét từ heartbeat relay_states. Review fix: flushWatchdogEcho — '
+        || '2 kênh cùng trip 1 tick không đè echo của nhau (bin rebuild).',
         TRUE)
 ON CONFLICT (device_type_code, version) DO UPDATE SET
     filename = EXCLUDED.filename,

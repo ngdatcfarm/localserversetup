@@ -140,6 +140,10 @@ def test_firmware_watchdog_v110():
     assert "unsigned long onSinceMs[8]" in src
     assert "checkRelayWatchdog" in src
     assert "onSinceMs[index] = state ? millis() : 0" in src       # setRelay hook
+    # Single-slot echoes: a second trip in the same tick must flush the
+    # first before overwriting (else one forced-OFF never reaches /status)
+    assert "flushWatchdogEcho" in src
+    assert "flushWatchdogEcho();  // emit the PREVIOUS trip" in src
     # Trip echoes: status source + diagnostic event (server persists the
     # latter as last_diagnostic_event with zero server change)
     assert '"fw_watchdog"' in src

@@ -443,6 +443,34 @@ void publishHeartbeat() {
 // ON-CAP WATCHDOG (v1.1.0 — pairing-agnostic self-protection)
 // ======================================================
 
+// The watchdog echoes use single slots. Two channels of one stuck pair
+// cross the cap on the SAME loop tick (they went ON within a few ms of
+// each other), so the next trip must not overwrite an un-flushed echo —
+// the skipped /status would leave the UI showing a channel ON that is
+// physically OFF. Called from loop() context only (never the MQTT
+// callback), so a direct publish here is safe.
+void flushWatchdogEcho() {
+    if (!wdStatusPending && !diagPending) return;
+    if (mqtt.connected()) {
+        if (wdStatusPending) {
+            wdStatusPending = false;
+            if (!mqtt.publish(TOPIC_STATUS, wdStatusPayload)) {
+                Serial.printf("PUB FAIL wd-status rc=%d\n", mqtt.state());
+            }
+        }
+        if (diagPending) {
+            diagPending = false;
+            if (!mqtt.publish(TOPIC_DIAG, diagPayload)) {
+                Serial.printf("PUB FAIL diagnostic rc=%d\n", mqtt.state());
+            }
+        }
+    } else {
+        wdStatusPending = false;
+        diagPending = false;
+        Serial.println("PUB FAIL watchdog echo: MQTT offline — dropped");
+    }
+}
+
 void checkRelayWatchdog() {
     if (RELAY_MAX_ON_MS == 0) return;   // disabled by device config
     unsigned long now = millis();
@@ -454,6 +482,7 @@ void checkRelayWatchdog() {
         Serial.printf("WATCHDOG: ch%d ON %lums > cap %lums -> forced OFF\n",
                       i + 1, onMs, RELAY_MAX_ON_MS);
         setRelay(i, false);   // clears onSinceMs[i] — capture onMs first
+        flushWatchdogEcho();  // emit the PREVIOUS trip before reusing slots
 
         StaticJsonDocument<256> sdoc;
         sdoc["channel"] = i + 1;
