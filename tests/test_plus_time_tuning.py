@@ -399,22 +399,25 @@ def test_brooder_detail_setup_returns_tuning_handlers():
 
 
 def test_brooder_detail_calls_load_tuning_in_fetch_all():
-    """loadPlusTimeTuning() must be called from fetchAll so the card mounts
-    with the current server-side values."""
+    """loadPlusTimeTuning() must be reachable from the page so the tuning
+    inputs mount with current server-side values (S5: lazy via
+    onAdvTuningToggle when the <details> opens, not per-mount)."""
     p = Path(__file__).resolve().parents[1] / "static" / "js" / "pages" / "brooder-detail.js"
     content = p.read_text(encoding="utf-8")
     assert "loadPlusTimeTuning()" in content
 
 
 def test_brooder_detail_template_has_tuning_card():
-    """Template must render the PLUS TIME Tuning card with the weight inputs,
-    a Save button and a saved-at indicator. There is no separate
-    "Áp dụng ngay" button: the server hot-reloads tuning on every
-    compute, and the force-recreate path it used is gone with the toggle."""
+    """S5 (2026-12-07): the standalone PLUS TIME Tuning *card* became a
+    lazy <details> ("Tham số nâng cao") inside the consolidated controller
+    card — weight inputs, Save button and saved-at indicator must still be
+    there. There is no separate "Áp dụng ngay" button: the server
+    hot-reloads tuning on every compute."""
     p = Path(__file__).resolve().parents[1] / "static" / "js" / "pages" / "brooder-detail.js"
     content = p.read_text(encoding="utf-8")
-    # Card title
-    assert "PLUS TIME Tuning" in content
+    # Section title (now lowercase, inside <details>) + lazy-fetch hook
+    assert "PLUS TIME tuning" in content
+    assert '@toggle="onAdvTuningToggle"' in content
     # Loop over fields
     assert 'v-for="f in PLUS_TIME_FIELDS"' in content
     # Number input bound to plusTimeTuning[f.key]

@@ -278,6 +278,15 @@ async def startup_event():
     except Exception as e:
         logger.error("MANIFEST tuning load failed (using module defaults): %s", e)
 
+    # 1d. Load THERMAL tuning weights from DB (singleton, migration 126).
+    #     Same ordering constraint — the first compute_power_thermal call
+    #     must see the operator's values, not module defaults.
+    try:
+        from src.iot.brooder_service import load_thermal_tuning_from_db
+        await load_thermal_tuning_from_db()
+    except Exception as e:
+        logger.error("THERMAL tuning load failed (using module defaults): %s", e)
+
     # 2. Connect to local MQTT broker
     mqtt_config = config.get("mqtt", {})
     if mqtt_config:

@@ -39,6 +39,13 @@ from typing import Optional, Dict, List, Tuple
 from src.iot.inverter_temp_controller import InverterTempController as PID  # noqa: F811  legacy alias
 from src.iot.inverter_temp_controller import IncrementalInverterController  # 2026-09-29: PLUS TIME mode
 from src.iot.inverter_temp_controller import ManifestController  # 2026-10-01: MANIFEST mode
+from src.iot.thermal_model import (  # 2026-12-06: S2 knowledge layer
+    ZoneModelFit,
+    fit_zone_model,
+    classify_env,
+    FIT_LOOKBACK_DAYS,
+)
+from src.iot.thermal_controller import ThermalController  # 2026-12-06: S3 unified law
 
 from src.iot.mqtt_client import mqtt_client
 from src.iot.device_state import EXPECTED_RESET_REASONS
@@ -88,6 +95,75 @@ async def _record_power_change(
         )
     except Exception as e:
         logger.debug(f"brooder_power_history insert skipped: {e}")
+
+
+# ── F9 (2026-12-06): honest actuator log ──────────────────────────────
+# brooder_actuator_log answers the question brooder_power_history never
+# could: "what did the SERVER actually SEND, and did the firmware
+# actually APPLY it?" — per heater, with the PID input that produced the
+# command (the old single register_send per device publish recorded only
+# the FIRST heater's input: 0 of 224k power_history rows had a useful
+# per-heater pid_input_c). cmd_ack round-trips resolve 'sent' rows in
+# place instead of appending new power_history rows (migration 124
+# deleted the 215k cmd_ack garbage rows that were pure write-amplified
+# noise). See scripts/124_actuator_log.sql.
+
+async def _record_actuator_cmd(
+    *,
+    cmd_id: int,
+    zone_id: Optional[int],
+    heater_id: Optional[int],
+    device_code: str,
+    channel: int,
+    p_sent_pct: int,
+    setpoint_c: Optional[float],
+    pid_input_c: Optional[float],
+    mode: str,
+    note: Optional[str] = None,
+) -> None:
+    """Append one 'sent' row to brooder_actuator_log. Best-effort."""
+    try:
+        await db.execute(
+            """
+            INSERT INTO brooder_actuator_log
+                (cmd_id, zone_id, heater_id, device_code, channel,
+                 p_sent_pct, setpoint_c, pid_input_c, mode, ack_status, note)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'sent',$10)
+            """,
+            cmd_id, zone_id, heater_id, device_code, channel,
+            p_sent_pct, setpoint_c, pid_input_c, mode, note,
+        )
+    except Exception as e:
+        logger.debug(f"brooder_actuator_log insert skipped: {e}")
+
+
+async def _resolve_actuator_cmd(
+    cmd_id: int,
+    ack_status: str,
+    *,
+    p_ack_pct: Optional[int] = None,
+    latency_ms: Optional[float] = None,
+    note: Optional[str] = None,
+) -> None:
+    """Resolve every 'sent' row of a cmd_id (acked | timeout). Best-effort."""
+    try:
+        await db.execute(
+            """
+            UPDATE brooder_actuator_log
+               SET ack_status = $2,
+                   p_ack_pct  = COALESCE($3, p_ack_pct),
+                   latency_ms = COALESCE($4, latency_ms),
+                   note       = CASE
+                       WHEN $5::text IS NULL THEN note
+                       WHEN note IS NULL OR note = '' THEN $5
+                       ELSE note || '; ' || $5
+                   END
+             WHERE cmd_id = $1 AND ack_status = 'sent'
+            """,
+            cmd_id, ack_status, p_ack_pct, latency_ms, note,
+        )
+    except Exception as e:
+        logger.debug(f"brooder_actuator_log resolve skipped: {e}")
 
 
 async def _record_mode_change(node: "BrooderNode",
@@ -196,10 +272,11 @@ class _PendingCmd:
     __slots__ = (
         "cmd_id", "device_code", "channel", "zone_id", "heater_id",
         "power_pct", "setpoint_c", "pid_input_c", "source", "note",
-        "sent_at",
+        "sent_at", "heater_ids",
     )
     def __init__(self, *, cmd_id, device_code, channel, zone_id, heater_id,
-                 power_pct, setpoint_c, pid_input_c, source, note, sent_at):
+                 power_pct, setpoint_c, pid_input_c, source, note, sent_at,
+                 heater_ids=None):
         self.cmd_id = cmd_id
         self.device_code = device_code
         self.channel = channel
@@ -211,6 +288,10 @@ class _PendingCmd:
         self.source = source
         self.note = note
         self.sent_at = sent_at
+        # F9: heaters covered by this one /power message — each got its
+        # own brooder_actuator_log row sharing the cmd_id; the ack
+        # resolves them together.
+        self.heater_ids = list(heater_ids) if heater_ids else []
 
 
 class CmdAckTracker:
@@ -242,48 +323,77 @@ class CmdAckTracker:
                        zone_id: Optional[int], heater_id: Optional[int],
                        power_pct: int, setpoint_c: Optional[float],
                        pid_input_c: Optional[float], source: str,
-                       note: Optional[str] = None) -> int:
+                       note: Optional[str] = None,
+                       heater_rows: Optional[List[dict]] = None) -> int:
         """Allocate next monotonic cmd_id, record in-flight metadata.
 
         Caller MUST publish payload with the returned cmd_id. If the
         corresponding ack doesn't arrive within CMD_ACK_TIMEOUT_S, the
-        sweep loop writes a `cmd_ack_timeout` audit row (skipping
-        source='keepalive' to avoid noise).
+        sweep loop marks the actuator_log rows 'timeout'.
+
+        F9: one brooder_actuator_log 'sent' row is written per heater
+        covered by this command. `heater_rows` is a list of dicts
+        {heater_id, channel, power_pct, pid_input_c} — the per-heater
+        truth of a multi-channel /power payload. Without it, a single
+        fallback row is written from the aggregate kwargs when they
+        name a real channel (single-ESP path); a channel=0 aggregate
+        with no rows logs nothing.
         """
         with self._lock:
             self._next_cmd_id += 1
             cid = self._next_cmd_id
+            if heater_rows is not None:
+                rows = heater_rows
+            elif heater_id is not None or channel:
+                rows = [{"heater_id": heater_id, "channel": channel,
+                         "power_pct": power_pct, "pid_input_c": pid_input_c}]
+            else:
+                rows = []
             self._pending[cid] = _PendingCmd(
                 cmd_id=cid, device_code=device_code, channel=channel,
                 zone_id=zone_id, heater_id=heater_id,
                 power_pct=power_pct, setpoint_c=setpoint_c,
                 pid_input_c=pid_input_c, source=source,
                 note=note or "", sent_at=datetime.now(timezone.utc),
+                heater_ids=[r["heater_id"] for r in rows
+                            if r.get("heater_id") is not None],
             )
-            return cid
+        for r in rows:
+            mqtt_client.schedule_coroutine(_record_actuator_cmd(
+                cmd_id=cid, zone_id=zone_id,
+                heater_id=r.get("heater_id"),
+                device_code=device_code,
+                channel=r.get("channel", channel),
+                p_sent_pct=int(r.get("power_pct", power_pct)),
+                setpoint_c=setpoint_c,
+                pid_input_c=r.get("pid_input_c"),
+                mode=source, note=note,
+            ))
+        return cid
 
-    def mark_acked(self, cmd_id: int) -> Optional[_PendingCmd]:
+    def mark_acked(self, cmd_id: int,
+                   applied_pct: Optional[float] = None) -> Optional[_PendingCmd]:
         """Resolve an ack. Returns the pending entry (and removes it) or
-        None if cmd_id was unknown / already acked. Schedules an audit
-        row on the asyncio loop (this is called from the MQTT IO
-        thread, not async)."""
+        None if cmd_id was unknown / already acked. Resolves the
+        actuator_log rows on the asyncio loop (this is called from the
+        MQTT IO thread, not async).
+
+        F9: was an INSERT into brooder_power_history (source='cmd_ack') —
+        215k write-amplified rows that duplicated the original command.
+        Now an UPDATE of the matching 'sent' actuator_log rows: same
+        information (p_ack + latency), zero spam."""
         with self._lock:
             entry = self._pending.pop(cmd_id, None)
         if entry is None:
             return None
         latency_ms = (datetime.now(timezone.utc) - entry.sent_at).total_seconds() * 1000
-        # Schedule audit row on the captured asyncio loop. Phase 1 will
-        # rarely hit this branch (firmware doesn't ack yet); Phase 2+
-        # firmware will. Best-effort — if the loop has been torn down
-        # the audit row is dropped (not critical).
-        mqtt_client.schedule_coroutine(_record_power_change(
-            zone_id=entry.zone_id, heater_id=entry.heater_id,
-            device_code=entry.device_code, channel=entry.channel,
-            power_pct=entry.power_pct,
-            setpoint_c=entry.setpoint_c,
-            pid_input_c=entry.pid_input_c,
-            source='cmd_ack',
-            note=f"cmd_id={cmd_id} latency={latency_ms:.0f}ms",
+        # Schedule resolve on the captured asyncio loop. Best-effort — if
+        # the loop has been torn down the update is dropped (not critical).
+        mqtt_client.schedule_coroutine(_resolve_actuator_cmd(
+            cmd_id, 'acked',
+            p_ack_pct=(int(applied_pct) if applied_pct is not None
+                       else entry.power_pct),
+            latency_ms=latency_ms,
         ))
         return entry
 
@@ -307,7 +417,8 @@ class CmdAckTracker:
         if cmd_id is None:
             return
         try:
-            entry = self.mark_acked(int(cmd_id))
+            entry = self.mark_acked(
+                int(cmd_id), applied_pct=payload.get('applied_pct'))
         except (TypeError, ValueError):
             return
         # Firmware v2.0.0 only emits status="applied" or "ignored" with
@@ -360,22 +471,17 @@ class CmdAckTracker:
                     expired.append(entry)
                     del self._pending[cid]
         for entry in expired:
-            # Keepalive publishes every 6s per device — without this
-            # guard the audit table would balloon to ~28k rows/day/device.
-            # Phase 2 ack-matching gives us per-command coverage without
-            # the noise; missing keepalives only matter if telemetry also
-            # stops, which the existing staleness detector already catches.
+            # F9: resolve the actuator_log rows in place (ack_status =
+            # 'timeout') instead of appending cmd_ack_timeout rows to
+            # brooder_power_history. Keepalive commands resolve silently —
+            # an unanswered keepalive only matters when telemetry stops
+            # too, which the staleness detector already catches.
+            await _resolve_actuator_cmd(
+                entry.cmd_id, 'timeout',
+                note=f"no ack in {CMD_ACK_TIMEOUT_S:.0f}s",
+            )
             if entry.source == 'keepalive':
                 continue
-            await _record_power_change(
-                zone_id=entry.zone_id, heater_id=entry.heater_id,
-                device_code=entry.device_code, channel=entry.channel,
-                power_pct=entry.power_pct,
-                setpoint_c=entry.setpoint_c,
-                pid_input_c=entry.pid_input_c,
-                source='cmd_ack_timeout',
-                note=f"cmd_id={entry.cmd_id} MISSING (no ack in {CMD_ACK_TIMEOUT_S:.0f}s)",
-            )
             logger.warning(
                 f"CmdAckTracker: cmd_id={entry.cmd_id} {entry.device_code} "
                 f"ch{entry.channel} {entry.source} MISSING (no ack in "
@@ -435,9 +541,55 @@ DEFAULT_SETPOINT_C    = 33.5
 # Người vận hành đã được thông báo rủi ro này và chọn không khôi phục chốt mềm
 # (2026-09-30). Xem docs/plus-time-discussion-log.md §11.6.
 MAX_SAFE_TEMPERATURE  = 34.6
+
+# Operator spec 2026-12-05: a HUMAN override may only sit inside 28–35 °C.
+# "Không muốn nó quá 35 °C và nó không thể dưới 28 °C." The automatic
+# cascade (profile / day-age) is deliberately NOT bounded below — week 4+
+# stages legitimately reach 22 °C, and force-majeure weather moves go
+# through the profile path, not manual_setpoint. Enforced at three layers:
+# Pydantic (422), service clamp below, DB check constraint (migration 122).
+MANUAL_SP_MIN_C       = 28.0
+MANUAL_SP_MAX_C       = 35.0
 TELEMETRY_STALE_S     = 120    # Mark node as stale after 2 minutes no data
 SENSOR_TYPE_CODE      = "brooder_temp"   # entry in sensor_types table
 SENSOR_TYPE_POWER_CODE = "brooder_power"  # actuator output stream (%)
+
+
+def clamp_manual_setpoint(value: Optional[float]) -> Optional[float]:
+    """Force a manual override into [MANUAL_SP_MIN_C, MANUAL_SP_MAX_C].
+
+    None passes through (None = clear override, back to auto). Silent on
+    purpose: current_setpoint() calls this every telemetry tick (2-4 s),
+    so logging belongs to the write paths, which compare before/after
+    themselves. Defense-in-depth: a stale out-of-range value already in
+    the DB (e.g. the 22 °C wizard-test rows, cleared by migration 122)
+    can never steer a PID even for one tick.
+    """
+    if value is None:
+        return None
+    v = float(value)
+    if v < MANUAL_SP_MIN_C:
+        return MANUAL_SP_MIN_C
+    if v > MANUAL_SP_MAX_C:
+        return MANUAL_SP_MAX_C
+    return v
+
+
+def _validated_manual_setpoint(value: Optional[float],
+                               target: str) -> Optional[float]:
+    """clamp_manual_setpoint + audit log when a write request is clamped.
+
+    Used by the write paths only (set_manual_setpoint / set_zone_setpoint /
+    set_heater_setpoint) — the persisted + in-memory value is always the
+    clamped one, so the read-side clamp stays a no-op in normal operation.
+    """
+    clamped = clamp_manual_setpoint(value)
+    if value is not None and clamped != float(value):
+        logger.warning(
+            f"manual_setpoint for {target}: {value} °C clamped to "
+            f"{clamped} °C (operator band {MANUAL_SP_MIN_C}–{MANUAL_SP_MAX_C})"
+        )
+    return clamped
 
 
 def _seconds_since(dt: Optional[datetime]) -> Optional[int]:
@@ -590,7 +742,12 @@ PLUS_TIME_TUNING_DEFAULTS: Dict[str, float] = {
     "min_output_pct": 0.0, "max_output_pct": 95.0,
     "t_band_c": 0.8, "t_over_c": 0.5, "ramp_rate_c_per_min": 0.4,
     "trim_rate_pct": 2.0,
-    "descent_scale": 2.0, "min_step_pct": 12.0,
+    # F2 (2026-12-06): 12.0 → 1.5. A 12% floor quantized every micro-move
+    # into a full ±12% slam (promote-ran-after-cap bug, see
+    # inverter_temp_controller) — the controller could never hold a middle
+    # power level. 1.5 is the honest thermal deadwood floor; the slew cap
+    # (max_delta_per_cycle) is now the binding limit.
+    "descent_scale": 2.0, "min_step_pct": 1.5,
 }
 
 # Allowed ranges for operator-driven edits (Pydantic mirrors these in
@@ -602,7 +759,7 @@ PLUS_TIME_TUNING_BOUNDS: Dict[str, Tuple[float, float]] = {
     "t_band_c": (0.0, 10.0), "t_over_c": (0.0, 5.0),
     "ramp_rate_c_per_min": (0.0, 5.0),
     "trim_rate_pct": (0.0, 20.0),
-    "descent_scale": (1.0, 5.0), "min_step_pct": (0.0, 50.0),
+    "descent_scale": (1.0, 5.0), "min_step_pct": (0.0, 5.0),
 }
 
 # Module-level cache. Populated at server startup by
@@ -610,6 +767,29 @@ PLUS_TIME_TUNING_BOUNDS: Dict[str, Tuple[float, float]] = {
 # update_plus_time_tuning(). Reads on every compute_power_plus_time call
 # are dict-get — safe under CPython GIL (single-bytecode assignment).
 _plus_time_tuning_cache: Dict[str, float] = {}
+
+
+async def _seed_singleton_tuning(table: str,
+                                 defaults: Dict[str, float]) -> None:
+    """INSERT a defaults row into a singleton tuning table (id=1).
+
+    F7 (2026-12-06): the old seed built the column list as
+    ``f"{k}={v}"`` — `INSERT INTO t (id, kp=14.0, ki=0.03, ...) VALUES (1)`
+    — which is invalid SQL and always raised, so first-run seeding NEVER
+    worked and the tuning silently lived only in the module cache until a
+    restart re-read defaults. This is the real parameterized version,
+    mirroring update_plus_time_tuning's INSERT pattern (only the DEFAULTS
+    keys are listed — unknown extra columns keep their DB defaults).
+
+    `table` is a module-internal constant, never user input.
+    """
+    cols = list(defaults.keys())
+    placeholders = ", ".join(f"${i+2}" for i in range(len(cols)))
+    await db.execute(
+        f"INSERT INTO {table} (id, {', '.join(cols)}) "
+        f"VALUES (1, {placeholders}) ON CONFLICT (id) DO NOTHING",
+        *defaults.values(),
+    )
 
 
 def _tuning_hash(t: Dict[str, float]) -> str:
@@ -642,14 +822,14 @@ async def load_plus_time_tuning_from_db() -> Dict[str, float]:
     row = await db.fetchrow("SELECT * FROM brooder_plus_time_tuning WHERE id = 1")
     if row is None:
         # First-run safety — seed defaults so the row exists, then read.
-        seed = ", ".join(f"{k}={v}" for k, v in PLUS_TIME_TUNING_DEFAULTS.items())
+        # F7: was a broken `k=v` column-list f-string (invalid SQL, always
+        # raised) — replaced with the parameterized helper.
         try:
-            await db.execute(
-                f"INSERT INTO brooder_plus_time_tuning (id, {seed}) "
-                f"VALUES (1) ON CONFLICT (id) DO NOTHING"
-            )
+            await _seed_singleton_tuning(
+                "brooder_plus_time_tuning", PLUS_TIME_TUNING_DEFAULTS)
         except Exception as e:
-            logger.warning("PLUS TIME tuning seed INSERT failed (table missing?): %s", e)
+            logger.warning("PLUS TIME tuning seed INSERT failed "
+                           "(table missing?): %s", e)
             _plus_time_tuning_cache = dict(PLUS_TIME_TUNING_DEFAULTS)
             return _plus_time_tuning_cache
         row = await db.fetchrow("SELECT * FROM brooder_plus_time_tuning WHERE id = 1")
@@ -759,6 +939,13 @@ MANIFEST_TUNING_DEFAULTS: Dict[str, float] = {
     "min_output_pct": 0.0,
     "max_output_pct": 95.0,
     "t_over_c": 0.5,            # over-temp cutoff — unchanged protection
+    # F6 (2026-12-06): over-temp latch release hysteresis, exposed to
+    # tuning. ManifestController already ships this constructor arg
+    # (default 0.3) but it was never in the tuning dict — so the latch
+    # could not be widened from the UI. Measured need: the two probes of
+    # one device disagree by 0.5–2.4 °C, and a 0.3 release band gave z49
+    # 104 latch cuts in 10.7 h. Bounds mirror the Pydantic request.
+    "t_over_release_c": 0.3,
     "lambda_correction": 0.15,  # how fast an 'auto' anchor tracks P*
     # Estimation gates.
     "min_mean_power_pct": 20.0,  # reject daytime: no excitation, no fit
@@ -816,6 +1003,7 @@ MANIFEST_TUNING_BOUNDS: Dict[str, Tuple[float, float]] = {
     "min_output_pct": (0.0, 100.0),
     "max_output_pct": (0.0, 100.0),
     "t_over_c": (0.0, 5.0),
+    "t_over_release_c": (0.0, 2.0),
     "lambda_correction": (0.0, 1.0),
     "min_mean_power_pct": (0.0, 100.0),
     "min_r2": (0.0, 0.95),
@@ -848,14 +1036,13 @@ async def load_manifest_tuning_from_db() -> Dict[str, float]:
     global _manifest_tuning_cache
     row = await db.fetchrow("SELECT * FROM brooder_manifest_tuning WHERE id = 1")
     if row is None:
-        seed = ", ".join(f"{k}={v}" for k, v in MANIFEST_TUNING_DEFAULTS.items())
+        # F7: was the same broken `k=v` column-list f-string as PLUS TIME.
         try:
-            await db.execute(
-                f"INSERT INTO brooder_manifest_tuning (id, {seed}) "
-                f"VALUES (1) ON CONFLICT (id) DO NOTHING"
-            )
+            await _seed_singleton_tuning(
+                "brooder_manifest_tuning", MANIFEST_TUNING_DEFAULTS)
         except Exception as e:
-            logger.warning("MANIFEST tuning seed INSERT failed (table missing?): %s", e)
+            logger.warning("MANIFEST tuning seed INSERT failed "
+                           "(table missing?): %s", e)
             _manifest_tuning_cache = dict(MANIFEST_TUNING_DEFAULTS)
             return _manifest_tuning_cache
         row = await db.fetchrow("SELECT * FROM brooder_manifest_tuning WHERE id = 1")
@@ -908,6 +1095,121 @@ async def update_manifest_tuning(new_values: Dict[str, float],
     return _manifest_tuning_cache
 
 
+# ── THERMAL tuning (S3, 2026-12-06) ─────────────────────────────────────
+# Same singleton-row + module-cache shape as PLUS TIME / MANIFEST. Keys and
+# defaults MUST match ThermalController.DEFAULTS and migration 126 — the
+# controller imports nothing from here; the service passes these values as
+# constructor overrides, and a drift between the three would silently
+# change the control law after a restart.
+
+THERMAL_TUNING_DEFAULTS: Dict[str, float] = {
+    "kp": 2.5,                    # %/°C proportional trim
+    "ki": 0.8,                    # %/°C·MINUTE — dt on wall clock
+    "deadband_c": 0.15,           # inside band: HOLD P_ff, no bogus push
+    "i_min": -20.0,
+    "i_max": 20.0,
+    "fast_err_c": 0.4,            # two-tier slew split
+    "fast_step_pct": 10.0,
+    "slow_step_pct": 1.5,
+    "u_min": 0.0,
+    "u_max": 95.0,                # same ceiling as manifest max_output
+    "t_over_c": 0.5,              # over-temp latch trigger (sp + this)
+    "t_over_release_c": 0.3,      # release back-off below the trigger
+    "max_dt_s": 120.0,            # telemetry-stall guard on the integral
+}
+
+THERMAL_TUNING_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "kp": (0.0, 50.0),
+    "ki": (0.0, 10.0),
+    "deadband_c": (0.0, 2.0),
+    "i_min": (-50.0, 0.0),
+    "i_max": (0.0, 50.0),
+    "fast_err_c": (0.0, 5.0),
+    "fast_step_pct": (0.0, 100.0),
+    "slow_step_pct": (0.0, 100.0),
+    "u_min": (0.0, 100.0),
+    "u_max": (0.0, 100.0),
+    "t_over_c": (0.0, 5.0),
+    "t_over_release_c": (0.0, 2.0),
+    "max_dt_s": (10.0, 600.0),
+}
+
+_thermal_tuning_cache: Dict[str, float] = {}
+
+
+def _thermal_tuning() -> Dict[str, float]:
+    """Current THERMAL tuning (cached copy; safe to mutate the result)."""
+    if not _thermal_tuning_cache:
+        return dict(THERMAL_TUNING_DEFAULTS)
+    return dict(_thermal_tuning_cache)
+
+
+async def load_thermal_tuning_from_db() -> Dict[str, float]:
+    """Load the brooder_thermal_tuning singleton into the module cache.
+    Same first-run seed safety as PLUS TIME / MANIFEST (F7 pattern)."""
+    global _thermal_tuning_cache
+    row = await db.fetchrow("SELECT * FROM brooder_thermal_tuning WHERE id = 1")
+    if row is None:
+        try:
+            await _seed_singleton_tuning(
+                "brooder_thermal_tuning", THERMAL_TUNING_DEFAULTS)
+        except Exception as e:
+            logger.warning("THERMAL tuning seed INSERT failed "
+                           "(table missing — migration 126?): %s", e)
+            _thermal_tuning_cache = dict(THERMAL_TUNING_DEFAULTS)
+            return _thermal_tuning_cache
+        row = await db.fetchrow("SELECT * FROM brooder_thermal_tuning WHERE id = 1")
+    _thermal_tuning_cache = (
+        {k: float(v) for k, v in dict(row).items()
+         if k in THERMAL_TUNING_DEFAULTS}
+        if row is not None else dict(THERMAL_TUNING_DEFAULTS)
+    )
+    logger.info(
+        "THERMAL tuning loaded: kp=%s ki=%s deadband=%s I=[%s,%s] "
+        "slew=%s/%s (over %s°C) u=[%s,%s] latch=+%s/-%s",
+        *(_thermal_tuning_cache.get(k) for k in
+          ("kp", "ki", "deadband_c", "i_min", "i_max",
+           "slow_step_pct", "fast_step_pct", "fast_err_c",
+           "u_min", "u_max", "t_over_c", "t_over_release_c")),
+    )
+    return _thermal_tuning_cache
+
+
+async def update_thermal_tuning(new_values: Dict[str, float],
+                                updated_by: str = "") -> Dict[str, float]:
+    """Persist a partial THERMAL tuning update and refresh the cache.
+    Heater.compute_power_thermal recreates controllers on the hash change —
+    live state is never mutated mid-run (same rule as manifest/plus-time)."""
+    global _thermal_tuning_cache
+    merged = (dict(_thermal_tuning_cache) if _thermal_tuning_cache
+              else dict(THERMAL_TUNING_DEFAULTS))
+    for k, v in new_values.items():
+        if k not in THERMAL_TUNING_BOUNDS:
+            raise ValueError(f"Unknown THERMAL tuning field: {k}")
+        lo, hi = THERMAL_TUNING_BOUNDS[k]
+        if not (lo <= float(v) <= hi):
+            raise ValueError(f"{k}={v} out of range [{lo}, {hi}]")
+        merged[k] = float(v)
+    if merged["i_min"] > merged["i_max"]:
+        raise ValueError(f"i_min={merged['i_min']} > i_max={merged['i_max']}")
+    cols = list(merged.keys())
+    placeholders = ", ".join(f"${i+1}" for i in range(len(cols)))
+    update_set = ", ".join(f"{k}=EXCLUDED.{k}" for k in cols)
+    await db.execute(
+        f"INSERT INTO brooder_thermal_tuning "
+        f"(id, {', '.join(cols)}, updated_at) "
+        f"VALUES (1, {placeholders}, NOW()) "
+        f"ON CONFLICT (id) DO UPDATE SET "
+        f"{update_set}, updated_at=NOW()",
+        *list(merged.values()),
+    )
+    _thermal_tuning_cache = merged
+    logger.info("THERMAL tuning updated by %s: %s",
+                updated_by or "anonymous",
+                ", ".join(f"{k}={v}" for k, v in new_values.items()))
+    return _thermal_tuning_cache
+
+
 # Deadband — v1.4.1: 0.1°C → 0.5°C. Was too narrow — temp rounding caused
 # output flip across setpoint. Holding ±0.5°C eliminates that bump while
 # not adding meaningful static offset (chick comfort band is ±0.5-1°C).
@@ -934,6 +1236,51 @@ APPROACH_BAND_C = 0.2
 # uses MAX_SLEW_PER_SEC=8 (~3%/s) separately; this constant is for the
 # NORMAL mode server-side clamp.
 SLEW_PCT_PER_TICK = 5
+
+# ─── S4 (2026-12-06): boost envelope + deadman ────────────────────
+# Operator decision: boost may now run up to 4h, or "continuous" — in
+# which case until = now + BOOST_CONTINUOUS_BACKSTOP_S as a HARD backstop
+# and a deadman watches the operator's ack instead of the clock:
+# 45′ without ack → push reminder, 90′ without ack → auto-clear + push.
+# The deadman exists because a forgotten continuous boost is exactly the
+# "chết im lặng" pattern: high power, no owner, no alarm.
+BOOST_MAX_DURATION_S = 4 * 3600          # 14400 — API upper bound
+BOOST_CONTINUOUS_BACKSTOP_S = 4 * 3600   # until_at even when "continuous"
+DEADMAN_TICK_S = 30                      # loop period
+DEADMAN_REMIND_S = 45 * 60               # push after this long unacked
+DEADMAN_AUTOOFF_S = 90 * 60              # auto-clear after this long unacked
+
+# ─── S2 (2026-12-06): knowledge-layer job cadence ───────────────────
+ENV_CLASSIFY_INTERVAL_S = 90             # verdict refresh — S7 (08/12): 5'→90s.
+                                         # Chậm nhất chuỗi điều khiển; env_hot/
+                                         # capacity_gap đóng băng I nên verdict
+                                         # cũ 5' = tới 5' windup trước khi PID
+                                         # kịp đổi hành vi. Chi phí: 1 query/zone.
+ENV_CLASSIFY_FIRST_DELAY_S = 30          # first pass shortly after start
+MODEL_FIT_HOUR_VN = 3                    # nightly fit at 03:17 VN (off-peak)
+MODEL_FIT_MIN_VN = 17
+TEST_MODE_MIN_S = 60
+TEST_MODE_MAX_S = 4 * 3600               # same 4h envelope as boost
+
+
+def evaluate_boost_deadman(info: Dict, now: datetime) -> Optional[str]:
+    """Pure deadman verdict for one boost entry (clock injected — testable).
+
+    Returns 'remind' | 'auto_off' | None. Only continuous boosts carry a
+    deadman; the clock base is the last ack (falling back to activation),
+    so `ack_boost()` literally "resets the đồng hồ".
+    """
+    if not info.get("continuous"):
+        return None
+    base = info.get("ack_at") or info.get("started_at") or info.get("until")
+    if base is None:
+        return None
+    age = (now - base).total_seconds()
+    if age >= DEADMAN_AUTOOFF_S:
+        return "auto_off"
+    if age >= DEADMAN_REMIND_S and info.get("reminded_at") is None:
+        return "remind"
+    return None
 
 
 # ============================================================
@@ -1119,7 +1466,7 @@ class BrooderNode:
 
     def current_setpoint(self) -> float:
         if self.manual_setpoint is not None:
-            return self.manual_setpoint
+            return clamp_manual_setpoint(self.manual_setpoint)
         # Profile cache (Phase 1+2): if cycle has an active profile assignment
         # AND we're inside [start_date, end_date], use the resolved stage.
         if self.profile_cache is not None:
@@ -2376,6 +2723,7 @@ class BrooderController:
     async def set_manual_setpoint(self, device_code: str,
                                   setpoint: Optional[float]) -> dict:
         """Dashboard override. None = clear manual override (back to auto)."""
+        setpoint = _validated_manual_setpoint(setpoint, f"node {device_code}")
         if device_code not in self.nodes:
             # Ensure node exists in DB before override
             row = await db.fetchrow(
@@ -2433,6 +2781,8 @@ class BrooderController:
                             cycle_id: Optional[int] = None,
                             manual_setpoint: Optional[float] = None) -> dict:
         """Register or update a brooder node in DB and in-memory."""
+        manual_setpoint = _validated_manual_setpoint(
+            manual_setpoint, f"node {device_code} (register)")
         await db.execute(
             """
             INSERT INTO brooder_nodes (device_code, cycle_id, manual_setpoint, enabled)
@@ -2503,7 +2853,14 @@ class Heater:
     manual_setpoint: Optional[float] = None      # NEW: per-heater override
     fallback_delta_c: float = 0.0                # NEW: per-heater Tier-2 bias
     pid: Optional[PID] = field(default=None, init=False)  # NEW: own PID
-    last_power_pct: int = 0         # cached from last MQTT publish
+    # F4 (2026-12-06): Optional — default 0 defeated the keepalive gate
+    # `last_power_pct is None` forever, so after a restart the server
+    # blasted 0% to the ESP before any telemetry arrived (the "keepalive
+    # p_sent=0" garbage rows). None now means "no command issued yet";
+    # _load_heaters restores the real value from
+    # brooder_heater_latest_power so the first keepalive is the pre-
+    # restart power, bumpless.
+    last_power_pct: Optional[int] = None  # cached from last MQTT publish
     last_power_pct_recorded: Optional[int] = None  # last value written to brooder_power_history
     last_heartbeat_at: Optional[datetime] = None  # last pid_heartbeat audit write (2026-09-28)
     last_published_at: Optional[datetime] = None
@@ -2541,6 +2898,12 @@ class Heater:
     # controller that resumes underneath it.
     manifest_pid: Optional["ManifestController"] = field(default=None, init=False)
     _was_manifest: bool = field(default=False, init=False)
+    # S3 (2026-12-06): unified ThermalController (u = P_ff + kp·e + I).
+    # Its own state so enabling/disabling THERMAL never disturbs the
+    # manifest/plus-time controllers underneath (same isolation rule as the
+    # two above). Volatile — rebuilt bumpless from last_power_pct.
+    thermal_pid: Optional["ThermalController"] = field(default=None, init=False)
+    _was_thermal: bool = field(default=False, init=False)
 
     # Profile cache (Phase 1+2): mirrored from zone (or first member cycle).
     # Per-heater profile override is a future enhancement — for now each
@@ -2579,7 +2942,7 @@ class Heater:
 
     def current_setpoint(self) -> float:
         if self.manual_setpoint is not None:
-            return self.manual_setpoint
+            return clamp_manual_setpoint(self.manual_setpoint)
         # Profile cache (mirrored from zone or first member cycle)
         if self.profile_cache is not None:
             sp = self.profile_cache.setpoint_target
@@ -2742,6 +3105,10 @@ class Heater:
                 min_output_pct=tuning["min_output_pct"],
                 max_output_pct=tuning["max_output_pct"],
                 t_over_c=tuning["t_over_c"],
+                # F6: latch release hysteresis is now operator-tunable
+                # (was constructor-default-only, invisible to the tuning
+                # screen and the DB row).
+                t_over_release_c=tuning.get("t_over_release_c", 0.3),
             )
             self.manifest_pid._init_tuning_hash = tuning_hash
             if self.last_power_pct is not None:
@@ -2750,6 +3117,54 @@ class Heater:
         if abs(self.manifest_pid.setpoint - target_sp) > 0.001:
             self.manifest_pid.set_setpoint(target_sp)
         return int(round(self.manifest_pid(current_temp, p_star_pct)))
+
+    def compute_power_thermal(self, current_temp: float,
+                              p_ff: Optional[float],
+                              env_class: Optional[str]) -> Optional[int]:
+        """Compute power via the S3 unified ThermalController.
+
+        Returns None when there is nothing solid to compute against yet
+        (no zone model AND no prior dispatched power) — the caller then
+        falls through to the previous controller with an honest note,
+        never to a blind default.
+
+        p_ff comes from the fitted zone model (thermal_model.ZoneModelFit.
+        p_star) — recomputed every tick, NOT baked into the controller,
+        exactly like the manifest anchor. env_class freezes the integral
+        (env_hot / capacity_gap).
+
+        Recreate-on-tuning-change + bumpless seed from last_power_pct
+        mirror compute_power_plus_time; the seed also back-solves the
+        integral via sync_state_to_dispatched so takeover after any
+        override (boost/standby/test/estop) starts from the REAL level.
+        """
+        self.update_pid_setpoint()
+        tuning = _thermal_tuning()
+        tuning_hash = _tuning_hash(tuning)
+        if (self.thermal_pid is None
+                or getattr(self.thermal_pid, "_init_tuning_hash", None) != tuning_hash):
+            old_hash = (getattr(self.thermal_pid, "_init_tuning_hash", None)
+                        if self.thermal_pid else None)
+            self.thermal_pid = ThermalController(
+                setpoint=self.current_setpoint(), p_ff=p_ff, **tuning)
+            self.thermal_pid._init_tuning_hash = tuning_hash
+            if self.last_power_pct is not None:
+                # Bumpless entry: back-solve I from the level the heater
+                # is actually running (no-op on the very first tick when
+                # p_ff is None — controller zeroes I and holds).
+                self.thermal_pid.sync_state_to_dispatched(
+                    float(self.last_power_pct), current_temp, p_ff=p_ff)
+            if old_hash is not None:
+                logger.info(
+                    "Heater %s zone %s: THERMAL tuning changed, recreated "
+                    "controller (old hash=%s new hash=%s)",
+                    self.id, self.zone_id, old_hash[:24], tuning_hash[:24],
+                )
+        target_sp = self.current_setpoint()
+        if abs(self.thermal_pid.setpoint - target_sp) > 0.001:
+            self.thermal_pid.set_setpoint(target_sp)
+        out = self.thermal_pid(current_temp, p_ff=p_ff, env_class=env_class)
+        return None if out is None else int(round(out))
 
     def to_dict(self) -> dict:
         return {
@@ -2792,6 +3207,11 @@ class Zone:
     fallback_delta_c: float = 0.0             # LEGACY — read-only mirror
     enabled: bool = True
     max_total_w: Optional[float] = None
+    # S3 (2026-12-06): per-zone kill-switch for ThermalController.
+    # False → old MANIFEST/PLUS TIME chain untouched; observer keeps
+    # pushing anchors. True → tick routes through THERMAL and the
+    # observer gate reports state='thermal_owned'. Rollback = flip back.
+    thermal_enabled: bool = False
 
     # Profile cache (Phase 1+2) — mirrored from the first member node with
     # a cycle_id set. Used by _publish_setpoint_changes to publish the
@@ -2821,7 +3241,7 @@ class Zone:
         the /zones/{id} response can echo effective_setpoint. The PID
         does NOT read this — each Heater has its own cascade."""
         if self.manual_setpoint is not None:
-            return self.manual_setpoint
+            return clamp_manual_setpoint(self.manual_setpoint)
         if self.profile_cache is not None:
             sp = self.profile_cache.setpoint_target
             if self.profile_cache_night_flag:
@@ -2852,6 +3272,7 @@ class Zone:
             "fallback_delta_c":      self.fallback_delta_c,
             "enabled":               self.enabled,
             "max_total_w":           self.max_total_w,
+            "thermal_enabled":       self.thermal_enabled,
             "online":                self.is_online(),
             "mode":                  self.mode,
             "setpoint_sent":         self.last_setpoint_sent,
@@ -2943,7 +3364,7 @@ class ZoneController:
         try:
             zone_rows = await db.fetch("""
                 SELECT id, barn_id, name, manual_setpoint, fallback_delta_c,
-                       enabled, is_active, max_total_w
+                       enabled, is_active, max_total_w, thermal_enabled
                 FROM brooder_zones
                 WHERE is_active = TRUE
                 ORDER BY id
@@ -2963,6 +3384,7 @@ class ZoneController:
                 z.fallback_delta_c = float(r["fallback_delta_c"] or 0.0)
                 z.enabled          = r["enabled"]
                 z.max_total_w      = r["max_total_w"]
+                z.thermal_enabled  = bool(r["thermal_enabled"])
                 # NOTE: zone-level manual_setpoint is now LEGACY read-only
                 # state. Per-heater manual_setpoint is the source of truth
                 # for the PID. Fan-out happens in set_zone_setpoint on
@@ -2976,6 +3398,7 @@ class ZoneController:
                     fallback_delta_c=float(r["fallback_delta_c"] or 0.0),
                     enabled=r["enabled"],
                     max_total_w=r["max_total_w"],
+                    thermal_enabled=bool(r["thermal_enabled"]),
                 )
 
         # Load zone→device mapping
@@ -3660,6 +4083,7 @@ class ZoneController:
         setpoint=None → clear override (back to day-age auto).
         Re-publishes /setpoint retained to every member ESP.
         """
+        setpoint = _validated_manual_setpoint(setpoint, f"zone {zone_id}")
         z = self.zones.get(zone_id)
         if z is None:
             raise ValueError(f"Unknown zone: {zone_id}")
@@ -3676,19 +4100,33 @@ class ZoneController:
             setpoint, zone_id,
         )
 
-        # Fan-out: set manual_setpoint on EVERY heater in the zone.
-        # HeaterController picks up the change on the next periodic reload.
-        for h in z.heaters.values():
-            await db.execute(
-                "UPDATE brooder_heaters SET manual_setpoint = $1, "
-                "updated_at = NOW() WHERE id = $2",
-                setpoint, h.id,
-            )
-            # Live update in-memory so the next PID tick sees the override
-            # without waiting for the 60s periodic reload.
-            if h.manual_setpoint != setpoint:
-                h.manual_setpoint = setpoint
-                h.update_pid_setpoint()
+        # Fan-out (F5, 2026-12-06 — operator decision a): the per-heater
+        # override is the HIGHEST authority in the heater-first cascade, so
+        # a zone value — SET or CLEAR — never clobbers it:
+        #   • zone SET writes down only to heaters WITHOUT their own
+        #     override (the zone value is the default for them);
+        #   • zone CLEAR must not fan [None] over the heaters either —
+        #     individually-set overrides survive the zone clear
+        #     (previously clearing zone 49 erased heater 60's own 32 °C
+        #     override: docs/brooder_fixes_progress.md; the end-to-end
+        #     check "set heater 30.5 → set zone 31 → clear → heater keeps
+        #     30.5" is exactly this law).
+        # The zone row is still updated/cleared and the retained /setpoint
+        # republished; heaters_effective below shows who follows what.
+        if setpoint is not None:
+            for h in z.heaters.values():
+                if h.manual_setpoint is not None:
+                    continue  # heater override outranks the zone value
+                await db.execute(
+                    "UPDATE brooder_heaters SET manual_setpoint = $1, "
+                    "updated_at = NOW() WHERE id = $2",
+                    setpoint, h.id,
+                )
+                # Live update in-memory so the next PID tick sees the
+                # override without waiting for the 60s periodic reload.
+                if h.manual_setpoint != setpoint:
+                    h.manual_setpoint = setpoint
+                    h.update_pid_setpoint()
 
         # Publish retained setpoint to all member ESPs.
         # Single value = zone effective setpoint (firmware only knows one
@@ -3722,22 +4160,53 @@ class ZoneController:
         # Per-heater audit + power-history. One row per heater so the
         # heater-first refactor is visible in the audit trail.
         for h in z.heaters.values():
+            if setpoint is not None and h.manual_setpoint is not None \
+                    and h.manual_setpoint != setpoint:
+                # F5: zone value skipped this heater — its own override
+                # outranks. Audit must not claim the zone value was applied.
+                note_txt = (f"zone set {setpoint} skipped — heater override "
+                            f"{h.manual_setpoint} kept (ch{h.channel})")
+                rec_sp = h.manual_setpoint
+            elif setpoint is not None:
+                note_txt = f"zone override → heater {h.id} manual_setpoint={setpoint}"
+                rec_sp = setpoint
+            elif h.manual_setpoint is not None:
+                note_txt = "zone cleared — heater override kept"
+                rec_sp = h.manual_setpoint
+            else:
+                note_txt = "zone cleared → auto"
+                rec_sp = None
             await _record_power_change(
                 zone_id=zone_id, heater_id=h.id,
                 device_code=h.device_code, channel=h.channel,
                 power_pct=h.last_power_pct or 0,
-                setpoint_c=setpoint,
+                setpoint_c=rec_sp,
                 pid_input_c=None,
                 source='heater_setpoint_change',
-                note=f"zone override → heater {h.id} (ch{h.channel}) "
-                     f"manual_setpoint={setpoint if setpoint is not None else 'auto'}",
+                note=note_txt,
             )
 
         logger.info(f"Zone {zone_id}: manual override → "
                     f"{setpoint if setpoint is not None else 'auto'} "
-                    f"(effective {effective:.2f}°C, fanned out to "
-                    f"{len(z.heaters)} heater(s))")
-        return z.to_dict()
+                    f"(effective {effective:.2f}°C, "
+                    + (f"fanned out to {len(z.heaters)} heater(s))"
+                       if setpoint is not None
+                       else "heater overrides preserved)"))
+        result = z.to_dict()
+        # F5: per-heater effective setpoints so the FE can show what each
+        # heater actually follows after a zone set/clear (the zone value is
+        # NOT the whole truth once per-heater overrides exist).
+        result["heaters_effective"] = [
+            {
+                "heater_id": h.id,
+                "label": h.label,
+                "channel": h.channel,
+                "manual_setpoint": h.manual_setpoint,
+                "effective_setpoint": h.current_setpoint(),
+            }
+            for h in z.heaters.values()
+        ]
+        return result
 
     async def set_zone_fallback_delta(self, zone_id: int, delta: float) -> dict:
         """Update Tier-2 fallback delta (admin-tuned offset for the local
@@ -3874,20 +4343,67 @@ class HeaterController:
         # assignment is applied/cleared or when cycle_id changes.
         self._profile_cache_dirty: bool = False
         # One-shot preheat boost state (per zone): activate_boost() sets
-        # zone_id → {until, power_pct}; both _tick_device_heaters and
-        # _publish_keepalive_power read this dict to force the override
-        # output for the duration. Auto-clears when now() >= until. In-memory
-        # only — if the server restarts mid-boost, the boost is lost (which
-        # is safe: heaters fall back to PID, not to 95% forever).
+        # zone_id → {until, power_pct, continuous, started_at, ack_at,
+        # reminded_at}; both _tick_device_heaters and _publish_keepalive_power
+        # read this dict to force the override output for the duration.
+        # Auto-clears when now() >= until.
+        # S4 (2026-12-06): persisted to brooder_zone_override_state — a
+        # restart now RESUMES the boost instead of silently dropping it
+        # (the old "in-memory only, restart = lost" behavior was the very
+        # "chết im lặng" the operator flagged: a 4h continuous boost dying
+        # with the app meant cold chicks and no trace).
         self._boost: Dict[int, Dict] = {}
         # Persistent low-power standby state (per zone): "chờ gà" mode.
         # activate_standby() sets zone_id → {since, power_pct}; stays active
         # indefinitely until cancelled or boost takes over. Unlike boost,
         # there's no auto-expiry — the operator's intent is "hold low until
         # I switch back to normal". Priority: boost > standby > PID.
-        # In-memory only; restart = standby lost (heaters fall back to PID,
-        # which is the safe direction — they'll reheat if cold).
+        # S4 (2026-12-06): persisted + restored — "chờ gà" spanning an
+        # overnight restart used to silently revert to full PID reheat.
         self._standby: Dict[int, Dict] = {}
+        # S4 — emergency stop latch (per zone): activate_emergency_stop()
+        # sets zone_id → {since, note, activated_by}. No expiry, checked
+        # ABOVE boost in the dispatch chain — every heater in the zone is
+        # pinned to 0% (controller state synced to 0 so the release ramps
+        # up instead of snapping). Only .../release (require_admin)
+        # clears it. Caveat documented in the route + UI: if the SERVER
+        # dies while latched, the firmware 60s failsafe drives heaters to
+        # FAILSAFE_POWER_PCT=40 — server-side estop cannot outlive the
+        # firmware's own failsafe design.
+        self._estop: Dict[int, Dict] = {}
+        # S2 (2026-12-06): open-loop TEST MODE per zone — the weekend
+        # experiment tool (hold 40% × 6h → cooling constant k; step
+        # 40→90% → G, τ). Same machinery as standby (pinned % on every
+        # heater, controller state-synced each tick so exit is a snap)
+        # but ALWAYS time-bounded (60 s–4 h) and persisted under
+        # kind='test_mode'. Priority chain: estop > boost > standby >
+        # TEST > MANIFEST > PLUS TIME.
+        self._test: Dict[int, Dict] = {}
+        # S7 (2026-12-08): last brooder telemetry per device_code. Written
+        # on paho's IO thread in _on_telemetry, read on the asyncio loop in
+        # the keepalive — plain dict assignment is atomic, no lock needed.
+        # Purpose: a brooder ESP that is intentionally OFF (barn finished
+        # brooding — normal operation, devices only wake for new flocks)
+        # still got a /power keepalive every 4 s, and F9 logged each as an
+        # actuator_log row that later resolved 'timeout' → 167k junk rows
+        # in 2 days. Keepalive now only runs for devices heard from within
+        # KEEPALIVE_IDLE_GRACE_S.
+        self._device_seen_at: Dict[str, datetime] = {}
+        # S2 knowledge layer caches (jobs below fill them; tick/routes
+        # read them WITHOUT touching the DB):
+        #   _env_state  zone_id → latest classify_env verdict
+        #   _zone_models zone_id → ZoneModelFit (current is_current row)
+        self._env_state: Dict[int, Dict] = {}
+        self._zone_models: Dict[int, "ZoneModelFit"] = {}
+        # S7 (2026-12-08): zone_id → start datetime of the zone barn's
+        # latest cycle. A model fitted BEFORE that date describes the
+        # PREVIOUS flock (bird mass / litter / brooder area all changed —
+        # z50 day-7 lesson). Refreshed with the models; used by
+        # zone_model_staleness() to drop p_ff to None (controller degrades
+        # to P+I HOLD, never a blind wrong feed-forward).
+        self._zone_flock_start: Dict[int, datetime] = {}
+        self._env_task: Optional[asyncio.Task] = None
+        self._fit_task: Optional[asyncio.Task] = None
         # MANIFEST state (per zone): activate_manifest() sets zone_id →
         # {since, p_star_pct}. Unlike boost and standby the anchor itself
         # lives in the DB (brooder_zone_anchor) because it is tuned over
@@ -3919,7 +4435,8 @@ class HeaterController:
     async def start(self) -> None:
         # Cancel leftover tasks from a prior incarnation (same pattern
         # as BrooderController / ZoneController).
-        for attr in ("_periodic_task", "_keepalive_task"):
+        for attr in ("_periodic_task", "_keepalive_task", "_deadman_task",
+                     "_env_task", "_fit_task"):
             t = getattr(self, attr, None)
             if t and not t.done():
                 t.cancel()
@@ -3947,6 +4464,20 @@ class HeaterController:
                 h.update_pid_setpoint()
         except Exception as e:
             logger.error(f"HeaterController: initial load failed: {e}")
+        # S4 (2026-12-06): re-arm persisted manual overrides BEFORE the
+        # keepalive task starts, so a boost/standby/estop that was active
+        # when the app died is honestly back within the first 4 s tick.
+        try:
+            await self.restore_overrides_from_db()
+        except Exception as e:
+            logger.error(f"HeaterController override restore failed: {e}")
+        # S2: warm the zone-model cache so the fit job (and S3's FF) has a
+        # value before its first DB round-trip. Missing model is tolerated
+        # everywhere (FF falls back to the old path).
+        try:
+            await self.reload_zone_models()
+        except Exception as e:
+            logger.error(f"HeaterController zone-model load failed: {e}")
         self._subscribe_mqtt()
         self._periodic_task = asyncio.create_task(self._periodic_loop())
         # v1.4.2 (server bug 3): mirror BrooderController's keepalive loop
@@ -3960,6 +4491,15 @@ class HeaterController:
         # commanded power value (no PID recompute, no DB hit) so the
         # firmware sees fresh /power packets and stays in MODE_NORMAL.
         self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+        # S4: deadman watchdog for continuous boosts (45′ remind / 90′
+        # auto-off). Harmless when no continuous boost is active — it
+        # just scans an empty verdict set every 30 s.
+        self._deadman_task = asyncio.create_task(self._deadman_loop())
+        # S2 knowledge jobs. Both are pure bookkeeping loops (classify +
+        # nightly fit) — they never publish, so a failure there cannot
+        # touch the control path.
+        self._env_task = asyncio.create_task(self._env_classify_loop())
+        self._fit_task = asyncio.create_task(self._model_fit_loop())
         logger.info(
             f"HeaterController started: {len(self.heaters)} heaters loaded "
             f"across {len(self.heaters_by_device)} device(s)"
@@ -3967,7 +4507,8 @@ class HeaterController:
 
     async def stop(self) -> None:
         self._running = False
-        for attr in ("_periodic_task",):
+        for attr in ("_periodic_task", "_keepalive_task", "_deadman_task",
+                     "_env_task", "_fit_task"):
             t = getattr(self, attr, None)
             if t and not t.done():
                 t.cancel()
@@ -4009,6 +4550,21 @@ class HeaterController:
             logger.error(f"HeaterController: load heaters failed: {e}")
             return
 
+        # F4 (2026-12-06): restore last-published power so a fresh Heater
+        # (post-restart or newly discovered) starts from the real pre-
+        # restart value instead of None/0. Only consulted for heaters we
+        # create in this pass — existing in-memory objects keep their
+        # volatile state untouched (Fix B rule above).
+        latest_power: Dict[int, int] = {}
+        try:
+            lp_rows = await db.fetch(
+                "SELECT heater_id, last_power_pct FROM brooder_heater_latest_power"
+            )
+            latest_power = {r["heater_id"]: int(r["last_power_pct"])
+                            for r in lp_rows}
+        except Exception as e:
+            logger.debug(f"HeaterController: latest-power restore skipped: {e}")
+
         seen: set[int] = set()
         for r in rows:
             hid = r["id"]
@@ -4028,6 +4584,14 @@ class HeaterController:
                     manual_setpoint=r["manual_setpoint"],
                     fallback_delta_c=float(r["fallback_delta_c"] or 0.0),
                 )
+                # None (not 0) when no cached row exists — keeps the
+                # keepalive gate honest until the first real command.
+                h.last_power_pct = latest_power.get(hid)
+                if h.last_power_pct is not None:
+                    # Match last_power_pct_recorded so the first tick does
+                    # not write a duplicate 'change' audit row for a power
+                    # level already in brooder_power_history.
+                    h.last_power_pct_recorded = h.last_power_pct
                 self.heaters[hid] = h
                 continue
             # Existing heater — mutate DB-derived config in place. Do NOT
@@ -4113,6 +4677,11 @@ class HeaterController:
             return  # Not in our heater registry — ZoneController/BrooderController
                     # may handle this device via legacy paths
 
+        # S7: mark the device as ALIVE for the keepalive gate (telemetry
+        # arrives every 2 s when the board is on — this timestamp is the
+        # cheapest possible liveness signal).
+        self._device_seen_at[device_code] = datetime.now(timezone.utc)
+
         # Schedule the per-heater tick on the main event loop (this
         # handler runs on paho-mqtt's IO thread).
         mqtt_client.schedule_coroutine(self._tick_device_heaters(device_code, payload))
@@ -4128,6 +4697,10 @@ class HeaterController:
         device_code = extract_device_code(topic)
         if not device_code:
             return
+        # S7: an explicit goodbye drops the keepalive gate immediately —
+        # no need to burn 10 min of publishes into a board the broker
+        # just declared offline.
+        self._device_seen_at.pop(device_code, None)
         # Mark all heaters for this device as offline (record audit row).
         for h in self.heaters_by_device.get(device_code, []):
             mqtt_client.schedule_coroutine(_record_power_change(
@@ -4163,8 +4736,11 @@ class HeaterController:
             zone_heaters = self.heaters_by_device.get(device_code) or []
             if not zone_heaters:
                 return
-            if any(h.power_publish_inhibited for h in zone_heaters):
-                return
+            # F8 (2026-12-06): the old device-level gate `any(inhibited)`
+            # froze the HEALTHY heater too — one rejected channel silenced
+            # the whole ESP. Inhibition is now handled per-heater inside
+            # the loop below (an inhibited heater keeps its last output;
+            # its siblings keep being controlled).
             now = datetime.now(timezone.utc)
             temp1 = payload.get('temp1')
             temp2 = payload.get('temp2')
@@ -4199,6 +4775,56 @@ class HeaterController:
             for h in zone_heaters:
                 if not h.enabled:
                     continue
+                # S4 (2026-12-06): emergency stop trumps EVERYTHING —
+                # boost, standby, controllers, and even the F8 inhibit
+                # (a latched stop means 0% whatever the PID wants). The
+                # owning controller is state-synced to 0 every tick so a
+                # release ramps up from 0 via slew instead of snapping.
+                if h.zone_id in self._estop:
+                    h.last_power_pct = 0
+                    h.last_published_at = now
+                    h._was_boosting = False
+                    h._was_standby = False
+                    h._was_manifest = False
+                    h._was_plus_time = False
+                    if h.last_pid_input is not None:
+                        if h.plus_time_pid is not None:
+                            h.plus_time_pid.sync_state_to_dispatched(
+                                0, h.last_pid_input)
+                        if h.manifest_pid is not None:
+                            h.manifest_pid.sync_state_to_dispatched(
+                                0, h.last_pid_input)
+                    per_heater_output[h.id] = 0
+                    if h.pid is not None:
+                        per_heater_sp[h.id] = h.pid.setpoint
+                    if h.last_power_pct_recorded != 0:
+                        h.last_power_pct_recorded = 0
+                        try:
+                            await _record_power_change(
+                                zone_id=h.zone_id, heater_id=h.id,
+                                device_code=h.device_code,
+                                channel=h.channel,
+                                power_pct=0,
+                                setpoint_c=(h.pid.setpoint
+                                            if h.pid else None),
+                                pid_input_c=h.last_pid_input,
+                                source='emergency_stop',
+                                note='estop latch — tick giữ 0%',
+                            )
+                        except Exception as e:
+                            logger.debug(f"estop tick audit failed: {e}")
+                    continue
+                if h.power_publish_inhibited:
+                    # F8: the firmware rejected this channel (heater
+                    # disabled). Keep its previous output in the payload
+                    # as-is — do NOT advance its PID (no wind-up against
+                    # an absent actuator) — while healthy siblings on the
+                    # same ESP keep being controlled.
+                    if h.last_power_pct is not None:
+                        per_heater_output[h.id] = h.last_power_pct
+                    if h.pid is not None:
+                        per_heater_sp[h.id] = h.pid.setpoint
+                    continue
                 # Tier-1: weighted-avg of sensors assigned to this heater.
                 # Tier-2: freshest member SHT40 minus this heater's
                 # fallback_delta_c.
@@ -4216,6 +4842,13 @@ class HeaterController:
                 # slowly slewing down from boost_pct/standby_pct.
                 boost_pct = self._boost_active_for_heater(h)
                 standby_pct = self._standby_active_for_heater(h) if boost_pct is None else None
+                # S2 (2026-12-06): open-loop test mode slots between the
+                # operator overrides and the controllers (standby > test >
+                # manifest > plus_time) — an experiment holds the zone at a
+                # fixed %, exactly like standby, but time-bounded.
+                test_pct = (self._test_active_for_heater(h)
+                            if boost_pct is None and standby_pct is None
+                            else None)
                 # 2026-10-01: MANIFEST holds power around the measured
                 # balanced-power anchor instead of hunting for a setpoint.
                 # It sits BELOW boost and standby in the chain and ABOVE
@@ -4223,20 +4856,38 @@ class HeaterController:
                 # of the loop for that zone — the operator asked for one
                 # controller issuing commands, not two.
                 #
-                # Priority chain: boost > standby > MANIFEST > PLUS TIME.
+                # S3 (2026-12-06): THERMAL slots between the operator
+                # overrides and MANIFEST — a thermal-enabled zone is owned
+                # by the unified feedforward law, so MANIFEST is bypassed
+                # (the observer also stops pushing its anchor for the zone).
+                #
+                # Priority chain:
+                #   boost > standby > TEST > THERMAL > MANIFEST > PLUS TIME.
                 #
                 # Heater.compute_power() / InverterTempController still exist
                 # for BrooderNode (member-node actuator path, ~line 1670) —
                 # that is a separate code path and is not affected here.
+                thermal_active = (
+                    boost_pct is None and standby_pct is None
+                    and test_pct is None
+                    and self._thermal_enabled_for_heater(h)
+                )
+                p_ff = env_class = None
+                if thermal_active:
+                    p_ff, env_class = self._thermal_inputs_for_heater(h)
                 manifest_pct = (self._manifest_active_for_heater(h)
                                 if boost_pct is None and standby_pct is None
+                                and test_pct is None and not thermal_active
                                 else None)
                 plus_time_active = (
                     boost_pct is None and standby_pct is None
-                    and manifest_pct is None
+                    and test_pct is None and manifest_pct is None
+                    and not thermal_active
                 )
                 is_boosting = boost_pct is not None
                 is_standby = standby_pct is not None
+                is_test = test_pct is not None
+                is_thermal = thermal_active
                 is_manifest = manifest_pct is not None
                 is_plus_time = plus_time_active
                 was_boosting = h._was_boosting
@@ -4279,6 +4930,9 @@ class HeaterController:
                     elif standby_pct is not None and h.last_power_pct != standby_pct:
                         h.last_power_pct = standby_pct
                         h.last_published_at = now
+                    elif test_pct is not None and h.last_power_pct != test_pct:
+                        h.last_power_pct = test_pct
+                        h.last_published_at = now
                     per_heater_output[h.id] = h.last_power_pct
                     per_heater_input[h.id] = temp
                     per_heater_sp[h.id] = h.pid.setpoint
@@ -4293,6 +4947,10 @@ class HeaterController:
                         hb_source = 'boost'
                     elif standby_pct is not None:
                         hb_source = 'standby'
+                    elif test_pct is not None:
+                        hb_source = 'test_mode'
+                    elif is_thermal:
+                        hb_source = 'thermal'
                     elif is_manifest:
                         hb_source = 'manifest'
                     else:
@@ -4305,6 +4963,7 @@ class HeaterController:
                     h._was_boosting = is_boosting
                     h._was_standby = is_standby
                     h._was_plus_time = is_plus_time
+                    h._was_thermal = is_thermal
                     h._was_manifest = is_manifest
                     continue
 
@@ -4327,15 +4986,22 @@ class HeaterController:
                 # the zone. Both are advanced under an override, so switching a
                 # zone between them is a bookkeeping change, not a control
                 # transient.
-                controller = 'manifest' if is_manifest else 'plus_time'
+                controller = ('thermal' if is_thermal
+                              else 'manifest' if is_manifest else 'plus_time')
 
-                def _compute_controller(t: float) -> int:
+                def _compute_controller(t: float) -> Optional[int]:
+                    if is_thermal:
+                        return h.compute_power_thermal(t, p_ff, env_class)
                     if is_manifest:
                         return h.compute_power_manifest(t, manifest_pct)
                     return h.compute_power_plus_time(t)
 
                 def _sync_controller(dispatched: float, t: float) -> None:
-                    if is_manifest:
+                    if is_thermal:
+                        if h.thermal_pid is not None:
+                            h.thermal_pid.sync_state_to_dispatched(
+                                dispatched, t, p_ff=p_ff)
+                    elif is_manifest:
                         if h.manifest_pid is not None:
                             h.manifest_pid.sync_state_to_dispatched(dispatched, t)
                     elif h.plus_time_pid is not None:
@@ -4345,8 +5011,10 @@ class HeaterController:
                     # Boost + controller coordination: both compute, dispatch =
                     # max(boost, controller). Sync the controller's state to the
                     # dispatched level so the Boost exit is not a snap.
+                    # THERMAL may honestly return None (no model AND no prior
+                    # dispatched power) — boost then stands alone.
                     ctrl_out = _compute_controller(temp)
-                    out_pct = max(boost_pct, ctrl_out)
+                    out_pct = boost_pct if ctrl_out is None else max(boost_pct, ctrl_out)
                     _sync_controller(out_pct, temp)
                     # Source label: whichever contributed the dispatched value
                     if out_pct == boost_pct:
@@ -4364,6 +5032,41 @@ class HeaterController:
                     out_pct = standby_pct
                     source = 'standby'
                     note = 'chờ gà - low-power standby'
+                elif test_pct is not None:
+                    # S2 open-loop test — fixed % (same coordination as
+                    # standby: controller stays advanced + synced so the
+                    # test exit resumes smoothly).
+                    _compute_controller(temp)
+                    _sync_controller(test_pct, temp)
+                    out_pct = test_pct
+                    source = 'test_mode'
+                    note = 'test mode open-loop'
+                elif is_thermal:
+                    out_pct = h.compute_power_thermal(temp, p_ff, env_class)
+                    if out_pct is None:
+                        # Cold start: no zone model AND no previously
+                        # dispatched power — the law refuses a blind
+                        # default. One tick on the PLUS TIME floor with
+                        # an honest note; the next tick takes over as soon
+                        # as p_ff or last_power_pct exists.
+                        out_pct = h.compute_power_plus_time(temp)
+                        is_thermal = False
+                        source = 'plus_time'
+                        note = ('THERMAL: chưa có model + công suất cũ — '
+                                'fallback PLUS TIME 1 tick')
+                    else:
+                        source = 'thermal'
+                        # S3 plan: term decomposition in the audit note —
+                        # the actuator_log row alone answers "why this %".
+                        d = h.thermal_pid.decomposition()
+                        pff_s = (f"{d['p_ff']:.0f}%"
+                                 if d['p_ff'] is not None else "—")
+                        note = (f"THERMAL — P_ff={pff_s} "
+                                f"trim={d['p_trim']:+.1f} I={d['i']:+.1f}%"
+                                + (f" [đóng I: {d['env_frozen']}]"
+                                   if d['env_frozen'] else ""))
+                        if env_class == "env_hot":
+                            note += " — nắng, không chống trời"
                 elif is_manifest:
                     out_pct = _compute_controller(temp)
                     source = 'manifest'
@@ -4385,6 +5088,7 @@ class HeaterController:
                 h._was_boosting = is_boosting
                 h._was_standby = is_standby
                 h._was_plus_time = is_plus_time
+                h._was_thermal = is_thermal
                 h._was_manifest = is_manifest
                 h.last_pid_input = temp
                 h.last_pid_input_at = now
@@ -4444,13 +5148,27 @@ class HeaterController:
                 "ts":       now.isoformat(),
             }
             # Phase 1 (2026-09-27): cmd_id for ack round-trip.
+            # F9: per-heater rows so brooder_actuator_log records the
+            # actual pid_input of EVERY channel — the old aggregate call
+            # could only carry the first heater's input.
+            tick_rows = []
+            for hid, pct in per_heater_output.items():
+                hh = self.heaters.get(hid)
+                if hh is None:
+                    continue
+                tick_rows.append({
+                    "heater_id": hid, "channel": hh.channel,
+                    "power_pct": int(pct),
+                    "pid_input_c": per_heater_input.get(hid),
+                })
             payload_out["cmd_id"] = cmd_ack_tracker.register_send(
                 device_code=device_code, channel=0,  # multi-heater: 0 = all channels
                 zone_id=zone_id, heater_id=None,
                 power_pct=int(avg),
                 setpoint_c=avg_sp,
-                pid_input_c=next(iter(per_heater_input.values()), None),
+                pid_input_c=None,
                 source='pid',
+                heater_rows=tick_rows,
             )
             topic = f"cfarm/brooder-{device_code}/power"
             mqtt_client.publish(topic, payload_out, qos=1)
@@ -4627,6 +5345,12 @@ class HeaterController:
     # firmware's FAILSAFE_TIMEOUT_MS expire.
 
     KEEPALIVE_INTERVAL_S = 4
+    # S7 (2026-12-08): silence window after which a device counts as
+    # "off between flocks" and keepalive stops. 10 min tolerates WiFi
+    # blips / short reboots (a board back online republishes telemetry
+    # within 2 s and keepalive resumes on the next 4 s tick — long before
+    # the firmware's own 60 s failsafe window matters).
+    KEEPALIVE_IDLE_GRACE_S = 600
 
     async def _keepalive_loop(self) -> None:
         while self._running:
@@ -4651,20 +5375,32 @@ class HeaterController:
         channels (ch1, ch2, …) plus the max-setpoint reference (v1.4.2
         server bug 6 — same logic as _tick_device_heaters uses).
         """
+        now = datetime.now(timezone.utc)
         for code, hs in self.heaters_by_device.items():
             if not hs:
                 continue
-            # v1.5.4: skip when firmware has signaled heater_disabled via
-            # cmd_ack (any heater on this device). Mirrors the gate in
-            # _tick_device_heaters — without this, keepalive would keep
-            # publishing forever and wind up the PID integral against
-            # an absent actuator.
-            if any(h.power_publish_inhibited for h in hs):
+            # S7 (2026-12-08): never heard from / silent > GRACE → the
+            # board is OFF (between flocks, or dead). Publishing into the
+            # void every 4 s achieves nothing (firmware isn't listening)
+            # and each attempt logged a 'sent'→'timeout' actuator_log row
+            # — 167k junk rows in 2 days while both barns rested.
+            seen = self._device_seen_at.get(code)
+            if seen is None or (now - seen).total_seconds() > \
+                    self.KEEPALIVE_IDLE_GRACE_S:
                 continue
+            # F8 (2026-12-06): the old device-level `any(inhibited)` gate
+            # silenced healthy channels too. An inhibited heater now
+            # re-publishes its frozen last value in the per-heater loop
+            # below (NVS stays current, no PID advance — the tick loop
+            # already refuses to advance an inhibited heater's PID).
             # Skip if no PID has run yet on any heater — first publish is
             # gated on telemetry arrival and there'd be no payload to keep
-            # alive.
-            if any(h.last_power_pct is None for h in hs):
+            # alive. S4: an estopped heater is pinned to 0 without needing
+            # a prior PID run, so it does not block the device (and the
+            # latched 0% must keep being published or the firmware
+            # failsafe would override the operator's stop with 40%).
+            if any(h.last_power_pct is None and h.zone_id not in self._estop
+                   for h in hs):
                 continue
             # Build per-channel payload + max-setpoint (mirrors the
             # _tick_device_heaters payload shape so the firmware doesn't
@@ -4673,24 +5409,49 @@ class HeaterController:
             setpoints: List[float] = []
             any_boost = False
             any_standby = False
+            any_test = False
+            any_thermal = False
             any_manifest = False
+            any_estop = False
             for h in hs:
-                # Priority: boost > standby > last_power_pct (the owning
-                # controller — MANIFEST or PLUS TIME). The keepalive must
-                # know about every override that can change what the
+                # Priority: ESTOP > boost > standby > last_power_pct (the
+                # owning controller — MANIFEST or PLUS TIME). The keepalive
+                # must know about every override that can change what the
                 # controller last published, or it will fight the dispatch
                 # every 4 seconds.
+                if h.zone_id in self._estop:
+                    channels[f"ch{h.channel}"] = 0
+                    any_estop = True
+                    continue
+                if h.power_publish_inhibited:
+                    # F8: frozen channel re-publishes its last value only —
+                    # no override resolution, keeps the payload complete
+                    # for the firmware's per-channel NVS write.
+                    channels[f"ch{h.channel}"] = int(h.last_power_pct)
+                    if h.pid is not None:
+                        setpoints.append(h.pid.setpoint)
+                    continue
                 boost_pct = self._boost_active_for_heater(h)
                 standby_pct = self._standby_active_for_heater(h) if boost_pct is None else None
+                test_pct = (self._test_active_for_heater(h)
+                            if boost_pct is None and standby_pct is None
+                            else None)
                 if boost_pct is not None:
                     channels[f"ch{h.channel}"] = boost_pct
                     any_boost = True
                 elif standby_pct is not None:
                     channels[f"ch{h.channel}"] = standby_pct
                     any_standby = True
+                elif test_pct is not None:
+                    channels[f"ch{h.channel}"] = test_pct
+                    any_test = True
                 else:
                     channels[f"ch{h.channel}"] = int(h.last_power_pct)
-                    if h.zone_id in self._manifest:
+                    # S3: last_power_pct IS the ThermalController output on
+                    # a thermal zone — just label the payload honestly.
+                    if self._thermal_enabled_for_heater(h):
+                        any_thermal = True
+                    elif h.zone_id in self._manifest:
                         any_manifest = True
                 if h.pid is not None:
                     setpoints.append(h.pid.setpoint)
@@ -4702,13 +5463,22 @@ class HeaterController:
                 "ts":       datetime.now(timezone.utc).isoformat(),
                 "keepalive": True,
             }
-            if any_boost:
+            if any_estop:
+                payload_out["emergency_stop"] = True
+            elif any_boost:
                 payload_out["boost"] = True
             elif any_standby:
                 payload_out["standby"] = True
+            elif any_test:
+                payload_out["test_mode"] = True
+            elif any_thermal:
+                payload_out["thermal"] = True
             elif any_manifest:
                 payload_out["manifest"] = True
             # Phase 1 (2026-09-27): cmd_id for ack round-trip.
+            # F9: per-heater rows — honest logging covers keepalives too
+            # (a silent keepalive streak is exactly the "chết im lặng"
+            # signal the operator needs in the log, not just in push).
             payload_out["cmd_id"] = cmd_ack_tracker.register_send(
                 device_code=code, channel=0,
                 zone_id=hs[0].zone_id if hs else None,
@@ -4717,6 +5487,12 @@ class HeaterController:
                 setpoint_c=max_sp,
                 pid_input_c=None,
                 source='keepalive',
+                heater_rows=[
+                    {"heater_id": h.id, "channel": h.channel,
+                     "power_pct": channels[f"ch{h.channel}"],
+                     "pid_input_c": None}
+                    for h in hs if f"ch{h.channel}" in channels
+                ],
             )
             topic = f"cfarm/brooder-{code}/power"
             try:
@@ -4760,21 +5536,30 @@ class HeaterController:
     # is the failsafe for the worst case (server crash mid-boost).
 
     async def activate_boost(self, zone_id: int, duration_s: int,
-                              power_pct: int) -> Dict:
+                              power_pct: int, *, continuous: bool = False,
+                              activated_by: Optional[str] = None) -> Dict:
         """Set or clear a zone-level boost.
 
         duration_s == 0 → cancel immediately.
-        duration_s ∈ [1, 60] → override all enabled heaters in zone to
-                                 power_pct for that duration.
+        duration_s ∈ [1, BOOST_MAX_DURATION_S=14400] → override all
+            enabled heaters in zone to power_pct for that duration.
+        continuous=True → until is the 4h HARD backstop regardless of
+            duration_s, and a deadman watches operator acks: 45′
+            unacked → push reminder, 90′ unacked → auto-clear (S4,
+            2026-12-06). The backstop means even a fully unattended
+            continuous boost cannot run away forever.
         Activating a boost implicitly cancels any active standby (boost
         is the operator's "ignore the standby, preheat now" intent).
+        State is persisted to brooder_zone_override_state so it survives
+        an app restart mid-boost (S4 — "chết im lặng" fix).
         """
-        if duration_s < 0 or duration_s > 60:
-            raise ValueError("duration_s must be 0..60")
+        if duration_s < 0 or duration_s > BOOST_MAX_DURATION_S:
+            raise ValueError(f"duration_s must be 0..{BOOST_MAX_DURATION_S}")
         if power_pct < 1 or power_pct > 100:
             raise ValueError("power_pct must be 1..100")
         if duration_s == 0:
             self._boost.pop(zone_id, None)
+            await self._clear_override(zone_id, "boost")
             return {
                 "zone_id":         zone_id,
                 "boost_active":    False,
@@ -4783,52 +5568,120 @@ class HeaterController:
                 "seconds_remaining": 0,
             }
         # boost supersedes standby
-        self._standby.pop(zone_id, None)
-        until = datetime.now(timezone.utc) + timedelta(seconds=duration_s)
+        if self._standby.pop(zone_id, None) is not None:
+            await self._clear_override(zone_id, "standby")
+        now = datetime.now(timezone.utc)
+        backstop_s = (BOOST_CONTINUOUS_BACKSTOP_S if continuous
+                      else duration_s)
+        until = now + timedelta(seconds=backstop_s)
+        note_label = "continuous" if continuous else f"timed {duration_s}s"
         self._boost[zone_id] = {
-            "until":     until,
-            "power_pct": int(power_pct),
+            "until":        until,
+            "power_pct":    int(power_pct),
+            "continuous":   bool(continuous),
+            "started_at":   now,
+            "ack_at":       now,
+            "reminded_at":  None,
+            "activated_by": activated_by,
+            "note_label":   note_label,
         }
+        await self._persist_override(
+            zone_id, "boost",
+            power_pct=int(power_pct), until_at=until, started_at=now,
+            ack_at=now, activated_by=activated_by, note=note_label,
+        )
         logger.info(
             f"HeaterController boost: zone={zone_id} until={until.isoformat()} "
             f"power={power_pct}% duration={duration_s}s"
+            f"{' CONTINUOUS(deadman 45/90)' if continuous else ''}"
         )
         return {
             "zone_id":         zone_id,
             "boost_active":    True,
             "boost_until":     until.isoformat(),
             "boost_power_pct": int(power_pct),
-            "seconds_remaining": duration_s,
+            "seconds_remaining": duration_s if not continuous else backstop_s,
+            "continuous":      bool(continuous),
+            "boost_started_at": now.isoformat(),
+            "boost_ack_at":    now.isoformat(),
+            "deadman_reminded_at": None,
+        }
+
+    async def ack_boost(self, zone_id: int,
+                        *, activated_by: Optional[str] = None) -> Dict:
+        """Reset the deadman clock on an active boost (POST .../boost/ack)."""
+        info = self._boost.get(zone_id)
+        if info is None:
+            raise ValueError("Zone không có boost đang chạy để xác nhận")
+        now = datetime.now(timezone.utc)
+        info["ack_at"] = now
+        info["reminded_at"] = None
+        await self._persist_override(
+            zone_id, "boost",
+            power_pct=int(info["power_pct"]), until_at=info["until"],
+            started_at=info.get("started_at"), ack_at=now,
+            activated_by=activated_by or info.get("activated_by"),
+            note=info.get("note_label")
+            or ("continuous" if info.get("continuous") else "timed"),
+        )
+        logger.info("HeaterController boost zone=%s acked — deadman reset",
+                    zone_id)
+        return self.get_boost_state(zone_id)
+
+    def _boost_expired_payload(self, zone_id: int) -> Dict:
+        return {
+            "zone_id":          zone_id,
+            "boost_active":     False,
+            "boost_until":      None,
+            "boost_power_pct":  None,
+            "seconds_remaining": 0,
+            "continuous":       False,
+            "boost_started_at": None,
+            "boost_ack_at":     None,
+            "deadman_reminded_at": None,
         }
 
     def get_boost_state(self, zone_id: int) -> Dict:
         """Returns current boost state; auto-cleans expired entries."""
         info = self._boost.get(zone_id)
         if info is None:
-            return {
-                "zone_id":          zone_id,
-                "boost_active":     False,
-                "boost_until":      None,
-                "boost_power_pct":  None,
-                "seconds_remaining": 0,
-            }
+            return self._boost_expired_payload(zone_id)
         now = datetime.now(timezone.utc)
         if info["until"] <= now:
-            self._boost.pop(zone_id, None)
-            return {
-                "zone_id":          zone_id,
-                "boost_active":     False,
-                "boost_until":      None,
-                "boost_power_pct":  None,
-                "seconds_remaining": 0,
-            }
+            self._expire_boost(zone_id, reason="backstop hết hạn")
+            return self._boost_expired_payload(zone_id)
         return {
             "zone_id":          zone_id,
             "boost_active":     True,
             "boost_until":      info["until"].isoformat(),
             "boost_power_pct":  int(info["power_pct"]),
             "seconds_remaining": int((info["until"] - now).total_seconds()),
+            "continuous":       bool(info.get("continuous")),
+            "boost_started_at": (info["started_at"].isoformat()
+                                 if info.get("started_at") else None),
+            "boost_ack_at":     (info["ack_at"].isoformat()
+                                 if info.get("ack_at") else None),
+            "deadman_reminded_at": (info["reminded_at"].isoformat()
+                                    if info.get("reminded_at") else None),
         }
+
+    def _expire_boost(self, zone_id: int, *, reason: str) -> None:
+        """Pop an expired/forced boost and clear its persisted row.
+
+        Sync callers (tick, keepalive — 4s hot path) cannot await, so the
+        DB clear is scheduled fire-and-forget. Losing that INSERT only
+        leaves a stale row which restore re-checks against until_at, so
+        the pattern is safe.
+        """
+        if self._boost.pop(zone_id, None) is None:
+            return
+        logger.info("HeaterController boost zone=%s expired (%s)",
+                    zone_id, reason)
+        try:
+            asyncio.get_running_loop().create_task(
+                self._clear_override(zone_id, "boost"))
+        except RuntimeError:
+            pass  # no loop (unit test) — row self-heals via until_at
 
     def _boost_active_for_heater(self, h: Heater) -> Optional[int]:
         """If zone h.zone_id has an active boost, returns the override pct;
@@ -4839,7 +5692,7 @@ class HeaterController:
         if info is None:
             return None
         if info["until"] <= datetime.now(timezone.utc):
-            self._boost.pop(h.zone_id, None)
+            self._expire_boost(h.zone_id, reason="hết hạn theo until")
             return None
         return int(info["power_pct"])
 
@@ -4879,6 +5732,11 @@ class HeaterController:
                 zone_id=zone_id, heater_id=None,
                 power_pct=avg, setpoint_c=max_sp,
                 pid_input_c=None, source='boost',
+                heater_rows=[
+                    {"heater_id": h.id, "channel": h.channel,
+                     "power_pct": boost_pct, "pid_input_c": None}
+                    for h in hs
+                ],
             )
             topic = f"cfarm/brooder-{code}/power"
             try:
@@ -4917,7 +5775,8 @@ class HeaterController:
     # one implicitly cancels the other.
 
     async def activate_standby(self, zone_id: int, enabled: bool,
-                               power_pct: int) -> Dict:
+                               power_pct: int, *,
+                               activated_by: Optional[str] = None) -> Dict:
         """Set or clear a zone-level standby.
 
         enabled=True  → override all enabled heaters in zone to power_pct
@@ -4930,6 +5789,7 @@ class HeaterController:
             was_active = self._standby.pop(zone_id, None) is not None
             if was_active:
                 logger.info(f"HeaterController standby: zone={zone_id} cancelled")
+            await self._clear_override(zone_id, "standby")
             return {
                 "zone_id":            zone_id,
                 "standby_active":     False,
@@ -4937,12 +5797,18 @@ class HeaterController:
                 "standby_power_pct":  None,
             }
         # standby supersedes boost (mutual exclusion)
-        self._boost.pop(zone_id, None)
+        if self._boost.pop(zone_id, None) is not None:
+            await self._clear_override(zone_id, "boost")
         now = datetime.now(timezone.utc)
         self._standby[zone_id] = {
             "since":     now,
             "power_pct": int(power_pct),
         }
+        await self._persist_override(
+            zone_id, "standby",
+            power_pct=int(power_pct), until_at=None, started_at=now,
+            activated_by=activated_by, note="chờ gà",
+        )
         logger.info(
             f"HeaterController standby: zone={zone_id} power={power_pct}% "
             f"(cancelled any active boost)"
@@ -4978,6 +5844,370 @@ class HeaterController:
         if info is None:
             return None
         return int(info["power_pct"])
+
+    # ── S4 (2026-12-06): override persistence + deadman + emergency stop ──
+    #
+    # All manual overrides (boost/standby/emergency_stop, test_mode in S2)
+    # are mirrored to brooder_zone_override_state so an app restart RESUMES
+    # exactly what the operator set instead of silently reverting to PID —
+    # the "chết im lặng" failure the operator flagged. Persistence is
+    # best-effort: a DB failure logs a warning and the in-memory override
+    # keeps controlling; the row (if any) self-heals via until_at on the
+    # next restore.
+
+    async def _persist_override(self, zone_id: int, kind: str, *,
+                                power_pct: Optional[int] = None,
+                                until_at: Optional[datetime] = None,
+                                started_at: Optional[datetime] = None,
+                                ack_at: Optional[datetime] = None,
+                                reminded_at: Optional[datetime] = None,
+                                activated_by: Optional[str] = None,
+                                note: Optional[str] = None) -> None:
+        if not db.pool:
+            return
+        try:
+            await db.execute(
+                """
+                INSERT INTO brooder_zone_override_state
+                    (zone_id, kind, power_pct, until_at, started_at,
+                     ack_at, deadman_reminded_at, activated_by, note,
+                     updated_at)
+                VALUES ($1, $2, $3, $4, COALESCE($5, NOW()), $6, $7, $8, $9,
+                        NOW())
+                ON CONFLICT (zone_id, kind) DO UPDATE SET
+                    power_pct           = EXCLUDED.power_pct,
+                    until_at            = EXCLUDED.until_at,
+                    started_at          = EXCLUDED.started_at,
+                    ack_at              = EXCLUDED.ack_at,
+                    deadman_reminded_at = EXCLUDED.deadman_reminded_at,
+                    activated_by        = EXCLUDED.activated_by,
+                    note                = EXCLUDED.note,
+                    updated_at          = NOW()
+                """,
+                zone_id, kind, power_pct, until_at, started_at,
+                ack_at, reminded_at, activated_by, note,
+            )
+        except Exception as e:
+            logger.warning(
+                "override persist failed (zone=%s kind=%s): %s",
+                zone_id, kind, e,
+            )
+
+    async def _clear_override(self, zone_id: int, kind: str) -> None:
+        if not db.pool:
+            return
+        try:
+            await db.execute(
+                "DELETE FROM brooder_zone_override_state "
+                "WHERE zone_id = $1 AND kind = $2",
+                zone_id, kind,
+            )
+        except Exception as e:
+            logger.warning(
+                "override clear failed (zone=%s kind=%s): %s",
+                zone_id, kind, e,
+            )
+
+    async def restore_overrides_from_db(self) -> None:
+        """Re-arm boost/standby/emergency_stop after a restart (S4).
+
+        Mirrors restore_manifest_from_db: this is WHY the old "in-memory
+        only, restart = lost" comments are gone — the operator decision of
+        2026-12-06 is that a manual override is durable intent, not
+        transient state. Expired boost/test_mode rows are dropped, not
+        resurrected.
+        """
+        if not db.pool:
+            return
+        rows = await db.fetch(
+            "SELECT zone_id, kind, power_pct, until_at, started_at, ack_at, "
+            "       deadman_reminded_at, activated_by, note "
+            "FROM brooder_zone_override_state"
+        )
+
+        def _dt(v):
+            if not isinstance(v, datetime):
+                return None
+            return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+
+        now = datetime.now(timezone.utc)
+        restored = {"boost": 0, "standby": 0, "emergency_stop": 0,
+                    "test_mode": 0}
+        for r in rows:
+            zid = int(r["zone_id"])
+            kind = r["kind"]
+            started = _dt(r["started_at"]) or now
+            if kind == "boost":
+                until = _dt(r["until_at"])
+                if until is None or until <= now or r["power_pct"] is None:
+                    await self._clear_override(zid, "boost")
+                    continue
+                note = r["note"] or ""
+                self._boost[zid] = {
+                    "until": until,
+                    "power_pct": int(r["power_pct"]),
+                    "continuous": note.startswith("continuous"),
+                    "started_at": started,
+                    "ack_at": _dt(r["ack_at"]) or started,
+                    "reminded_at": _dt(r["deadman_reminded_at"]),
+                    "activated_by": r["activated_by"],
+                    "note_label": note,
+                }
+                restored["boost"] += 1
+            elif kind == "standby":
+                if r["power_pct"] is None:
+                    await self._clear_override(zid, "standby")
+                    continue
+                self._standby[zid] = {
+                    "since": started,
+                    "power_pct": int(r["power_pct"]),
+                }
+                restored["standby"] += 1
+            elif kind == "emergency_stop":
+                self._estop[zid] = {
+                    "since": started,
+                    "note": r["note"],
+                    "activated_by": r["activated_by"],
+                }
+                restored["emergency_stop"] += 1
+            elif kind == "test_mode":
+                # S2: a time-boxed experiment survives a restart until its
+                # until_at — mid-run kill must not silently resume PID and
+                # corrupt the cooling curve the operator is measuring.
+                until = _dt(r["until_at"])
+                if until is None or until <= now or r["power_pct"] is None:
+                    await self._clear_override(zid, "test_mode")
+                    continue
+                self._test[zid] = {
+                    "until": until,
+                    "power_pct": int(r["power_pct"]),
+                    "started_at": started,
+                    "note": r["note"],
+                    "activated_by": r["activated_by"],
+                }
+                restored["test_mode"] += 1
+        if any(restored.values()):
+            logger.info(
+                "Overrides restored from brooder_zone_override_state: "
+                "boost=%d standby=%d emergency_stop=%d test_mode=%d",
+                restored["boost"], restored["standby"],
+                restored["emergency_stop"], restored["test_mode"],
+            )
+            for zid, info in self._boost.items():
+                logger.info(
+                    "  boost zone=%s: %.0f%% until %s%s",
+                    zid, info["power_pct"],
+                    info["until"].isoformat(),
+                    " (continuous — deadman from %s)"
+                    % (info["ack_at"].isoformat(),)
+                    if info.get("continuous") else "",
+                )
+            for zid in self._estop:
+                logger.warning("  EMERGENCY STOP still latched on zone %s", zid)
+
+    # ── deadman ────────────────────────────────────────────────
+
+    def _deadman_scan(self, now: datetime) -> List[List[Tuple]]:
+        """Pure scan (clock injected): per active boost → verdict list.
+        [(zone_id, 'remind'|'auto_off'), ...]. Testable without DB/loop.
+        """
+        actions = []
+        for zid, info in self._boost.items():
+            verdict = evaluate_boost_deadman(info, now)
+            if verdict:
+                actions.append((zid, verdict))
+        return actions
+
+    async def _deadman_loop(self) -> None:
+        """30 s watch on continuous boosts (S4): 45′ unacked → push
+        reminder (once), 90′ unacked → auto-clear + push. The reminder is
+        deduped by reminded_at (persisted, so it survives a restart
+        mid-window); the auto-off goes through _expire_boost so the
+        persisted row and the in-memory dict leave together.
+        """
+        while self._running:
+            try:
+                await asyncio.sleep(DEADMAN_TICK_S)
+                now = datetime.now(timezone.utc)
+                for zid, verdict in self._deadman_scan(now):
+                    info = self._boost.get(zid)
+                    if info is None:
+                        continue
+                    if verdict == "remind":
+                        info["reminded_at"] = now
+                        await self._persist_override(
+                            zid, "boost",
+                            power_pct=int(info["power_pct"]),
+                            until_at=info["until"],
+                            started_at=info.get("started_at"),
+                            ack_at=info.get("ack_at"),
+                            reminded_at=now,
+                            activated_by=info.get("activated_by"),
+                            note=info.get("note_label") or "continuous",
+                        )
+                        mins = int((now - (info.get("ack_at") or now)
+                                    ).total_seconds() // 60)
+                        left = max(0, int(DEADMAN_AUTOOFF_S // 60) - mins)
+                        await self._push_operator_alert(
+                            "warning",
+                            f"Úm zone {zid}: boost {info['power_pct']}% "
+                            f"liên tục {mins}′ chưa ai xác nhận — tự tắt sau "
+                            f"{left}′. Bấm Xác nhận trên app để giữ.",
+                        )
+                    elif verdict == "auto_off":
+                        power = info["power_pct"]
+                        self._expire_boost(zid, reason="deadman 90′ không ack")
+                        await self._push_operator_alert(
+                            "danger",
+                            f"Úm zone {zid}: boost {power}% TỰ TẮT sau 90′ "
+                            f"không xác nhận (deadman). Kiểm tra đàn ngay.",
+                        )
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"boost deadman loop error: {e}", exc_info=True)
+
+    async def _push_operator_alert(self, severity: str, message: str) -> None:
+        """Push via notification_service (local web-push; dedup lives in
+        notification_history + the reminded_at flag, not here)."""
+        try:
+            from src.iot.notification_service import notification_service
+            await notification_service.send_alert(severity, message)
+        except Exception as e:
+            logger.warning("deadman push failed (%s): %s", severity, e)
+
+    # ── emergency stop ─────────────────────────────────────────
+
+    def _estop_active_for_heater(self, h: Heater) -> bool:
+        return h.zone_id in self._estop
+
+    async def activate_emergency_stop(self, zone_id: int, *,
+                                      note: Optional[str] = None,
+                                      activated_by: Optional[str] = None,
+                                      ) -> Dict:
+        """Latch a zone to 0% on every heater — above boost in the chain.
+
+        The entry stays in self._estop until release_emergency_stop()
+        (require_admin). Boost/standby entries are NOT cancelled: the stop
+        wins while latched, and whatever was still valid resumes on
+        release (a long stop usually means the boost has expired anyway —
+        until_at cleans it). Controllers are synced to 0 so the release
+        ramps up via slew instead of snapping to the pre-stop level.
+
+        Firmware caveat (documented on the route + UI): if the SERVER dies
+        while latched, the ESP32 60s no-command failsafe drives heaters to
+        FAILSAFE_POWER_PCT=40. A server-side stop cannot override the
+        firmware's own failsafe design.
+        """
+        now = datetime.now(timezone.utc)
+        self._estop[zone_id] = {
+            "since": now, "note": note, "activated_by": activated_by,
+        }
+        await self._persist_override(
+            zone_id, "emergency_stop",
+            power_pct=0, until_at=None, started_at=now,
+            activated_by=activated_by, note=note,
+        )
+        logger.warning(
+            "EMERGENCY STOP latched zone=%s by=%s note=%s",
+            zone_id, activated_by, note,
+        )
+        try:
+            await self._force_estop_publish(zone_id)
+        except Exception as e:
+            logger.error(f"estop publish zone={zone_id} failed: {e}")
+        return self.get_emergency_stop_state(zone_id)
+
+    async def release_emergency_stop(self, zone_id: int) -> Dict:
+        if self._estop.pop(zone_id, None) is None:
+            raise ValueError("Zone không bị dừng nóng — không có gì để nhả")
+        await self._clear_override(zone_id, "emergency_stop")
+        logger.warning("EMERGENCY STOP released zone=%s — control resumes "
+                       "(slew ramp from 0%%)", zone_id)
+        return self.get_emergency_stop_state(zone_id)
+
+    def get_emergency_stop_state(self, zone_id: int) -> Dict:
+        info = self._estop.get(zone_id)
+        if info is None:
+            return {"zone_id": zone_id, "emergency_stop": False,
+                    "since": None, "note": None, "activated_by": None}
+        return {
+            "zone_id": zone_id,
+            "emergency_stop": True,
+            "since": info["since"].isoformat(),
+            "note": info.get("note"),
+            "activated_by": info.get("activated_by"),
+        }
+
+    async def _force_estop_publish(self, zone_id: int) -> None:
+        """Push 0% immediately to every enabled heater in the latched zone
+        (same one-shot pattern as _force_boost_publish — don't wait for the
+        next telemetry tick). Also syncs the owning controller state to 0.
+        """
+        now = datetime.now(timezone.utc)
+        by_device: Dict[str, List[Heater]] = {}
+        for h in self.heaters.values():
+            if h.zone_id != zone_id or not h.enabled:
+                continue
+            by_device.setdefault(h.device_code, []).append(h)
+        for code, hs in by_device.items():
+            channels = {f"ch{h.channel}": 0 for h in hs}
+            max_sp = max(
+                (h.pid.setpoint for h in hs if h.pid),
+                default=DEFAULT_SETPOINT_C,
+            )
+            payload_out = {
+                **channels,
+                "power":          0,
+                "setpoint":       round(max_sp, 2),
+                "ts":             now.isoformat(),
+                "emergency_stop": True,
+            }
+            payload_out["cmd_id"] = cmd_ack_tracker.register_send(
+                device_code=code, channel=0,
+                zone_id=zone_id, heater_id=None,
+                power_pct=0, setpoint_c=max_sp,
+                pid_input_c=None, source='emergency_stop',
+                heater_rows=[
+                    {"heater_id": h.id, "channel": h.channel,
+                     "power_pct": 0, "pid_input_c": None}
+                    for h in hs
+                ],
+            )
+            topic = f"cfarm/brooder-{code}/power"
+            try:
+                mqtt_client.publish(topic, payload_out, qos=1)
+            except Exception as e:
+                logger.debug(f"estop publish {code} failed: {e}")
+            for h in hs:
+                h.last_power_pct = 0
+                h.last_published_at = now
+                h._was_boosting = False
+                h._was_standby = False
+                h._was_manifest = False
+                # Sync the owning controller to the dispatched 0 so the
+                # release ramps from 0 rather than snapping to whatever
+                # the controller wanted before the stop.
+                if h.last_pid_input is not None:
+                    if h.plus_time_pid is not None:
+                        h.plus_time_pid.sync_state_to_dispatched(
+                            0, h.last_pid_input)
+                    if h.manifest_pid is not None:
+                        h.manifest_pid.sync_state_to_dispatched(
+                            0, h.last_pid_input)
+                try:
+                    await _record_power_change(
+                        zone_id=h.zone_id, heater_id=h.id,
+                        device_code=h.device_code, channel=h.channel,
+                        power_pct=0,
+                        setpoint_c=h.pid.setpoint if h.pid else None,
+                        pid_input_c=h.last_pid_input,
+                        source='emergency_stop',
+                        note='dừng nóng khẩn cấp — latch tới khi release',
+                    )
+                    h.last_power_pct_recorded = 0
+                except Exception as e:
+                    logger.debug(f"estop audit insert failed: {e}")
 
     # ── MANIFEST ─────────────────────────────────────────────────────
     #
@@ -5271,6 +6501,11 @@ class HeaterController:
                 zone_id=zone_id, heater_id=None,
                 power_pct=avg, setpoint_c=max_sp,
                 pid_input_c=None, source='standby',
+                heater_rows=[
+                    {"heater_id": h.id, "channel": h.channel,
+                     "power_pct": standby_pct, "pid_input_c": None}
+                    for h in hs
+                ],
             )
             topic = f"cfarm/brooder-{code}/power"
             try:
@@ -5441,12 +6676,14 @@ class HeaterController:
         """Set/clear manual_setpoint override on a single heater.
 
         None → clear override (back to auto day-age / profile).
-        Float → lock to that °C.
+        Float → lock to that °C. Clamped into the operator band
+        [MANUAL_SP_MIN_C, MANUAL_SP_MAX_C] (28–35 °C, spec 2026-12-05).
 
         Audit logged to heater_setpoint_history + brooder_power_history.
         Retained /setpoint topic re-published (single value = average
         across the device's heaters for firmware compat).
         """
+        setpoint = _validated_manual_setpoint(setpoint, f"heater {heater_id}")
         h = self.heaters.get(heater_id)
         if h is None:
             raise ValueError(f"Unknown heater: {heater_id}")
@@ -5569,6 +6806,519 @@ class HeaterController:
             payload["profile_code"] = profile_cache.profile_code
         topic = f"cfarm/brooder-{device_code}/setpoint"
         mqtt_client.publish(topic, payload, qos=1, retain=True)
+
+
+    # ─── S2 (2026-12-06): open-loop test mode ─────────────────────
+    # The weekend experiment tool: hold a zone at a fixed % for hours to
+    # measure the cooling constant k (standby-style 40% × 6h), or step
+    # 40→90% to identify G/τ. Machinery is standby's (pinned output,
+    # controller state-synced every tick so exit snaps cleanly) but the
+    # run is ALWAYS time-bounded (60 s–4 h) and persisted under
+    # kind='test_mode' — a restart mid-experiment resumes the run instead
+    # of silently handing the zone back to the PID and corrupting the
+    # curve. Priority: boost > standby > TEST > MANIFEST > PLUS TIME.
+
+    async def activate_test_mode(self, zone_id: int, power_pct: int,
+                                 duration_s: int, *,
+                                 activated_by: Optional[str] = None,
+                                 note: Optional[str] = None) -> Dict:
+        """Start (duration_s > 0) or cancel (duration_s <= 0) a run."""
+        if power_pct < 0 or power_pct > 100:
+            raise ValueError("power_pct must be 0..100")
+        if duration_s <= 0:
+            was_active = self._test.pop(zone_id, None) is not None
+            if was_active:
+                logger.info(f"HeaterController test mode: zone={zone_id} cancelled")
+            await self._clear_override(zone_id, "test_mode")
+            return self.get_test_mode_state(zone_id)
+        if duration_s < TEST_MODE_MIN_S or duration_s > TEST_MODE_MAX_S:
+            raise ValueError(
+                f"duration_s must be {TEST_MODE_MIN_S}..{TEST_MODE_MAX_S}")
+        now = datetime.now(timezone.utc)
+        until = now + timedelta(seconds=duration_s)
+        self._test[zone_id] = {
+            "until": until,
+            "power_pct": int(power_pct),
+            "started_at": now,
+            "note": note,
+            "activated_by": activated_by,
+        }
+        await self._persist_override(
+            zone_id, "test_mode",
+            power_pct=int(power_pct), until_at=until, started_at=now,
+            activated_by=activated_by, note=note or "test-mode",
+        )
+        logger.info(
+            "TEST MODE zone=%s: %s%% for %ss by=%s note=%s",
+            zone_id, power_pct, duration_s, activated_by, note,
+        )
+        return self.get_test_mode_state(zone_id)
+
+    def get_test_mode_state(self, zone_id: int) -> Dict:
+        info = self._test.get(zone_id)
+        if info is not None and info["until"] <= datetime.now(timezone.utc):
+            self._expire_test(zone_id, reason="hết hạn theo until")
+            info = None
+        if info is None:
+            return {"zone_id": zone_id, "test_mode_active": False,
+                    "test_power_pct": None, "test_until": None,
+                    "seconds_remaining": None, "note": None}
+        return {
+            "zone_id": zone_id,
+            "test_mode_active": True,
+            "test_power_pct": int(info["power_pct"]),
+            "test_until": info["until"].isoformat(),
+            "seconds_remaining": int(
+                (info["until"] - datetime.now(timezone.utc)).total_seconds()),
+            "started_at": (info["started_at"].isoformat()
+                           if info.get("started_at") else None),
+            "note": info.get("note"),
+        }
+
+    def _expire_test(self, zone_id: int, *, reason: str) -> None:
+        """Pop an expired test run + clear its row (fire-and-forget from
+        sync call sites — same safe pattern as _expire_boost)."""
+        if self._test.pop(zone_id, None) is None:
+            return
+        logger.info("HeaterController test mode zone=%s expired (%s)",
+                    zone_id, reason)
+        try:
+            asyncio.get_running_loop().create_task(
+                self._clear_override(zone_id, "test_mode"))
+        except RuntimeError:
+            pass  # no loop (unit test) — row self-heals via until_at
+
+    def _test_active_for_heater(self, h: Heater) -> Optional[int]:
+        info = self._test.get(h.zone_id)
+        if info is None:
+            return None
+        if info["until"] <= datetime.now(timezone.utc):
+            self._expire_test(h.zone_id, reason="hết hạn theo until")
+            return None
+        return int(info["power_pct"])
+
+    async def _force_test_publish(self, zone_id: int) -> None:
+        """Push the test power immediately (mirror of
+        _force_standby_publish — don't wait for the next telemetry tick).
+        """
+        info = self._test.get(zone_id)
+        if info is None:
+            return
+        now = datetime.now(timezone.utc)
+        test_pct = int(info["power_pct"])
+        by_device: Dict[str, List[Heater]] = {}
+        for h in self.heaters.values():
+            if h.zone_id != zone_id or not h.enabled:
+                continue
+            by_device.setdefault(h.device_code, []).append(h)
+        for code, hs in by_device.items():
+            channels = {f"ch{h.channel}": test_pct for h in hs}
+            avg = int(sum(channels.values()) / max(len(channels), 1))
+            max_sp = max(
+                (h.pid.setpoint for h in hs if h.pid),
+                default=DEFAULT_SETPOINT_C,
+            )
+            payload_out = {
+                **channels,
+                "power":    avg,
+                "setpoint": round(max_sp, 2),
+                "ts":       now.isoformat(),
+                "test_mode": True,
+            }
+            payload_out["cmd_id"] = cmd_ack_tracker.register_send(
+                device_code=code, channel=0,
+                zone_id=zone_id, heater_id=None,
+                power_pct=avg, setpoint_c=max_sp,
+                pid_input_c=None, source='test_mode',
+                heater_rows=[
+                    {"heater_id": h.id, "channel": h.channel,
+                     "power_pct": test_pct, "pid_input_c": None}
+                    for h in hs
+                ],
+            )
+            topic = f"cfarm/brooder-{code}/power"
+            try:
+                mqtt_client.publish(topic, payload_out, qos=1)
+            except Exception as e:
+                logger.debug(f"HeaterController test publish {code} failed: {e}")
+            for h in hs:
+                h.last_power_pct = test_pct
+                h.last_published_at = now
+                try:
+                    await _record_power_change(
+                        zone_id=h.zone_id, heater_id=h.id,
+                        device_code=h.device_code, channel=h.channel,
+                        power_pct=test_pct,
+                        setpoint_c=h.pid.setpoint if h.pid else None,
+                        pid_input_c=None,
+                        source='test_mode',
+                        note='test mode open-loop — kích hoạt',
+                    )
+                    h.last_power_pct_recorded = test_pct
+                except Exception as e:
+                    logger.debug(f"test mode audit insert failed: {e}")
+
+    # ─── S2 (2026-12-06): knowledge layer — env verdict + zone model ──
+    #
+    # Two background jobs, neither in the control path:
+    #   _env_classify_loop (300 s): classify_env per zone → cache +
+    #     brooder_zone_env_state (the UI verdict chip reads the cache via
+    #     env_state(); S5's overview endpoint too).
+    #   _model_fit_loop (daily 03:17 VN): regress brooder_ambient_log over
+    #     a rolling 14-day window → new brooder_zone_model row (old row
+    #     demoted, never overwritten — full fit history) → cache refresh.
+    #     Rejected fits keep the old model and record the reason in
+    #     env_state.fit_note.
+
+    def zone_model(self, zone_id: int) -> Optional[ZoneModelFit]:
+        """Current fitted model for a zone (cache — tick/FF never hits DB)."""
+        return self._zone_models.get(zone_id)
+
+    def env_state(self, zone_id: int) -> Optional[Dict]:
+        """Latest verdict dict for a zone (cache; None before first pass)."""
+        return self._env_state.get(zone_id)
+
+    def env_states(self) -> Dict[int, Dict]:
+        return dict(self._env_state)
+
+    # ─── S3 (2026-12-06): ThermalController input helpers ──────────────
+
+    def _thermal_enabled_for_heater(self, h) -> bool:
+        """Per-zone kill-switch (brooder_zones.thermal_enabled, migration
+        126). False → the old MANIFEST/PLUS TIME chain is untouched.
+        Reads the in-memory Zone object — reload happens on the 60 s
+        periodic zone load, and the thermal route flips it immediately."""
+        z = zone_controller.zones.get(h.zone_id)
+        return bool(z is not None and z.thermal_enabled)
+
+    def _thermal_inputs_for_heater(self, h) -> Tuple[Optional[float], Optional[str]]:
+        """(p_ff, env_class) for one tick — ALL from the S2 in-memory
+        caches; the tick never touches the DB.
+
+        p_ff is missing (None) until the zone has a model AND an ambient
+        reading — ThermalController then holds the last dispatched level
+        and freezes the integral, never a blind default.
+        """
+        model = self._zone_models.get(h.zone_id)
+        t_amb = (self._ambient or {}).get("temperature_c")
+        # S7 (2026-12-08): a model that predates the current flock (or the
+        # fit job died) must not lie to the feed-forward — p_ff → None
+        # degrades ThermalController to P+I HOLD (documented safe path).
+        if model is not None and self.zone_model_staleness(h.zone_id):
+            model = None
+        p_ff = None
+        if model is not None and t_amb is not None:
+            try:
+                p_ff = model.p_star(h.current_setpoint(), float(t_amb))
+            except Exception:
+                p_ff = None
+        env = (self._env_state.get(h.zone_id) or {}).get("env_class")
+        return p_ff, env
+
+    async def set_thermal_enabled(self, zone_id: int, enabled: bool,
+                                  updated_by: str = "") -> bool:
+        """Flip a zone onto/off the unified ThermalController. Rollback
+        path: next tick after the flip falls back to the previous
+        controller bumplessly (override-style branches sync state to the
+        dispatched value every tick)."""
+        await db.execute(
+            "UPDATE brooder_zones SET thermal_enabled = $2 WHERE id = $1",
+            zone_id, bool(enabled),
+        )
+        z = zone_controller.zones.get(zone_id)
+        if z is not None:
+            z.thermal_enabled = bool(enabled)
+        logger.info("Zone %s: THERMAL %s (by %s)", zone_id,
+                    "BẬT — chuyển sang ThermalController" if enabled
+                    else "tắt — về chuỗi MANIFEST/PLUS TIME",
+                    updated_by or "anonymous")
+        return bool(enabled)
+
+    async def reload_zone_models(self) -> None:
+        if not db.pool:
+            return
+        rows = await db.fetch(
+            "SELECT zone_id, a_pct, b_pct_per_c, r2, n, age_band, source, "
+            "       fit_at "
+            "FROM brooder_zone_model WHERE is_current"
+        )
+
+        def _dt(v):
+            if not isinstance(v, datetime):
+                return None
+            return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+
+        models: Dict[int, ZoneModelFit] = {}
+        for r in rows:
+            models[int(r["zone_id"])] = ZoneModelFit(
+                a_pct=float(r["a_pct"]),
+                b_pct_per_c=float(r["b_pct_per_c"]),
+                r2=float(r["r2"]) if r["r2"] is not None else 0.0,
+                n=int(r["n"]) if r["n"] is not None else 0,
+                age_band=r["age_band"],
+                source=r["source"],
+                fit_at=_dt(r["fit_at"]),
+            )
+        self._zone_models = models
+        # S7: latest cycle start per active zone's barn (VN midnight →
+        # aware datetime; date resolution is plenty for a 14-day window).
+        try:
+            flock_rows = await db.fetch(
+                """
+                SELECT z.id AS zone_id,
+                       (SELECT c.start_date FROM cycles c
+                         WHERE c.barn_id = z.barn_id
+                         ORDER BY c.start_date DESC LIMIT 1) AS started
+                FROM brooder_zones z WHERE z.is_active
+                """
+            )
+            vn_midnight = timezone(timedelta(hours=7))
+            self._zone_flock_start = {
+                int(r["zone_id"]): datetime(r["started"].year,
+                                            r["started"].month,
+                                            r["started"].day,
+                                            tzinfo=vn_midnight)
+                for r in flock_rows if r["started"] is not None
+            }
+        except Exception as e:
+            logger.warning("zone flock-start refresh failed: %s", e)
+        logger.info(
+            "HeaterController: zone models loaded: %s",
+            {z: (round(m.a_pct, 1), round(m.b_pct_per_c, 1), m.source,
+                 self.zone_model_staleness(z))
+             for z, m in models.items()},
+        )
+
+    def zone_model_staleness(self, zone_id: int) -> Optional[str]:
+        """S7: why zone's current model must NOT feed p_ff (None = OK).
+        Pure cache reads — safe on every tick and from routes/dashboard."""
+        model = self._zone_models.get(zone_id)
+        if model is None:
+            return None   # no model at all — the None-p_ff path already
+                          # covers it; staleness is about a LYING model
+        from src.iot.thermal_model import model_staleness
+        return model_staleness(model.fit_at,
+                               self._zone_flock_start.get(zone_id))
+
+    def _zone_env_inputs(self, zone_id: int,
+                         now_utc: datetime) -> Optional[Dict]:
+        """Collect classify_env inputs for one zone from in-memory state.
+        None when the zone has no enabled heaters here.
+        """
+        hs = [h for h in self.heaters.values()
+              if h.zone_id == zone_id and h.enabled]
+        if not hs:
+            return None
+        try:
+            sp = max(h.current_setpoint() for h in hs)
+        except Exception:
+            sp = None
+        freshest = None
+        for h in hs:
+            if h.last_pid_input is None:
+                continue
+            if freshest is None or (h.last_pid_input_at or datetime.min.replace(tzinfo=timezone.utc)) > (freshest.last_pid_input_at or datetime.min.replace(tzinfo=timezone.utc)):
+                freshest = h
+        measured = freshest.last_pid_input if freshest else None
+        last_at = freshest.last_pid_input_at if freshest else None
+        age_s = ((now_utc - last_at).total_seconds()
+                 if last_at is not None else None)
+        ps = [h.last_power_pct for h in hs if h.last_power_pct is not None]
+        p_avg = sum(ps) / len(ps) if ps else None
+        err_c = (sp - measured
+                 if sp is not None and measured is not None else None)
+        t_amb = (self._ambient or {}).get("temperature_c")
+        return {"sp_c": sp, "t_zone_c": measured, "err_c": err_c,
+                "p_avg": p_avg, "age_s": age_s, "t_amb_c": t_amb}
+
+    @staticmethod
+    def _env_reason(env: str, vn, inp: Dict) -> str:
+        """Short Vietnamese reason shown next to the verdict chip."""
+        from src.iot.thermal_model import _in_hour_window, ENV_HOT_MORNING, ENV_HOT_EVENING
+        p = inp.get("p_avg")
+        err = inp.get("err_c")
+        if env == "env_hot":
+            if _in_hour_window(vn.hour, *ENV_HOT_MORNING) or \
+                    _in_hour_window(vn.hour, *ENV_HOT_EVENING):
+                return "Khung nắng (9–14h / 19–21h) — nhiệt tăng do trời"
+            return (f"Nhiệt môi trường ≈ setpoint, công suất thấp"
+                    f"{' (%.0f%%)' % p if p is not None else ''}")
+        if env == "capacity_gap":
+            return (f"P trung bình {p:.0f}% đang chạm trần mà vẫn thiếu "
+                    f"{err:.1f} °C — hạn chế phần cứng")
+        if env == "control_error":
+            return (f"Khung sưởi đêm, P giữa {p:.0f}% nhưng lệch "
+                    f"{err:+.1f} °C — bộ điều khiển chưa đạt")
+        if env == "sensor_stale":
+            mins = int((inp.get("age_s") or 0) // 60)
+            return f"Cảm biến nhiệt không có dữ liệu mới {mins}′"
+        return "Nhiệt độ trong mục tiêu"
+
+    async def _env_classify_once(self, now_vn=None) -> None:
+        from src.utils.timezone import now_hcm
+        now_utc = datetime.now(timezone.utc)
+        vn = now_vn or now_hcm()
+        zones = {h.zone_id for h in self.heaters.values()
+                 if h.zone_id is not None}
+        for zid in sorted(zones):
+            inp = self._zone_env_inputs(zid, now_utc)
+            if inp is None:
+                continue
+            env = classify_env(
+                vn, err_c=inp["err_c"], t_amb_c=inp["t_amb_c"],
+                sp_c=inp["sp_c"], p_avg=inp["p_avg"], age_s=inp["age_s"],
+            )
+            note = self._env_reason(env, vn, inp)
+            self._env_state[zid] = {
+                "zone_id": zid, "env_class": env, "note": note,
+                "classified_at": now_utc.isoformat(),
+                "err_c": inp["err_c"], "t_amb_c": inp["t_amb_c"],
+                "sp_c": inp["sp_c"], "p_avg": inp["p_avg"],
+            }
+            if not db.pool:
+                continue
+            try:
+                await db.execute(
+                    """
+                    INSERT INTO brooder_zone_env_state
+                        (zone_id, env_class, classified_at, err_c, t_amb_c,
+                         sp_c, p_avg, note, updated_at)
+                    VALUES ($1, $2, NOW(), $3, $4, $5, $6, $7, NOW())
+                    ON CONFLICT (zone_id) DO UPDATE SET
+                        env_class     = EXCLUDED.env_class,
+                        classified_at = NOW(),
+                        err_c         = EXCLUDED.err_c,
+                        t_amb_c       = EXCLUDED.t_amb_c,
+                        sp_c          = EXCLUDED.sp_c,
+                        p_avg         = EXCLUDED.p_avg,
+                        note          = EXCLUDED.note,
+                        updated_at    = NOW()
+                    """,
+                    zid, env, inp["err_c"], inp["t_amb_c"], inp["sp_c"],
+                    inp["p_avg"], note,
+                )
+            except Exception as e:
+                logger.warning("env_state upsert zone=%s failed: %s", zid, e)
+
+    async def _env_classify_loop(self) -> None:
+        while self._running:
+            try:
+                await asyncio.sleep(ENV_CLASSIFY_FIRST_DELAY_S
+                                    if not self._env_state
+                                    else ENV_CLASSIFY_INTERVAL_S)
+                await self._env_classify_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"env classify loop error: {e}", exc_info=True)
+                await asyncio.sleep(30)
+
+    def _seconds_until_next_fit(self, now_vn=None) -> float:
+        from src.utils.timezone import now_hcm
+        vn = now_vn or now_hcm()
+        target = vn.replace(hour=MODEL_FIT_HOUR_VN, minute=MODEL_FIT_MIN_VN,
+                            second=0, microsecond=0)
+        if target <= vn:
+            target += timedelta(days=1)
+        return (target - vn).total_seconds()
+
+    async def _model_fit_loop(self) -> None:
+        while self._running:
+            try:
+                await asyncio.sleep(self._seconds_until_next_fit())
+                await self.run_zone_model_fits()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"model fit loop error: {e}", exc_info=True)
+                await asyncio.sleep(300)
+
+    async def run_zone_model_fits(self) -> Dict[int, bool]:
+        """Nightly entry point (also callable from routes/tests)."""
+        zones = {h.zone_id for h in self.heaters.values()
+                 if h.zone_id is not None}
+        out: Dict[int, bool] = {}
+        for zid in sorted(zones):
+            out[zid] = await self.fit_zone_model_job(zid)
+        return out
+
+    async def fit_zone_model_job(self, zone_id: int) -> bool:
+        """Fit P~ΔT from the last 14 days of brooder_ambient_log.
+
+        Success: demote the current row + insert the new one inside one
+        transaction, refresh the cache. Rejection keeps the old model and
+        records why in env_state.fit_note.
+        """
+        from src.iot.thermal_model import FIT_MIN_N, FIT_MIN_R2
+        if not db.pool:
+            return False
+        try:
+            rows = await db.fetch(
+                "SELECT time, power_pct, setpoint_c, t_ambient_c, env_class "
+                "FROM brooder_ambient_log "
+                "WHERE zone_id = $1 AND time >= NOW() - make_interval(days => $2) "
+                "ORDER BY time",
+                zone_id, FIT_LOOKBACK_DAYS,
+            )
+        except Exception as e:
+            logger.warning("model fit: ambient_log read zone=%s failed: %s",
+                           zone_id, e)
+            return False
+        samples = [{
+            "ts": r["time"],
+            "power_pct": (float(r["power_pct"])
+                          if r["power_pct"] is not None else None),
+            "sp_c": (float(r["setpoint_c"])
+                     if r["setpoint_c"] is not None else None),
+            "t_amb_c": (float(r["t_ambient_c"])
+                        if r["t_ambient_c"] is not None else None),
+            "env": r["env_class"],
+        } for r in rows]
+        fit = fit_zone_model(samples, fit_at=datetime.now(timezone.utc))
+        if fit is None:
+            try:
+                await db.execute(
+                    "UPDATE brooder_zone_env_state "
+                    "SET fit_note = $2, updated_at = NOW() WHERE zone_id = $1",
+                    zone_id,
+                    f"Fit 14 ngày bị loại: cần ≥{FIT_MIN_N} mẫu ổn định "
+                    f"và R² ≥ {FIT_MIN_R2} (dữ liệu thô: {len(samples)} dòng)",
+                )
+            except Exception as e:
+                logger.debug("fit_note write zone=%s failed: %s", zone_id, e)
+            logger.info("model fit zone=%s: rejected (%d raw samples)",
+                        zone_id, len(samples))
+            return False
+        try:
+            async with db.transaction() as conn:
+                await conn.execute(
+                    "UPDATE brooder_zone_model SET is_current = FALSE "
+                    "WHERE zone_id = $1 AND is_current",
+                    zone_id,
+                )
+                await conn.execute(
+                    "INSERT INTO brooder_zone_model "
+                    "(zone_id, a_pct, b_pct_per_c, r2, n, age_band, source, "
+                    " is_current, fit_at, note) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, 'fit', TRUE, $7, $8)",
+                    zone_id, fit.a_pct, fit.b_pct_per_c, fit.r2, fit.n,
+                    fit.age_band, fit.fit_at,
+                    f"Rolling {FIT_LOOKBACK_DAYS} ngày, cửa sổ steady",
+                )
+                await conn.execute(
+                    "UPDATE brooder_zone_env_state SET fit_note = NULL, "
+                    "       updated_at = NOW() WHERE zone_id = $1",
+                    zone_id,
+                )
+        except Exception as e:
+            logger.warning("model fit: write zone=%s failed: %s", zone_id, e)
+            return False
+        self._zone_models[zone_id] = fit
+        logger.info(
+            "model fit zone=%s: a=%.1f%% b=%.1f%%/°C R²=%.2f n=%d",
+            zone_id, fit.a_pct, fit.b_pct_per_c, fit.r2, fit.n,
+        )
+        return True
 
 
 # ============================================================

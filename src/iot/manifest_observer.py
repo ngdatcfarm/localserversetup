@@ -170,16 +170,17 @@ async def _zone_setpoint(zone_id: int) -> Optional[float]:
 
 
 async def _override_active(zone_id: int) -> bool:
-    """True when boost or standby currently owns the zone.
+    """True when a manual override currently owns the zone.
 
-    While either is running the dispatched power has nothing to do with the
-    anchor, so temperature error says nothing about the anchor's worth.
+    While boost/standby (S1), test_mode (S2) or an emergency stop runs the
+    dispatched power has nothing to do with the anchor, so temperature
+    error says nothing about the anchor's worth.
     """
     n = await db.fetchval(
         """
         SELECT count(*) FROM brooder_power_history
         WHERE zone_id = $1
-          AND source IN ('boost', 'standby')
+          AND source IN ('boost', 'standby', 'test_mode', 'emergency_stop')
           AND created_at > NOW() - INTERVAL '2 minutes'
         """,
         zone_id,
@@ -207,6 +208,37 @@ async def _setpoint_changed_recently(zone_id: int, minutes: float) -> bool:
     if changed is None:
         return False
     return (datetime.now(timezone.utc) - changed).total_seconds() < minutes * 60
+
+
+# ─── S2 (2026-12-06): thermal_enabled gate ───────────────────────────
+# When the unified ThermalController owns a zone (S3, per-zone flag
+# brooder_zones.thermal_enabled), the observer must stop pushing anchors
+# there — the fitted zone model becomes the feed-forward source instead.
+# Until migration 126 adds the column, a missing column reads as False,
+# so this gate ships inert in S2 and switches on with S3. 60 s cache:
+# one read per zone per minute, not one per observe tick.
+
+_THERMAL_FLAG_CACHE: Dict[int, tuple] = {}
+
+
+async def _zone_thermal_enabled(zone_id: int) -> bool:
+    import time as _time
+    hit = _THERMAL_FLAG_CACHE.get(zone_id)
+    if hit is not None and _time.monotonic() - hit[0] < 60:
+        return hit[1]
+    enabled = False
+    try:
+        enabled = bool(await db.fetchval(
+            "SELECT thermal_enabled FROM brooder_zones WHERE id = $1",
+            zone_id,
+        ))
+    except Exception:
+        # Column not there yet (pre-126 schema) — gate stays off. Any
+        # other DB error also fails SAFE: observer keeps its old behavior
+        # rather than silently freezing anchor updates everywhere.
+        enabled = False
+    _THERMAL_FLAG_CACHE[zone_id] = (_time.monotonic(), enabled)
+    return enabled
 
 
 # ─── the observer ─────────────────────────────────────────────────────
@@ -237,6 +269,16 @@ async def observe_zone(zone_id: int, tuning: Dict[str, float]) -> Dict:
     from src.iot.brooder_service import heater_controller
     if not heater_controller.manifest_active_for_zone(zone_id):
         out["reason"] = "MANIFEST is not active for this zone"
+        return out
+
+    # S2/S3 handover gate: model-owned zones get NO anchor writes —
+    # reporting the state (not silently skipping) keeps "observer idle by
+    # design" distinguishable from "observer broken", same rule as
+    # operator_owned.
+    if await _zone_thermal_enabled(zone_id):
+        out["state"] = "thermal_owned"
+        out["reason"] = ("zone chạy ThermalController — observer không "
+                         "đẩy anchor")
         return out
 
     window = float(tuning["obs_window_min"])
@@ -419,7 +461,9 @@ async def observe_all(tuning: Dict[str, float]) -> List[Dict]:
 
 
 async def log_ambient_samples(t_ambient_c: Optional[float],
-                             offset_pct: float) -> None:
+                             offset_pct: float,
+                             env_by_zone: Optional[Dict[int, str]] = None
+                             ) -> None:
     """One 5-minute sample per zone into `brooder_ambient_log`.
 
     WHY THIS IS NOT PART OF `observe_zone`
@@ -495,8 +539,18 @@ async def log_ambient_samples(t_ambient_c: Optional[float],
                     power = h.last_power_pct
                     break
 
+            # S2: stamp the zone's CURRENT env verdict on every sample so
+            # the nightly fit can exclude sun-hours rows (env_hot) and the
+            # data audit can replay "what did we think the weather was"
+            # alongside the numbers. None before the first classify pass.
+            env_cls = None
+            if env_by_zone:
+                st = env_by_zone.get(zid)
+                if st:
+                    env_cls = st.get("env_class")
+
             samples.append((zid, t_barn, setpoint,
-                            float(r["p_star_pct"]), err, power))
+                            float(r["p_star_pct"]), err, power, env_cls))
 
         if not samples:
             return
@@ -506,10 +560,11 @@ async def log_ambient_samples(t_ambient_c: Optional[float],
         await db.execute(
             """INSERT INTO brooder_ambient_log
                  (time, zone_id, t_ambient_c, t_barn_c, setpoint_c,
-                  p_star_pct, err_c, power_pct, amb_offset_pct)
+                  p_star_pct, err_c, power_pct, amb_offset_pct, env_class)
                SELECT NOW(), * FROM UNNEST(
                  $1::int[], $2::float8[], $3::float8[], $4::float8[],
-                 $5::float8[], $6::float8[], $7::float8[], $8::float8[])""",
+                 $5::float8[], $6::float8[], $7::float8[], $8::float8[],
+                 $9::text[])""",
             [s[0] for s in samples],
             [t_ambient_c] * len(samples),
             [s[1] for s in samples],
@@ -518,6 +573,7 @@ async def log_ambient_samples(t_ambient_c: Optional[float],
             [s[4] for s in samples],
             [s[5] for s in samples],
             [offset_pct] * len(samples),
+            [s[6] for s in samples],
         )
         logger.info("Ambient log: %d zone(s) sampled (T_amb=%s, offset=%+.2f%%)",
                     len(samples),
@@ -544,6 +600,11 @@ async def observer_loop(tuning_provider) -> None:
                 await log_ambient_samples(
                     a.get("temperature_c"),
                     heater_controller._ambient_bias_pct(),
+                    # S2: cache read — no DB hit in the sampling tick.
+                    env_by_zone={
+                        zid: st.get("env_class")
+                        for zid, st in heater_controller.env_states().items()
+                    } or None,
                 )
             except Exception as e:
                 logger.warning("Ambient log cycle failed: %s", e)

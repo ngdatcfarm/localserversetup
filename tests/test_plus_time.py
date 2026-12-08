@@ -142,63 +142,75 @@ def test_plus_time_pydantic_request_model_exists():
 
 # ─── Frontend API client (static/js/api.js) ─────────────────────────────
 def test_api_js_has_plus_time_client_methods():
+    """S5 (2026-12-07): zones.plusTime/plusTimeStatus were theater (mode
+    always on) and are GONE — ownership comes from the dashboard payload.
+    The tuning client (still real) must survive."""
     p = Path(__file__).resolve().parents[1] / "static" / "js" / "api.js"
     content = p.read_text(encoding="utf-8")
-    assert "plusTime(id, enabled)" in content
-    assert "plusTimeStatus(id)" in content
-    # Both must hit the right endpoint paths
-    assert "/plus-time" in content
+    assert "plusTime(id, enabled)" not in content
+    assert "plusTimeStatus(id)" not in content
+    assert "plusTimeTuning" in content          # still used in <details>
+    assert "/dashboard" in content              # the S5 aggregate call
 
 
 # ─── Frontend page (static/js/pages/brooder-detail.js) ──────────────────
 def test_brooder_detail_has_plus_time_state_refs():
+    """S5: plusTimeActive/plusTimeSince refs deleted with the status card —
+    the single source of ownership truth is controllerOwner (server
+    _controller_owner via dashboard)."""
     p = Path(__file__).resolve().parents[1] / "static" / "js" / "pages" / "brooder-detail.js"
     content = p.read_text(encoding="utf-8")
-    # PLUS TIME is always on, so the ref starts true and there is no busy flag
-    assert "const plusTimeActive = ref(true)" in content
-    assert "const plusTimeSince = ref(null)" in content
+    assert "plusTimeActive" not in content
+    assert "plusTimeSince" not in content
     assert "plusTimeBusy" not in content
+    assert "const controllerOwner = ref(" in content
 
 
 def test_brooder_detail_has_plus_time_handlers():
     p = Path(__file__).resolve().parents[1] / "static" / "js" / "pages" / "brooder-detail.js"
     content = p.read_text(encoding="utf-8")
-    assert "async function syncPlusTime()" in content
+    # syncPlusTime polling is gone — dashboard carries controller_owner
+    assert "async function syncPlusTime()" not in content
     # the enable/disable handlers are gone — the server endpoint is a no-op
     assert "startPlusTime" not in content
     assert "cancelPlusTime" not in content
     assert "applyPlusTimeTuningNow" not in content
+    assert "ownerMeta" in content
 
 
 def test_brooder_detail_setup_returns_plus_time_handlers():
-    """syncPlusTime is internal to setup() — it is called by the refresh
-    poller, not by the template, so it must not appear in the return."""
+    """S5: refreshLive must be a SINGLE dashboard call — no per-controller
+    status polling at all."""
     p = Path(__file__).resolve().parents[1] / "static" / "js" / "pages" / "brooder-detail.js"
     content = p.read_text(encoding="utf-8")
-    assert "await syncPlusTime();" in content, (
-        "the refresh poller must still poll the server's PLUS TIME state"
+    assert "zones.dashboard(zoneId.value)" in content, (
+        "refreshLive must poll the aggregate dashboard"
     )
+    assert "await syncPlusTime();" not in content
 
 
 def test_brooder_detail_template_has_plus_time_status_block():
-    """Template shows PLUS TIME as a read-only always-on card — no enable /
-    cancel buttons, which would now silently do nothing."""
+    """S5: the PLUS TIME status card is replaced by ONE owner badge on the
+    consolidated controller card. PLUS TIME remains as the fallback owner
+    label — no enable/cancel buttons anywhere (they were no-ops)."""
     p = Path(__file__).resolve().parents[1] / "static" / "js" / "pages" / "brooder-detail.js"
     content = p.read_text(encoding="utf-8")
-    assert "PLUS TIME" in content
-    assert "luôn bật" in content
+    assert "PLUS_TIME" in content                  # owner badge map entry
+    assert "Bộ điều khiển" in content
     assert "@click=\"startPlusTime\"" not in content
     assert "@click=\"cancelPlusTime\"" not in content
     assert ':disabled="plusTimeBusy"' not in content
 
 
 def test_brooder_detail_sync_plus_time_called_in_refresh():
-    """fetchAll and refreshLive must call syncPlusTime() — otherwise the
-    badge wouldn't re-sync with server-side changes (e.g., another tab)."""
+    """S5: replaced by dashboard polling — controller_owner arrives with
+    every 5 s refreshLive, so cross-tab changes appear without extra
+    requests."""
     p = Path(__file__).resolve().parents[1] / "static" / "js" / "pages" / "brooder-detail.js"
     content = p.read_text(encoding="utf-8")
-    # At least 2 occurrences: one in fetchAll Promise.all, one in refreshLive
-    assert content.count("syncPlusTime()") >= 2
+    assert "syncPlusTime(" not in content   # name may survive in comments only
+    assert "applyDashboard" in content
+    assert "controller_owner" in content
 
 
 def test_brooder_detail_power_source_class_handles_plus_time():
@@ -299,7 +311,9 @@ def test_boost_uses_max_arbitration_and_syncs_state():
     assert "_compute_controller(temp)" in boost, (
         "boost must still advance the owning controller so the exit isn't a snap"
     )
-    assert "out_pct = max(boost_pct, ctrl_out)" in boost
+    # S3: THERMAL may honestly return None (boost stands alone that tick)
+    # — the max() arbitration itself must stay for MANIFEST/PLUS TIME.
+    assert "max(boost_pct, ctrl_out)" in boost
     assert "_sync_controller(out_pct, temp)" in boost
 
 

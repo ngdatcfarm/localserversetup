@@ -959,6 +959,18 @@ class MqttListener:
             await self._store_dimmer_reading(device_topic, device_id, payload, now)
             return
 
+        # ── sensor_ok gate (mother_sensor 1.0.4+) ───────────────────────
+        # A dead SHT40 used to re-publish its frozen last temperature every
+        # 4s with a fresh timestamp — invisible to staleness/glitch filters.
+        # Firmware now flags that with sensor_ok:false; skip storing the
+        # reading but keep the heartbeat bump above so is_online stays
+        # honest. Firmwares that never send the key are unaffected (None).
+        if payload.get("sensor_ok") is False:
+            logger.debug(f"sensor_ok=false from {device_topic} — frozen "
+                         f"reading not stored (fail_count="
+                         f"{payload.get('sht4_fail_count')})")
+            return
+
         # Get barn_id for this device
         barn_id = await db.fetchval(
             "SELECT barn_id FROM devices WHERE id = $1", device_id

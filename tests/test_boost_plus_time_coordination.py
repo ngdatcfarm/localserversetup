@@ -62,15 +62,19 @@ def _controller_helpers():
     more, and dropping the assertion would silently un-guard them.
     """
     block = _dispatch_block()
-    start = block.index("def _compute_controller(t: float) -> int:")
+    start = block.index("def _compute_controller(t: float)")
     end = block.index("if boost_pct is not None:", start)
     return block[start:end]
 
 
 def test_1_max_arbitration_when_both_active():
-    """Boost + PLUS TIME → dispatch = max(boost_pct, plus_time_pid_out)."""
+    """Boost + controller → dispatch = max(boost_pct, ctrl_out).
+
+    S3 note: THERMAL may honestly return None (no model AND no prior
+    power) — boost then stands alone — but the max() arbitration itself
+    must stay for MANIFEST/PLUS TIME outputs."""
     boost_block = _top_boost_block()
-    assert "out_pct = max(boost_pct, ctrl_out)" in boost_block, (
+    assert "max(boost_pct, ctrl_out)" in boost_block, (
         "Expected max() arbitration in boost branch"
     )
 

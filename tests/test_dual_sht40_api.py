@@ -438,26 +438,21 @@ def test_delete_zone_sensor_accepts_sub_sensor_query():
 
 
 def test_spa_remove_sensor_passes_sub_sensor():
-    """The ✕ Gỡ buttons in both brooder-detail and brooder-legacy must
-    pass sub_sensor so the server only deletes that specific row."""
+    """The ✕ Gỡ button in brooder-detail must pass sub_sensor so the
+    server only deletes that specific row. (brooder-legacy.js was deleted
+    in the 05/12 FE cleanup — zone model is the only UI now.)"""
     detail = (
         Path(__file__).resolve().parents[1]
         / "static" / "js" / "pages" / "brooder-detail.js"
-    ).read_text(encoding="utf-8")
-    legacy = (
-        Path(__file__).resolve().parents[1]
-        / "static" / "js" / "pages" / "brooder-legacy.js"
     ).read_text(encoding="utf-8")
     api = (
         Path(__file__).resolve().parents[1] / "static" / "js" / "api.js"
     ).read_text(encoding="utf-8")
 
-    # api.js wrappers take optional sub_sensor
+    # api.js wrapper takes optional sub_sensor
     assert "remove(zoneId, sensorCode, subSensor" in api
-    assert "removeZoneSensor(code, sensorCode, subSensor" in api
     # Click handler passes sub_sensor from the row
     assert "removeSensor(s.sensor_device_code, s.sub_sensor)" in detail
-    assert "removeZoneSensor(zs.sensor_device_code, zs.sub_sensor)" in legacy
 
 
 # ─────────────────────────────────────────────────────────

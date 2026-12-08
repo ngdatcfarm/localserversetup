@@ -421,7 +421,16 @@ class IncrementalInverterController:
     #
     # The live value comes from brooder_plus_time_tuning.min_step_pct; this
     # constant is only the first-run default.
-    DEFAULT_MIN_STEP_PCT = 12.0
+    #
+    # F2 (2026-12-06): lowered 12.0 → 1.5. At 12% the floor itself was a
+    # quantizer: with max_delta_per_cycle=5 the promote-then-cap order meant
+    # every micro-move became exactly ±12%, bypassing the slew ceiling — the
+    # output rail-to-railed (88–92% of evening ticks at P≤5 or P≥95) and
+    # could never hold a middle. 1.5% is the honest "element actually moves"
+    # floor; the slew cap now binds on top of it. Migration 123 lowers any
+    # DB row still sitting at the old seed values (>=10) without clobbering
+    # a deliberate small tuning.
+    DEFAULT_MIN_STEP_PCT = 1.5
 
     def __init__(
         self,
@@ -570,27 +579,30 @@ class IncrementalInverterController:
         if rate > 0.0:
             delta_u += rate if err > 0 else -rate
 
-        # Absolute slew cap — the trim + drive sum may exceed it.
-        if delta_u > self.max_delta_per_cycle:
-            delta_u = self.max_delta_per_cycle
-        elif delta_u < -self.max_delta_per_cycle:
-            delta_u = -self.max_delta_per_cycle
-
-        # Minimum meaningful step. The controller has already decided to move
+        # Minimum meaningful step — applied BEFORE the slew cap (F2,
+        # 2026-12-06). The controller has already decided to move
         # (delta_u != 0) — if the move is smaller than one element can act
         # on, make it a full step in the same direction instead of dribbling.
         # Without this, a slow plant produces a stream of +1%/tick moves:
         # real numbers, zero thermal effect, and the flock drifts cold while
         # the output "responds". A true zero (no error signal) still holds.
         #
-        # Capped by the slew limit: if the operator tuned max_delta_per_cycle
-        # below min_step_pct, the slew cap is the stricter constraint and
-        # wins — the floor is a floor, not an override.
-        min_step = min(self.min_step_pct, self.max_delta_per_cycle)
-        if 0.0 < delta_u < min_step:
-            delta_u = min_step
-        elif -min_step < delta_u < 0.0:
-            delta_u = -min_step
+        # The old order (cap first, floor second) let the promoted value
+        # bypass the cap entirely: a 0.4% trim became 12% after the floor,
+        # every tick, regardless of max_delta_per_cycle. With the floor
+        # first, the slew cap below is the final authority — the floor is a
+        # floor, the cap is a ceiling, and they can no longer fight.
+        if 0.0 < delta_u < self.min_step_pct:
+            delta_u = self.min_step_pct
+        elif -self.min_step_pct < delta_u < 0.0:
+            delta_u = -self.min_step_pct
+
+        # Absolute slew cap — the trim + drive sum may exceed it, and a
+        # floor-promoted delta must also respect it (F2 order fix).
+        if delta_u > self.max_delta_per_cycle:
+            delta_u = self.max_delta_per_cycle
+        elif delta_u < -self.max_delta_per_cycle:
+            delta_u = -self.max_delta_per_cycle
 
         # Apply delta to current output
         if self._current_output is None:

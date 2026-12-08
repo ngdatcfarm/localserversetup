@@ -14,11 +14,14 @@ Endpoints (all auth-required via require_auth):
     GET    /api/brooder/zones                       — list active zones
     POST   /api/brooder/zones                       — create new zone
     GET    /api/brooder/zones/{id}                  — full zone state
+    GET    /api/brooder/zones/{id}/dashboard        — S5 aggregate (zone+members+heaters+overrides+thermal)
     PUT    /api/brooder/zones/{id}                  — update zone
     DELETE /api/brooder/zones/{id}                  — soft-delete zone
     GET    /api/brooder/zones/{id}/heaters          — list heaters
     POST   /api/brooder/zones/{id}/heaters          — add heater
     PUT    /api/brooder/heaters/{hid}               — update heater
+    POST   /api/brooder/heaters/{hid}/setpoint      — set/clear per-heater setpoint
+    POST   /api/brooder/heaters/{hid}/fallback-delta — per-heater Tier-2 delta
     DELETE /api/brooder/heaters/{hid}               — soft-delete heater
     GET    /api/brooder/zones/{id}/heaters/power   — current power per heater
     GET    /api/brooder/zones/{id}/sensors          — list zone sensors
@@ -61,10 +64,12 @@ from src.iot.brooder_service import (
     calc_setpoint_for_day_age,
     build_setpoint_payload,
     _max_member_last_seen,
+    MANUAL_SP_MIN_C,
+    MANUAL_SP_MAX_C,
 )
 from src.iot.mqtt_client import mqtt_client
 from src.services.database.db import db
-from src.server.auth import require_auth
+from src.server.auth import require_admin, require_auth
 
 logger = logging.getLogger(__name__)
 
@@ -84,8 +89,11 @@ class NodeRegister(BaseModel):
                              description="ESP32 device code, e.g. 'esp-aabbcc'")
     zone_name: Optional[str] = Field(None, max_length=100)
     cycle_id: Optional[int] = None
-    manual_setpoint: Optional[float] = Field(None, ge=0.0, le=45.0,
-                                             description="°C; None = auto")
+    manual_setpoint: Optional[float] = Field(
+        None, ge=MANUAL_SP_MIN_C, le=MANUAL_SP_MAX_C,
+        description=f"°C; None = auto; operator band "
+                    f"{MANUAL_SP_MIN_C}–{MANUAL_SP_MAX_C}",
+    )
     fallback_delta_c: Optional[float] = Field(
         0.0, ge=-5.0, le=5.0,
         description=(
@@ -117,8 +125,11 @@ class NodeUpdate(BaseModel):
 
 class SetpointSet(BaseModel):
     setpoint: Optional[float] = Field(
-        None, ge=0.0, le=45.0,
-        description="°C target; null = clear manual override (back to day-age auto)"
+        None, ge=MANUAL_SP_MIN_C, le=MANUAL_SP_MAX_C,
+        description="°C target; null = clear manual override (back to "
+                    f"day-age auto). Operator band {MANUAL_SP_MIN_C}–"
+                    f"{MANUAL_SP_MAX_C} °C — colder/warmer regimes belong to "
+                    "the automatic profile path, not a manual override.",
     )
     note: Optional[str] = None
 
@@ -185,21 +196,33 @@ class FallbackDeltaSet(BaseModel):
 
 
 class BoostRequest(BaseModel):
-    """One-shot preheat boost request. duration_s==0 cancels an active
-    boost immediately (power_pct is ignored in that case).
+    """Preheat boost request (S4, 2026-12-06 — envelope widened from ≤60s
+    to ≤4h, plus a continuous mode with a deadman).
 
-    Bounded to ≤60s by design — beyond that the operator should raise
-    setpoint instead. ESP32 firmware's built-in 60s no-/power failsafe
+    duration_s==0 cancels an active boost immediately (power_pct is
+    ignored in that case).
+
+    continuous=True ignores duration_s for the expiry: until = now + 4h
+    HARD backstop, and the real governor is the operator ack — 45′
+    without POST .../boost/ack pushes a reminder, 90′ auto-clears the
+    boost (deadman). The boost state persists across server restarts
+    (brooder_zone_override_state).
+
+    ESP32 firmware's built-in 60s no-/power failsafe
     (FAILSAFE_POWER_PCT=40) is the worst-case backstop if the server
     crashes mid-boost.
     """
     duration_s: int = Field(
-        60, ge=0, le=60,
-        description="Boost duration in seconds. 0 = cancel immediately.",
+        60, ge=0, le=14400,
+        description="Boost duration in seconds (≤4h). 0 = cancel immediately.",
     )
     power_pct: int = Field(
         95, ge=0, le=100,
         description="Override power % applied to every enabled heater in the zone.",
+    )
+    continuous: bool = Field(
+        False,
+        description="Hold indefinitely with 4h backstop + 45′/90′ deadman.",
     )
 
 
@@ -909,9 +932,16 @@ async def list_available_sensors(barn_id: Optional[str] = None,
                                  q: Optional[str] = None):
     """Candidate sensor devices for the dropdown.
 
-    Filters to devices that have temperature readings in sensor_latest
-    and excludes brooder devices (avoids self-reference). Optionally
-    narrowed by barn_id (recommended) and free-text search.
+    Two sources, merged:
+      1. Devices that already have temperature readings in sensor_latest
+         (excludes brooder devices — avoids self-reference).
+      2. 2026-12-05: 'dual_sht40' devices that have NEVER published
+         (no_data=True) — operators pre-attach sensors during installation
+         and power the probe later. Regular 'sensor' types are NOT
+         included here because without readings we cannot tell whether
+         they even carry a temperature probe.
+
+    Optionally narrowed by barn_id (recommended) and free-text search.
 
     History: 2026-09-27 the SQL body was accidentally orphaned when
     Phase C code was inserted between the conditions setup and the
@@ -959,7 +989,48 @@ async def list_available_sensors(barn_id: Optional[str] = None,
         d = dict(r)
         if d.get("last_time"):
             d["last_time"] = d["last_time"].isoformat()
+        d["no_data"] = False
         out.append(d)
+
+    # ── Unpublished dual_sht40 probes (pre-installation pairing) ──
+    conds2 = [
+        "dt.code = 'dual_sht40'",
+        """NOT EXISTS (SELECT 1 FROM sensor_latest sl
+                        WHERE sl.device_id = d.id
+                          AND sl.sensor_type = 'temperature')""",
+    ]
+    params2 = []
+    if barn_id and barn_id != "all":
+        conds2.append(f"d.barn_id = ${len(params2)+1}")
+        params2.append(barn_id)
+    if q:
+        conds2.append(
+            f"(d.device_code ILIKE ${len(params2)+1} "
+            f" OR d.name ILIKE ${len(params2)+1})"
+        )
+        params2.append(f"%{q}%")
+    try:
+        rows2 = await db.fetch(
+            f"""
+            SELECT d.device_code, d.name, d.barn_id,
+                   NULL AS last_temp, NULL AS unit, NULL AS last_time
+            FROM devices d
+            JOIN device_types dt ON dt.id = d.device_type_id
+            WHERE {" AND ".join(conds2)}
+            ORDER BY d.device_code
+            """,
+            *params2,
+        )
+    except Exception as e:
+        # Non-fatal — the readings-based list is still useful
+        logger.error(f"brooder list_available_sensors (no-data) failed: {e}")
+        rows2 = []
+    for r in rows2:
+        d = dict(r)
+        d["no_data"] = True
+        out.append(d)
+
+    out.sort(key=lambda x: x["device_code"])
     return {"sensors": out, "count": len(out)}
 
 
@@ -1216,7 +1287,9 @@ async def list_device_sub_sensors(device_code: str):
 class ZoneCreate(BaseModel):
     barn_id: Optional[str] = Field(None, max_length=50)
     name: str = Field(..., min_length=1, max_length=100)
-    manual_setpoint: Optional[float] = Field(None, ge=0.0, le=45.0)
+    # None = no override at creation. Value must sit in the operator band.
+    manual_setpoint: Optional[float] = Field(
+        None, ge=MANUAL_SP_MIN_C, le=MANUAL_SP_MAX_C)
     fallback_delta_c: float = Field(0.0, ge=-5.0, le=5.0)
     max_total_w: Optional[float] = Field(None, gt=0)
     enabled: bool = True
@@ -1225,7 +1298,10 @@ class ZoneCreate(BaseModel):
 
 class ZoneUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=100)
-    manual_setpoint: Optional[float] = None
+    # None here means "field omitted" (update skips it), NOT "clear
+    # override" — clearing goes through POST /zones/{id}/setpoint.
+    manual_setpoint: Optional[float] = Field(
+        None, ge=MANUAL_SP_MIN_C, le=MANUAL_SP_MAX_C)
     fallback_delta_c: Optional[float] = Field(None, ge=-5.0, le=5.0)
     max_total_w: Optional[float] = None
     enabled: Optional[bool] = None
@@ -1354,11 +1430,13 @@ async def _get_zone_or_404(zone_id: int) -> dict:
 async def list_zones():
     """List all active zones with live overlay (PID state + member count)."""
     rows = await db.fetch("""
-        SELECT id, barn_id, name, manual_setpoint, fallback_delta_c,
-               enabled, is_active, max_total_w, created_at, updated_at, notes
-        FROM brooder_zones
-        WHERE is_active = TRUE
-        ORDER BY id
+        SELECT z.id, z.barn_id, b.name AS barn_name, z.name, z.manual_setpoint,
+               z.fallback_delta_c, z.enabled, z.is_active, z.max_total_w,
+               z.thermal_enabled, z.created_at, z.updated_at, z.notes
+        FROM brooder_zones z
+        LEFT JOIN barns b ON b.id = z.barn_id
+        WHERE z.is_active = TRUE
+        ORDER BY z.id
     """)
     out = []
     for r in rows:
@@ -1403,6 +1481,36 @@ async def list_zones():
     return {"zones": out, "count": len(out)}
 
 
+def _zone_overlay(row: dict) -> None:
+    """Apply the live ZoneController overlay onto a zone dict, in place.
+
+    Shared by GET /zones/{id} and GET /zones/{id}/dashboard so the two
+    can never drift. No-op when the zone isn't loaded in memory.
+    """
+    z = zone_controller.zones.get(row["id"])
+    if z is None:
+        return
+    row["effective_setpoint"] = z.current_setpoint()
+    row["mode"]               = z.mode
+    row["online"]             = z.is_online()
+    row["last_zone_temp"]     = z.last_zone_temp
+    row["last_zone_temp_at"]  = (z.last_zone_temp_at.isoformat()
+                                   if z.last_zone_temp_at else None)
+    row["zone_sensors_count"] = z.zone_sensors_count
+    # See list_zones() — Zone.pid_source removed in heater-first refactor;
+    # Zone is no longer a control unit, pid_source lives per-heater now.
+    row["pid_source"]         = getattr(z, 'pid_source', None)
+    # Sum per-heater power when Zone hasn't tracked aggregate itself.
+    # Read from heater_controller first (live), fall back to zone.heaters
+    # (only populated from DB at zone load time — stale after that).
+    row["last_power_total_pct"] = (getattr(z, 'last_power_total_pct', None)
+                                   or sum(
+                                       (heater_controller.heaters.get(hid).last_power_pct
+                                        if heater_controller.heaters.get(hid) else h.last_power_pct)
+                                       or 0
+                                       for hid, h in z.heaters.items()))
+
+
 @router.get("/zones/{zone_id}")
 async def get_zone(zone_id: int):
     """Full zone state: members + heaters + sensors + setpoint + zone_temp."""
@@ -1410,28 +1518,7 @@ async def get_zone(zone_id: int):
     for ts in ("created_at", "updated_at"):
         if row.get(ts):
             row[ts] = row[ts].isoformat()
-    # Live overlay
-    z = zone_controller.zones.get(zone_id)
-    if z is not None:
-        row["effective_setpoint"] = z.current_setpoint()
-        row["mode"]               = z.mode
-        row["online"]             = z.is_online()
-        row["last_zone_temp"]     = z.last_zone_temp
-        row["last_zone_temp_at"]  = (z.last_zone_temp_at.isoformat()
-                                       if z.last_zone_temp_at else None)
-        row["zone_sensors_count"] = z.zone_sensors_count
-        # See list_zones() — Zone.pid_source removed in heater-first refactor;
-        # Zone is no longer a control unit, pid_source lives per-heater now.
-        row["pid_source"]         = getattr(z, 'pid_source', None)
-        # Sum per-heater power when Zone hasn't tracked aggregate itself.
-        # Read from heater_controller first (live), fall back to zone.heaters
-        # (only populated from DB at zone load time — stale after that).
-        row["last_power_total_pct"] = (getattr(z, 'last_power_total_pct', None)
-                                       or sum(
-                                           (heater_controller.heaters.get(hid).last_power_pct
-                                            if heater_controller.heaters.get(hid) else h.last_power_pct)
-                                           or 0
-                                           for hid, h in z.heaters.items()))
+    _zone_overlay(row)
     # Barn name for display
     if row.get("barn_id"):
         barn = await db.fetchrow(
@@ -1439,6 +1526,88 @@ async def get_zone(zone_id: int):
         )
         row["barn_name"] = barn["name"] if barn else None
     return row
+
+
+def _controller_owner(zone: dict, boost: dict, standby: dict,
+                      estop: dict, test: dict, manifest: dict) -> str:
+    """Who actually dispatches power for this zone RIGHT NOW.
+
+    Mirrors the server-side priority chain (S4/S2/S3):
+    emergency_stop > boost > standby > test_mode > THERMAL > MANIFEST >
+    PLUS TIME (default). PLUS TIME is the residual label — the legacy PID
+    branch always runs unless something above it owns the zone.
+
+    Pure function of the state payloads; the FE renders exactly one badge
+    from its return value instead of re-implementing the chain.
+    """
+    if estop and estop.get("emergency_stop"):
+        return "ESTOP"
+    if boost and boost.get("boost_active"):
+        return "BOOST"
+    if standby and standby.get("standby_active"):
+        return "STANDBY"
+    if test and test.get("test_mode_active"):
+        return "TEST"
+    if zone and zone.get("thermal_enabled"):
+        return "THERMAL"
+    if manifest and manifest.get("manifest_active"):
+        return "MANIFEST"
+    return "PLUS_TIME"
+
+
+@router.get("/zones/{zone_id}/dashboard")
+async def zone_dashboard(zone_id: int):
+    """S5 aggregate payload — one request replaces the 10-call poll storm.
+
+    Composes ONLY in-memory getters + the two light DB reads the split
+    endpoints already did (heaters LATERAL join, manifest anchor row) —
+    no new SQL. Deliberately EXCLUDED: plus_time status (always true —
+    theater), members/available (wizard-only), sensors/history/telemetry
+    (low-frequency, polled on their own cadence).
+    """
+    row = await _get_zone_or_404(zone_id)
+    for ts in ("created_at", "updated_at"):
+        if row.get(ts):
+            row[ts] = row[ts].isoformat()
+    _zone_overlay(row)
+    if row.get("barn_id"):
+        barn = await db.fetchrow(
+            "SELECT name FROM barns WHERE id = $1", row["barn_id"]
+        )
+        row["barn_name"] = barn["name"] if barn else None
+
+    # Members: same in-memory source as GET /members (node.to_dict already
+    # carries mode/online/pid_source — no DB hit).
+    members = []
+    z = zone_controller.zones.get(zone_id)
+    if z:
+        for code, node in z.member_nodes.items():
+            d = node.to_dict()
+            d["role"] = "member"  # role lookup would need extra query
+            members.append(d)
+
+    heaters = await _zone_heaters_payload(zone_id)
+
+    boost = heater_controller.get_boost_state(zone_id)
+    standby = heater_controller.get_standby_state(zone_id)
+    estop = heater_controller.get_emergency_stop_state(zone_id)
+    test_mode = heater_controller.get_test_mode_state(zone_id)
+    manifest = await heater_controller.get_manifest_state(zone_id)
+    thermal = _thermal_state(zone_id)
+
+    return {
+        "zone": row,
+        "members": members,
+        "heaters": heaters["heaters"],
+        "boost": boost,
+        "standby": standby,
+        "emergency_stop": estop,
+        "test_mode": test_mode,
+        "manifest": manifest,
+        "thermal": thermal,
+        "controller_owner": _controller_owner(
+            row, boost, standby, estop, test_mode, manifest),
+    }
 
 
 @router.post("/zones")
@@ -1539,9 +1708,12 @@ async def delete_zone(zone_id: int, hard: bool = Query(False)):
 
 # ── HEATERS: list / create / update / delete ───────────────
 
-@router.get("/zones/{zone_id}/heaters")
-async def list_zone_heaters(zone_id: int):
-    await _get_zone_or_404(zone_id)
+async def _zone_heaters_payload(zone_id: int) -> dict:
+    """Heaters of a zone with latest-reason + live power overlay.
+
+    Shared by GET /zones/{id}/heaters and GET /zones/{id}/dashboard.
+    Does NOT check zone existence (callers already did).
+    """
     try:
         rows = await db.fetch(
             """
@@ -1595,6 +1767,12 @@ async def list_zone_heaters(zone_id: int):
                                        if h.last_published_at else None)
         out.append(d)
     return {"zone_id": zone_id, "heaters": out, "count": len(out)}
+
+
+@router.get("/zones/{zone_id}/heaters")
+async def list_zone_heaters(zone_id: int):
+    await _get_zone_or_404(zone_id)
+    return await _zone_heaters_payload(zone_id)
 
 
 @router.get("/zones/{zone_id}/heaters/power")
@@ -1710,6 +1888,53 @@ async def update_heater(heater_id: int, req: HeaterUpdate):
 
     await zone_controller._load_zones()
     return {"ok": True, "heater_id": heater_id}
+
+
+@router.post("/heaters/{heater_id}/setpoint")
+async def set_heater_setpoint(heater_id: int, req: SetpointSet):
+    """Set or clear manual setpoint override for a single heater.
+
+    Thin wrapper over heater_controller.set_heater_setpoint (which handles
+    validation, audit log, and retained /setpoint republish).
+    setpoint=null clears the override (back to day-age auto).
+    """
+    row = await db.fetchrow(
+        "SELECT id FROM brooder_heaters WHERE id = $1 AND is_active = TRUE",
+        heater_id,
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Heater {heater_id} not found")
+    try:
+        state = await heater_controller.set_heater_setpoint(
+            heater_id, req.setpoint, req.note,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder set_heater_setpoint {heater_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    return state
+
+
+@router.post("/heaters/{heater_id}/fallback-delta")
+async def set_heater_fallback_delta(heater_id: int, req: FallbackDeltaSet):
+    """Update Tier-2 fallback delta for a single heater."""
+    row = await db.fetchrow(
+        "SELECT id FROM brooder_heaters WHERE id = $1 AND is_active = TRUE",
+        heater_id,
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Heater {heater_id} not found")
+    try:
+        state = await heater_controller.set_heater_fallback_delta(
+            heater_id, req.fallback_delta_c,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder set_heater_fallback_delta {heater_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    return state
 
 
 @router.delete("/heaters/{heater_id}")
@@ -2116,24 +2341,26 @@ async def set_zone_fallback_delta(zone_id: int, req: FallbackDeltaSet):
 
 
 @router.post("/zones/{zone_id}/boost")
-async def zone_boost(zone_id: int, req: BoostRequest):
-    """One-shot manual preheat boost (sấy trấu / pre-chick preheat).
+async def zone_boost(zone_id: int, req: BoostRequest,
+                     user: dict = Depends(require_auth)):
+    """Manual preheat boost (sấy trấu / pre-chick preheat).
 
     Forces every enabled heater in the zone to `power_pct` for
-    `duration_s` seconds, then automatically returns control to PID.
-    Bypasses the slew clamp + PID integral (PID keeps ticking internally
-    so the transition back is smooth, but its published output is the
-    boost value). Designed for pre-chick arrival preheat — the operator
-    clicks once, the system pins 95% for up to 60s, then resumes normal
-    PID control.
+    `duration_s` seconds (≤4h since S4), then automatically returns
+    control to PID. Bypasses the slew clamp + PID integral (PID keeps
+    ticking internally so the transition back is smooth, but its
+    published output is the boost value).
+
+    continuous=True → 4h hard backstop + deadman: the frontend must show
+    a "Xác nhận" button; POST .../boost/ack resets the deadman clock,
+    45′ unacked pushes a reminder, 90′ unacked auto-clears.
 
     duration_s == 0 cancels an in-flight boost immediately (the next
     telemetry-driven PID tick resumes control within ~5s; the keepalive
     loop snaps to whatever the PID last computed).
 
-    Returns the new boost state (zone_id, boost_active, boost_until,
-    boost_power_pct, seconds_remaining). Frontend polls /boost GET every
-    1s for the countdown display.
+    Boost survives a server restart (brooder_zone_override_state).
+    Returns the new boost state incl. continuous/ack/deadman fields.
     """
     await _get_zone_or_404(zone_id)
     try:
@@ -2141,6 +2368,8 @@ async def zone_boost(zone_id: int, req: BoostRequest):
             zone_id=zone_id,
             duration_s=req.duration_s,
             power_pct=req.power_pct,
+            continuous=req.continuous,
+            activated_by=user.get("username"),
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -2161,8 +2390,69 @@ async def zone_boost(zone_id: int, req: BoostRequest):
 @router.get("/zones/{zone_id}/boost")
 async def zone_boost_status(zone_id: int):
     """Read current boost state — used by the frontend countdown timer
-    (poll every 1s while boost is active)."""
+    (poll every 1s while boost is active). Includes deadman fields
+    (continuous, boost_ack_at, deadman_reminded_at)."""
     return heater_controller.get_boost_state(zone_id)
+
+
+@router.post("/zones/{zone_id}/boost/ack")
+async def zone_boost_ack(zone_id: int, user: dict = Depends(require_auth)):
+    """Ack the boost deadman (S4) — resets the 45′/90′ unacked clock.
+    Only meaningful while a continuous boost runs; 400 if no boost."""
+    try:
+        return await heater_controller.ack_boost(
+            zone_id, activated_by=user.get("username"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder zone_boost_ack {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class EmergencyStopRequest(BaseModel):
+    """Body for POST /zones/{id}/emergency-stop — operator note only."""
+    note: Optional[str] = Field(None, max_length=500)
+
+
+@router.post("/zones/{zone_id}/emergency-stop")
+async def zone_emergency_stop(zone_id: int, req: EmergencyStopRequest,
+                              user: dict = Depends(require_auth)):
+    """🛑 DỪNG NÓNG NGAY — latch every heater in the zone to 0% (S4).
+
+    Above boost/standby/controllers in the dispatch chain; persists
+    across restarts; stays latched until /release (which requires admin,
+    so a casual click cannot resume full power).
+
+    Firmware caveat shown on the UI: if the SERVER dies while latched,
+    the ESP32 60s no-command failsafe drives heaters to 40% — a
+    server-side stop cannot outlive the firmware's own failsafe design.
+    """
+    await _get_zone_or_404(zone_id)
+    return await heater_controller.activate_emergency_stop(
+        zone_id, note=req.note, activated_by=user.get("username"),
+    )
+
+
+@router.get("/zones/{zone_id}/emergency-stop")
+async def zone_emergency_stop_status(zone_id: int):
+    return heater_controller.get_emergency_stop_state(zone_id)
+
+
+@router.post("/zones/{zone_id}/emergency-stop/release")
+async def zone_emergency_stop_release(zone_id: int,
+                                      user: dict = Depends(require_admin)):
+    """Release the emergency-stop latch — ADMIN ONLY.
+
+    Control resumes on the next tick: boost/standby if still valid,
+    otherwise the owning controller ramping up from 0% (it was state-
+    synced to the dispatched 0 throughout the stop, so no snap)."""
+    try:
+        return await heater_controller.release_emergency_stop(zone_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder zone_estop_release {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 class StandbyRequest(BaseModel):
@@ -2191,7 +2481,8 @@ class StandbyRequest(BaseModel):
 
 
 @router.post("/zones/{zone_id}/standby")
-async def zone_standby(zone_id: int, req: StandbyRequest):
+async def zone_standby(zone_id: int, req: StandbyRequest,
+                       user: dict = Depends(require_auth)):
     """Persistent low-power standby mode (chờ gà — opposite of boost).
 
     Forces every enabled heater in the zone to `power_pct` until cancelled
@@ -2214,6 +2505,7 @@ async def zone_standby(zone_id: int, req: StandbyRequest):
             zone_id=zone_id,
             enabled=req.enabled,
             power_pct=req.power_pct,
+            activated_by=user.get("username"),
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -2236,6 +2528,198 @@ async def zone_standby_status(zone_id: int):
     """Read current standby state — used by the frontend badge to stay in
     sync with server-driven changes (e.g., another operator's tab)."""
     return heater_controller.get_standby_state(zone_id)
+
+
+class TestModeRequest(BaseModel):
+    """S2 open-loop test run (2026-12-06) — experiment tool.
+
+    Pins every enabled heater in the zone to power_pct for duration_s
+    seconds, BELOW boost/standby but ABOVE manifest/plus-time in the chain.
+    Used to measure the zone's thermal response (hold → cooling constant
+    k; step 40→90% → gain G and time constant τ) for the feed-forward
+    model. The run persists across restarts — a mid-experiment kill
+    resumes it rather than corrupting the curve.
+    """
+    power_pct: int = Field(
+        ..., ge=0, le=100,
+        description="Fixed power %% applied to every enabled heater.",
+    )
+    duration_s: int = Field(
+        ..., ge=0, le=14400,
+        description="60–14400 s to run; 0 cancels the current test.",
+    )
+    note: Optional[str] = Field(None, max_length=200)
+
+
+@router.post("/zones/{zone_id}/test-mode")
+async def zone_test_mode(zone_id: int, req: TestModeRequest,
+                         user: dict = Depends(require_auth)):
+    """Start or cancel an open-loop test run (duration_s=0 cancels).
+
+    The point is honest data for the thermal model — audit rows land in
+    brooder_actuator_log with source='test_mode'. Requires auth like any
+    override; boost/standby still outrank it while active.
+    """
+    await _get_zone_or_404(zone_id)
+    try:
+        state = await heater_controller.activate_test_mode(
+            zone_id=zone_id,
+            power_pct=req.power_pct,
+            duration_s=req.duration_s,
+            activated_by=user.get("username"),
+            note=req.note,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder zone_test_mode {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    if state.get("test_mode_active"):
+        try:
+            await heater_controller._force_test_publish(zone_id)
+        except Exception as e:
+            logger.warning(f"brooder zone_test_mode {zone_id} immediate "
+                           f"publish failed: {e}")
+    return state
+
+
+@router.get("/zones/{zone_id}/test-mode")
+async def zone_test_mode_status(zone_id: int):
+    """Read current test-mode state (badge + countdown for the FE)."""
+    return heater_controller.get_test_mode_state(zone_id)
+
+
+@router.get("/zones/{zone_id}/env")
+async def zone_env_status(zone_id: int):
+    """Environment verdict for the zone (S2) — cache first, DB row as
+    fallback before the first classify pass lands. The chip text is
+    deliberately non-alarming for env_hot: hot afternoons are weather,
+    not faults."""
+    await _get_zone_or_404(zone_id)
+    state = heater_controller.env_state(zone_id)
+    if state is None and db.pool:
+        row = await db.fetchrow(
+            "SELECT zone_id, env_class, classified_at, err_c, t_amb_c, "
+            "       sp_c, p_avg, note, fit_note "
+            "FROM brooder_zone_env_state WHERE zone_id = $1", zone_id)
+        if row:
+            state = dict(row)
+    if state is None:
+        return {"zone_id": zone_id, "env_class": None,
+                "note": "Chưa có đánh giá môi trường"}
+    out = dict(state)
+    if db.pool:
+        try:
+            out["fit_note"] = await db.fetchval(
+                "SELECT fit_note FROM brooder_zone_env_state "
+                "WHERE zone_id = $1", zone_id)
+        except Exception:
+            out["fit_note"] = None
+    return out
+
+
+# ── S3 (2026-12-06): unified ThermalController per zone ────────────────
+class ThermalToggleRequest(BaseModel):
+    """Flip a zone onto/off the unified heating law.
+
+    enabled=True routes the zone's tick through ThermalController
+    (u = P_ff + kp·e + I, feed-forward from the fitted zone model) and
+    stops the observer pushing manifest anchors for it. enabled=False is
+    the ROLLBACK: the next tick falls back to MANIFEST/PLUS TIME
+    bumplessly — no restart, nothing else to undo.
+    """
+    enabled: bool = Field(..., description="True = THERMAL owns the zone.")
+
+
+def _thermal_state(zone_id: int) -> dict:
+    from src.iot.brooder_service import zone_controller, _thermal_tuning
+    from src.iot.thermal_model import ENV_LABELS_VN
+    z = zone_controller.zones.get(zone_id)
+    model = heater_controller.zone_model(zone_id)
+    env = heater_controller.env_state(zone_id)
+    return {
+        "zone_id": zone_id,
+        "thermal_enabled": bool(z is not None and z.thermal_enabled),
+        # S7: stale = model đang có nhưng KHÔNG được tin (đàn mới / fit chết)
+        # → p_ff đã bị hạ về None, THERMAL chạy P+I. FE in cảnh báo.
+        "model": ({**model.to_dict(),
+                   "stale": heater_controller.zone_model_staleness(zone_id)}
+                  if model is not None else None),
+        "env": {"env_class": (env or {}).get("env_class"),
+                "label": ENV_LABELS_VN.get((env or {}).get("env_class")),
+                "note": (env or {}).get("note")} if env else None,
+        "tuning": _thermal_tuning(),
+    }
+
+
+@router.post("/zones/{zone_id}/thermal")
+async def zone_thermal(zone_id: int, req: ThermalToggleRequest,
+                       user: dict = Depends(require_auth)):
+    """Enable/disable THERMAL for one zone (rollback = flip back)."""
+    await _get_zone_or_404(zone_id)
+    try:
+        await heater_controller.set_thermal_enabled(
+            zone_id, req.enabled, updated_by=user.get("username"))
+    except Exception as e:
+        logger.error(f"brooder zone_thermal {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    return _thermal_state(zone_id)
+
+
+@router.get("/zones/{zone_id}/thermal")
+async def zone_thermal_status(zone_id: int):
+    """THERMAL state: flag + current model card + env verdict + tuning."""
+    await _get_zone_or_404(zone_id)
+    return _thermal_state(zone_id)
+
+
+class ThermalTuningRequest(BaseModel):
+    """Partial update — bounds mirror THERMAL_TUNING_BOUNDS in
+    src/iot/brooder_service.py (and the DB defaults in migration 126)."""
+    kp: Optional[float] = Field(None, ge=0.0, le=50.0)
+    ki: Optional[float] = Field(None, ge=0.0, le=10.0)
+    deadband_c: Optional[float] = Field(None, ge=0.0, le=2.0)
+    i_min: Optional[float] = Field(None, ge=-50.0, le=0.0)
+    i_max: Optional[float] = Field(None, ge=0.0, le=50.0)
+    fast_err_c: Optional[float] = Field(None, ge=0.0, le=5.0)
+    fast_step_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    slow_step_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    u_min: Optional[float] = Field(None, ge=0.0, le=100.0)
+    u_max: Optional[float] = Field(None, ge=0.0, le=100.0)
+    t_over_c: Optional[float] = Field(None, ge=0.0, le=5.0)
+    t_over_release_c: Optional[float] = Field(None, ge=0.0, le=2.0)
+    max_dt_s: Optional[float] = Field(None, ge=10.0, le=600.0)
+
+
+@router.get("/thermal/tuning")
+async def get_thermal_tuning_route():
+    """Current THERMAL tuning weights (from cache; lazy DB load)."""
+    from src.iot.brooder_service import (
+        _thermal_tuning, _thermal_tuning_cache,
+        load_thermal_tuning_from_db,
+    )
+    if not _thermal_tuning_cache:
+        try:
+            await load_thermal_tuning_from_db()
+        except Exception as e:
+            logger.warning("thermal/tuning GET: cache reload failed: %s", e)
+    return _thermal_tuning()
+
+
+@router.post("/thermal/tuning")
+async def post_thermal_tuning_route(req: ThermalTuningRequest,
+                                    request: Request):
+    """Update THERMAL tuning — live controllers recreate on the next tick
+    via the tuning-hash check (same hot-reload contract as manifest)."""
+    from src.iot.brooder_service import update_thermal_tuning
+    updates = req.model_dump(exclude_none=True)
+    if not updates:
+        raise HTTPException(400, "no fields provided")
+    updated_by = getattr(request.state, "user", "anonymous") or "anonymous"
+    try:
+        return await update_thermal_tuning(updates, updated_by=updated_by)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 class PlusTimeRequest(BaseModel):
@@ -2421,6 +2905,9 @@ class ManifestTuningRequest(BaseModel):
     min_output_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
     max_output_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
     t_over_c: Optional[float] = Field(None, ge=0.0, le=5.0)
+    # F6: over-temp latch release hysteresis (°C below trigger). Bounds
+    # mirror MANIFEST_TUNING_BOUNDS in src/iot/brooder_service.py.
+    t_over_release_c: Optional[float] = Field(None, ge=0.0, le=2.0)
     lambda_correction: Optional[float] = Field(None, ge=0.0, le=1.0)
     min_mean_power_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
     min_r2: Optional[float] = Field(None, ge=0.0, le=0.95)
@@ -2522,7 +3009,10 @@ class PlusTimeTuningRequest(BaseModel):
     ramp_rate_c_per_min: Optional[float] = Field(None, ge=0.0, le=5.0)
     trim_rate_pct: Optional[float] = Field(None, ge=0.0, le=20.0)
     descent_scale: Optional[float] = Field(None, ge=1.0, le=5.0)
-    min_step_pct: Optional[float] = Field(None, ge=0.0, le=50.0)
+    # F2: bound narrowed 50 → 5. A 12% floor promoted every micro-move to
+    # a full ±12% slam (quantization), so the controller could never hold
+    # a middle power. Mirrors PLUS_TIME_TUNING_BOUNDS.
+    min_step_pct: Optional[float] = Field(None, ge=0.0, le=5.0)
 
 
 @router.get("/plus-time/tuning")

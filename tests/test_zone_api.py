@@ -86,10 +86,16 @@ def test_zone_create_rejects_fallback_delta_out_of_range():
 
 def test_zone_create_accepts_boundary_values():
     # Boundary checks — ge/le should accept the exact bounds.
-    ZoneCreate(name="Z", manual_setpoint=0.0)
-    ZoneCreate(name="Z", manual_setpoint=45.0)
+    # F1 (2026-12-05): manual_setpoint now sits in the operator band
+    # 28–35 °C (scripts/122_manual_setpoint_band.sql + Pydantic ge/le).
+    ZoneCreate(name="Z", manual_setpoint=28.0)
+    ZoneCreate(name="Z", manual_setpoint=35.0)
     ZoneCreate(name="Z", fallback_delta_c=-5.0)
     ZoneCreate(name="Z", fallback_delta_c=5.0)
+    with pytest.raises(ValidationError):
+        ZoneCreate(name="Z", manual_setpoint=27.9)
+    with pytest.raises(ValidationError):
+        ZoneCreate(name="Z", manual_setpoint=35.1)
 
 
 # ─── ZoneUpdate ────────────────────────────────────────────────
@@ -235,13 +241,17 @@ def test_setpoint_set_accepts_null_to_clear_override():
 
 
 def test_setpoint_set_validates_range():
+    # F1: manual override clamped to the operator band 28–35 °C — colder/
+    # warmer regimes belong to the automatic profile path, not a manual
+    # override. None (clear) is covered by
+    # test_setpoint_set_accepts_null_to_clear_override.
     SetpointSet(setpoint=30.0)
-    SetpointSet(setpoint=0.0)
-    SetpointSet(setpoint=45.0)
+    SetpointSet(setpoint=28.0)
+    SetpointSet(setpoint=35.0)
     with pytest.raises(ValidationError):
-        SetpointSet(setpoint=46.0)
+        SetpointSet(setpoint=35.1)
     with pytest.raises(ValidationError):
-        SetpointSet(setpoint=-0.1)
+        SetpointSet(setpoint=27.9)
 
 
 def test_fallback_delta_set_required_field():
@@ -256,6 +266,18 @@ def test_fallback_delta_set_range():
     FallbackDeltaSet(fallback_delta_c=5.0)
     with pytest.raises(ValidationError):
         FallbackDeltaSet(fallback_delta_c=6.0)
+
+
+# ─── BoostRequest (S4, 2026-12-06 — widened envelope) ───────────
+def test_boost_request_allows_4h_and_continuous():
+    from src.server.routes.brooder import BoostRequest
+    b = BoostRequest(duration_s=14400, power_pct=95)
+    assert b.continuous is False
+    BoostRequest(duration_s=14400, power_pct=95, continuous=True)
+    with pytest.raises(ValidationError):
+        BoostRequest(duration_s=14401)
+    # The old ≤60s cap is gone — 3600 must validate now.
+    BoostRequest(duration_s=3600)
 
 
 # ─── Route registration ────────────────────────────────────────
@@ -308,12 +330,65 @@ def test_all_zone_routes_registered():
         # Phase C — heater-first PID endpoints (2026-09-21)
         ("POST",  "/heaters/{heater_id}/setpoint"),
         ("POST",  "/heaters/{heater_id}/fallback-delta"),
-        ("GET",   "/heaters/{heater_id}/setpoint-history"),
+        # per-heater setpoint-history GET removed in the 2026-12 FE tidy —
+        # zone-level /zones/{id}/setpoint-history is the audit source now.
         ("POST",  "/zone-sensors/{sensor_id}/heater"),
+        # S4 (2026-12-06) — emergency powers
+        ("POST",  "/zones/{zone_id}/boost/ack"),
+        ("POST",  "/zones/{zone_id}/emergency-stop"),
+        ("GET",   "/zones/{zone_id}/emergency-stop"),
+        ("POST",  "/zones/{zone_id}/emergency-stop/release"),
+        # S2 (2026-12-06) — open-loop test mode + env verdict
+        ("POST",  "/zones/{zone_id}/test-mode"),
+        ("GET",   "/zones/{zone_id}/test-mode"),
+        ("GET",   "/zones/{zone_id}/env"),
+        # S3 — unified thermal controller
+        ("GET",   "/zones/{zone_id}/thermal"),
+        ("POST",  "/zones/{zone_id}/thermal"),
+        ("GET",   "/thermal/tuning"),
+        ("POST",  "/thermal/tuning"),
+        # S5 (2026-12-07) — aggregate dashboard (1 call thay 10 poll chain)
+        ("GET",   "/zones/{zone_id}/dashboard"),
     }
     actual = {(m, p) for (m, p, _name) in _get_brooder_routes()}
     missing = expected - actual
     assert not missing, f"Missing zone routes: {missing}"
+
+
+# ─── _controller_owner (S5 — chuỗi ưu tiên dashboard badge) ──────
+def test_controller_owner_priority_chain():
+    """estop > boost > standby > test > THERMAL > MANIFEST > PLUS TIME.
+    The FE renders exactly one badge from this — the chain lives here,
+    not in the template."""
+    from src.server.routes.brooder import _controller_owner
+    on = lambda k: {k: True}
+    zone_on = {"thermal_enabled": True}
+    zone_off = {"thermal_enabled": False}
+    # 1. estop thắng mọi thứ
+    assert _controller_owner(zone_on, on("boost_active"), on("standby_active"),
+                             on("emergency_stop"), on("test_mode_active"),
+                             on("manifest_active")) == "ESTOP"
+    # 2. boost thắng standby/test/thermal/manifest
+    assert _controller_owner(zone_on, on("boost_active"), on("standby_active"),
+                             None, on("test_mode_active"),
+                             on("manifest_active")) == "BOOST"
+    # 3. standby thắng test/thermal/manifest
+    assert _controller_owner(zone_on, None, on("standby_active"),
+                             None, on("test_mode_active"),
+                             on("manifest_active")) == "STANDBY"
+    # 4. test thắng thermal/manifest
+    assert _controller_owner(zone_on, None, None, None,
+                             on("test_mode_active"),
+                             on("manifest_active")) == "TEST"
+    # 5. thermal_enabled thắng manifest (không có override)
+    assert _controller_owner(zone_on, None, None, None, None,
+                             on("manifest_active")) == "THERMAL"
+    # 6. manifest khi thermal tắt
+    assert _controller_owner(zone_off, None, None, None, None,
+                             on("manifest_active")) == "MANIFEST"
+    # 7. mặc định + payload None bất kỳ → PLUS_TIME
+    assert _controller_owner(zone_off, None, None, None, None, None) == "PLUS_TIME"
+    assert _controller_owner(None, {}, {}, {}, {}, {}) == "PLUS_TIME"
 
 
 def test_legacy_node_routes_still_present():
@@ -358,28 +433,76 @@ def test_zone_sensor_heater_assign_rejects_string():
         ZoneSensorHeaterAssign(heater_id="abc")
 
 
-# ─── HeaterUpdate per-heater setpoint / fallback_delta (Phase C) ──
-def test_heater_update_manual_setpoint_clears_with_none():
+# ─── Per-heater setpoint / fallback_delta (Phase C → dedicated routes) ──
+# PUT /heaters/{id} (HeaterUpdate) no longer carries manual_setpoint /
+# fallback_delta_c — those moved to POST /heaters/{id}/setpoint
+# (SetpointSet) and POST /heaters/{id}/fallback-delta (FallbackDeltaSet)
+# in the 2026-12 tidy, both delegating to heater_controller.
+def test_heater_setpoint_clears_with_none():
     """Passing None means 'clear' — not '0°C'. Schema accepts None."""
-    h = HeaterUpdate(manual_setpoint=None)
-    assert h.manual_setpoint is None
+    s = SetpointSet(setpoint=None)
+    assert s.setpoint is None
 
 
-def test_heater_update_manual_setpoint_range():
-    HeaterUpdate(manual_setpoint=30.0)
-    HeaterUpdate(manual_setpoint=0.0)
-    HeaterUpdate(manual_setpoint=45.0)
+def test_heater_setpoint_range():
+    SetpointSet(setpoint=30.5)
+    SetpointSet(setpoint=28.0)
+    SetpointSet(setpoint=35.0)
     with pytest.raises(ValidationError):
-        HeaterUpdate(manual_setpoint=46.0)
+        SetpointSet(setpoint=35.1)
     with pytest.raises(ValidationError):
-        HeaterUpdate(manual_setpoint=-0.1)
+        SetpointSet(setpoint=27.9)
 
 
-def test_heater_update_fallback_delta_range():
-    HeaterUpdate(fallback_delta_c=0.0)
-    HeaterUpdate(fallback_delta_c=-5.0)
-    HeaterUpdate(fallback_delta_c=5.0)
+def test_heater_fallback_delta_range():
+    FallbackDeltaSet(fallback_delta_c=0.0)
+    FallbackDeltaSet(fallback_delta_c=-5.0)
+    FallbackDeltaSet(fallback_delta_c=5.0)
     with pytest.raises(ValidationError):
-        HeaterUpdate(fallback_delta_c=5.5)
+        FallbackDeltaSet(fallback_delta_c=5.5)
     with pytest.raises(ValidationError):
-        HeaterUpdate(fallback_delta_c=-5.5)
+        FallbackDeltaSet(fallback_delta_c=-5.5)
+
+
+# ─── S6 (2026-12-07): env verdict có nhãn tiếng Việt ─────────────────
+def test_thermal_state_env_block_has_vietnamese_label():
+    """_thermal_state must attach ENV_LABELS_VN label to the env block —
+    the FE badge renders plain language ('ĐẠT CHUẨN'), not the raw
+    env_class slug. grep-source pattern (no live controller needed)."""
+    import inspect
+    from src.server.routes import brooder as brooder_routes
+    from src.iot.thermal_model import ENV_LABELS_VN
+    src = inspect.getsource(brooder_routes._thermal_state)
+    assert "ENV_LABELS_VN" in src, (
+        "_thermal_state must import ENV_LABELS_VN for env.label"
+    )
+    assert '"label"' in src, "env block must carry a 'label' key"
+    # Every classifier output class has a label (FE never shows a bare slug)
+    for cls in ("env_hot", "capacity_gap", "control_error",
+                "sensor_stale", "ok"):
+        assert cls in ENV_LABELS_VN, f"ENV_LABELS_VN missing {cls}"
+
+
+def test_brooder_detail_s6_language_layer():
+    """S6 re-org: the page must expose the plain-language layer
+    (statusSentence / ENV_BADGE / thermalModelSentence) and keep exactly
+    three action cards in section 8."""
+    p = Path(__file__).resolve().parents[1] / "static" / "js" / "pages" / "brooder-detail.js"
+    content = p.read_text(encoding="utf-8")
+    for token in (
+        "const statusSentence = computed(",
+        "const ENV_BADGE = {",
+        "function thermalModelSentence(",
+        "statusSentence, ENV_BADGE,",      # exposed in setup() return
+        "thermalModelSentence, thermalModelTooltip,",
+    ):
+        assert token in content, f"S6 language layer missing: {token!r}"
+    # Three action cards — old standalone cards must be gone
+    assert "Bộ điều khiển</span>" in content
+    assert "Thí nghiệm &amp; Khẩn cấp" in content
+    assert "Cấu hình nâng cao" in content
+    assert "Manual Override (toàn zone)" not in content   # old card title
+    assert "Gia nhiệt nhanh (sấy trấu)" not in content   # old card title
+    assert "Chờ gà (giữ nhiệt thấp)" not in content      # old card title
+    # Fallback delta moved INTO the advanced card (still wired)
+    assert "@click=\"saveFallbackDelta\"" in content

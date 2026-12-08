@@ -84,16 +84,29 @@ def test_current_setpoint_default_when_no_overrides():
 
 
 def test_current_setpoint_manual_overrides_everything():
-    """manual_setpoint wins over profile_cache and day-age fallback."""
+    """manual_setpoint wins over profile_cache and day-age fallback.
+
+    F1 (2026-12-05): the manual value passes through
+    clamp_manual_setpoint — an out-of-band 35.5 reads back as the 35.0
+    ceiling, never as the raw number (this test used to assert 35.5 and
+    silently documented the manual-bypasses-everything-including-the-ceiling
+    bug that migration 122 closed).
+    """
     fake_profile = types.SimpleNamespace(
         setpoint_target=30.0, night_boost=0.0,
     )
     h = _make_heater(
+        manual_setpoint=34.5,
+        profile_cache=fake_profile,
+        profile_cache_cycle_date=date(2026, 9, 1),
+    )
+    assert h.current_setpoint() == 34.5
+    h2 = _make_heater(
         manual_setpoint=35.5,
         profile_cache=fake_profile,
         profile_cache_cycle_date=date(2026, 9, 1),
     )
-    assert h.current_setpoint() == 35.5
+    assert h2.current_setpoint() == 35.0
 
 
 def test_current_setpoint_profile_used_when_no_manual():

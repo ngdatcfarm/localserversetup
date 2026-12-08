@@ -1,16 +1,58 @@
 """Device management API routes."""
 
 import asyncio
+import logging
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import Optional
 
 from src.iot.device_service import device_service
 from src.iot.mqtt_listener import mqtt_listener
+from src.services.database.db import db
 from src.sync.sync_service import sync_service
 from src.server.auth import require_auth
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/devices", tags=["devices"], dependencies=[Depends(require_auth)])
+
+# device_types.code của phao sưởi — must exist in brooder_nodes so the
+# /brooder zone wizard (step 2) and HeaterController see it at all.
+_BROODER_TYPE_CODE = "brooder"
+
+
+async def _ensure_brooder_node(device_code: str, device_type_id: Optional[int]):
+    """Auto-register devices of type 'Brooder Heating Controller' into
+    brooder_nodes (defaults: no zone, enabled, delta 0).
+
+    ON CONFLICT DO NOTHING — never clobbers zone/cycle config of a node
+    that already exists (e.g. retyping an old device to brooder).
+    """
+    if not device_code or not device_type_id:
+        return
+    try:
+        row = await db.fetchrow(
+            "SELECT code FROM device_types WHERE id = $1", device_type_id,
+        )
+        if not row or row["code"] != _BROODER_TYPE_CODE:
+            return
+        result = await db.execute(
+            """
+            INSERT INTO brooder_nodes
+                (device_code, enabled, is_active, fallback_delta_c, updated_at)
+            VALUES ($1, TRUE, TRUE, 0.0, NOW())
+            ON CONFLICT (device_code) DO NOTHING
+            """,
+            device_code,
+        )
+        if result.split()[-1] == "1":  # INSERT executed (vs DO NOTHING no-op)
+            from src.iot.brooder_service import brooder_controller
+            await brooder_controller._load_nodes()
+            logger.info(f"Auto-registered brooder node: {device_code}")
+    except Exception as e:
+        # Non-fatal: device row is created; operator can still register
+        # manually via POST /api/brooder/nodes.
+        logger.error(f"brooder auto-register failed for {device_code}: {e}")
 
 
 # ── Request Models ──────────────────────────────────
@@ -114,6 +156,11 @@ async def create_device(req: DeviceCreateRequest):
     # Same for a lighting brain — its lux and dispatch ack ride a
     # different ingest branch than an ordinary sensor.
     await mqtt_listener.refresh_dimmer_topic_cache()
+    # Same for a brooder heating controller — without a brooder_nodes row
+    # it is invisible to the zone wizard and HeaterController.
+    await _ensure_brooder_node(
+        result["device"].get("device_code"), req.device_type_id,
+    )
     # Sync to cloud for remote device control
     if sync_service.config.get("cloud_url"):
         asyncio.create_task(sync_service.sync_barns_and_devices())
@@ -186,6 +233,10 @@ async def update_device(device_id: int, req: DeviceUpdateRequest):
     # branches, so neither cache may go stale here.
     await mqtt_listener.refresh_ev_topic_cache()
     await mqtt_listener.refresh_dimmer_topic_cache()
+    # Retyped to brooder? Ensure the brooder_nodes row exists too.
+    await _ensure_brooder_node(
+        device.get("device_code"), req.device_type_id,
+    )
     # Sync to cloud for remote device control
     if sync_service.config.get("cloud_url"):
         asyncio.create_task(sync_service.sync_barns_and_devices())
