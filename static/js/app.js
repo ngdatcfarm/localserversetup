@@ -96,7 +96,6 @@ const router = createRouter({
         { path: '/brooder/profiles',                          component: () => loadPage('brooder-profiles') },
         { path: '/brooder/profiles/:id',                      component: () => loadPage('brooder-profile-detail'),  props: true },
         { path: '/brooder/profiles/:id/simulator',            component: () => loadPage('brooder-profile-simulator'), props: true },
-        { path: '/brooder/legacy', component: () => loadPage('brooder-legacy') },
         { path: '/security', component: () => loadPage('security') },
         { path: '/density-label', component: () => loadPage('density_label') },
         { path: '/dimmer', component: () => loadPage('dimmer') },

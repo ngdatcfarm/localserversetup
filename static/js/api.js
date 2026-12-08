@@ -711,58 +711,11 @@ const API = {
     },
 
     brooder: {
+        // Legacy /nodes listing kept ONLY for the zone-creation wizard
+        // (brooder.js) which needs the full node list without a zone_id.
         list(activeOnly = false) {
             const q = activeOnly ? '?active_only=true' : '';
             return API.get(`/api/brooder/nodes${q}`);
-        },
-        get(code) { return API.get(`/api/brooder/nodes/${code}`); },
-        create(d) { return API.post('/api/brooder/nodes', d); },
-        update(code, d) { return API.put(`/api/brooder/nodes/${code}`, d); },
-        delete(code, hard = false) {
-            return API.del(`/api/brooder/nodes/${code}${hard ? '?hard=true' : ''}`);
-        },
-        setSetpoint(code, setpoint, note) {
-            // setpoint=null clears manual override (back to day-age auto)
-            return API.post(`/api/brooder/nodes/${code}/setpoint`, {
-                setpoint,
-                note,
-            });
-        },
-        setFallbackDelta(code, fallbackDeltaC) {
-            // Admin-tuned offset added to local SHT40 when zone sensors go stale.
-            return API.post(`/api/brooder/nodes/${code}/fallback-delta`, {
-                fallback_delta_c: Number(fallbackDeltaC),
-            });
-        },
-        telemetry(code, hours = 24, sensorType = 'brooder_temp') {
-            return API.get(
-                `/api/brooder/nodes/${code}/telemetry`
-                + `?hours=${hours}&sensor_type=${sensorType}`
-            );
-        },
-        setpointHistory(code, limit = 50) {
-            return API.get(
-                `/api/brooder/nodes/${code}/setpoint-history?limit=${limit}`
-            );
-        },
-
-        // --- Reference / zone sensors (zone temperature blending) ---
-        listZoneSensors(code) {
-            return API.get(`/api/brooder/nodes/${code}/zone-sensors`);
-        },
-        addZoneSensor(code, payload) {
-            return API.post(`/api/brooder/nodes/${code}/zone-sensors`, payload);
-        },
-        updateZoneSensor(code, sensorCode, payload) {
-            return API.put(
-                `/api/brooder/nodes/${code}/zone-sensors/${sensorCode}`,
-                payload
-            );
-        },
-        removeZoneSensor(code, sensorCode, subSensor = null) {
-            // 2026-09-27: pass sub_sensor to avoid mass-delete on dual-SHT40
-            const qs = subSensor != null ? '?sub_sensor=' + encodeURIComponent(subSensor) : '';
-            return API.del(`/api/brooder/nodes/${code}/zone-sensors/${sensorCode}${qs}`);
         },
         listAvailableSensors(barnId = null, q = null) {
             const p = new URLSearchParams();
@@ -773,15 +726,14 @@ const API = {
         },
 
         // --- Zone-based model (Phase B+): 1 zone = 1 PID + N heaters + M sensors ---
-        // The /brooder/nodes/{code}/... legacy endpoints above remain live and
-        // delegate to zone handlers when the node is in a zone. New UIs use
-        // /brooder/zones/{id}/... directly.
         zones: {
             list() { return API.get('/api/brooder/zones'); },
             get(id) { return API.get('/api/brooder/zones/' + id); },
             create(d) { return API.post('/api/brooder/zones', d); },
             update(id, d) { return API.put('/api/brooder/zones/' + id, d); },
-            delete(id) { return API.del('/api/brooder/zones/' + id); },
+            delete(id, hard = false) {
+                return API.del('/api/brooder/zones/' + id + (hard ? '?hard=true' : ''));
+            },
             setSetpoint(id, setpoint, note) {
                 // setpoint=null clears manual override (back to day-age auto)
                 return API.post('/api/brooder/zones/' + id + '/setpoint', {
@@ -818,19 +770,58 @@ const API = {
             standbyStatus(id) {
                 return API.get('/api/brooder/zones/' + id + '/standby');
             },
-            // PLUS TIME mode (scaffolding 2026-09-29). Operator-toggleable,
-            // persistent (manual exit only). For now runs the same PID math
-            // as default — just relabels audit rows with source='plus_time'.
-            // Mutual exclusion: priority boost > standby > PLUS TIME > PID.
-            // Returns {zone_id, plus_time_active, since}.
-            plusTime(id, enabled) {
-                return API.post(
-                    '/api/brooder/zones/' + id + '/plus-time',
-                    { enabled: !!enabled },
-                );
+            // S5 aggregate — 1 request thay cho 10-call poll storm của
+            // refreshLive. Trả về {zone, members, heaters, boost, standby,
+            // emergency_stop, test_mode, manifest, thermal, controller_owner}.
+            dashboard(id) {
+                return API.get('/api/brooder/zones/' + id + '/dashboard');
             },
-            plusTimeStatus(id) {
-                return API.get('/api/brooder/zones/' + id + '/plus-time');
+            // THERMAL (S3) — unified feed-forward controller per zone.
+            thermal: {
+                get(id) {
+                    return API.get('/api/brooder/zones/' + id + '/thermal');
+                },
+                toggle(id, enabled) {
+                    return API.post('/api/brooder/zones/' + id + '/thermal', {
+                        enabled: !!enabled,
+                    });
+                },
+                // Global singleton — áp dụng MỌI zone đang bật THERMAL.
+                tuningGet() { return API.get('/api/brooder/thermal/tuning'); },
+                tuningUpdate(updates) {
+                    return API.post('/api/brooder/thermal/tuning', updates);
+                },
+            },
+            // Test mode (S2) — open-loop pinned power run for model fitting.
+            // duration_s: 60–14400; 0 = cancel.
+            testMode: {
+                get(id) {
+                    return API.get('/api/brooder/zones/' + id + '/test-mode');
+                },
+                start(id, powerPct, durationS, note) {
+                    return API.post('/api/brooder/zones/' + id + '/test-mode', {
+                        power_pct: Number(powerPct),
+                        duration_s: Number(durationS),
+                        note: note || null,
+                    });
+                },
+                cancel(id) { return API.brooder.zones.testMode.start(id, 0, 0); },
+            },
+            // Emergency stop (S4) — latch toàn zone về 0%. Release = admin.
+            estop: {
+                get(id) {
+                    return API.get('/api/brooder/zones/' + id + '/emergency-stop');
+                },
+                activate(id, note) {
+                    return API.post('/api/brooder/zones/' + id + '/emergency-stop', {
+                        note: note || null,
+                    });
+                },
+                release(id) {
+                    return API.post(
+                        '/api/brooder/zones/' + id + '/emergency-stop/release', {}
+                    );
+                },
             },
             // PLUS TIME tuning weights — hot-reloadable singleton.
             // GET returns current weights; POST replaces any subset.
@@ -932,12 +923,6 @@ const API = {
                     return API.post(
                         '/api/brooder/heaters/' + heaterId + '/fallback-delta',
                         { fallback_delta_c: Number(fallbackDeltaC) }
-                    );
-                },
-                setpointHistory(heaterId, limit = 50) {
-                    return API.get(
-                        '/api/brooder/heaters/' + heaterId
-                        + '/setpoint-history?limit=' + limit
                     );
                 },
             },

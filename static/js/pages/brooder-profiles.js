@@ -12,6 +12,8 @@
  *   - Vietnamese labels
  *   - Toast on success/error via showToast
  */
+import { MAX_SAFE_C, EMERGENCY_CUTOFF_MAX_C } from '../brooder-shared.js';
+
 const { ref, reactive, computed, onMounted } = Vue;
 
 export default {
@@ -30,8 +32,8 @@ export default {
             name: '',
             species: '',
             description: '',
-            emergency_cutoff_temp: 35.1,
-            emergency_release_temp: 34.6,
+            emergency_cutoff_temp: EMERGENCY_CUTOFF_MAX_C,
+            emergency_release_temp: MAX_SAFE_C,
             min_ambient_temp: 5.0,
             is_active: true,
         });
@@ -93,8 +95,8 @@ export default {
             form.name = '';
             form.species = '';
             form.description = '';
-            form.emergency_cutoff_temp = 35.1;
-            form.emergency_release_temp = 34.6;
+            form.emergency_cutoff_temp = EMERGENCY_CUTOFF_MAX_C;
+            form.emergency_release_temp = MAX_SAFE_C;
             form.min_ambient_temp = 5.0;
             form.is_active = true;
             showCreateModal.value = true;
@@ -165,6 +167,7 @@ export default {
         // ── Template bindings ──────────────────────────────
         return {
             profiles,
+            MAX_SAFE_C, EMERGENCY_CUTOFF_MAX_C,
             loading,
             refreshing,
             submitting,
@@ -409,7 +412,7 @@ export default {
                                 <label class="cf-label-sub">Cutoff (°C)</label>
                                 <input v-model.number="form.emergency_cutoff_temp"
                                        type="number" step="0.1" class="cf-input"
-                                       min="10" max="35.1"/>
+                                       min="10" :max="EMERGENCY_CUTOFF_MAX_C"/>
                             </div>
                             <div>
                                 <label class="cf-label-sub">Release (°C)</label>
@@ -425,7 +428,7 @@ export default {
                             </div>
                         </div>
                         <small class="cf-hint">
-                            Cutoff phải ≤ firmware cap 35.1°C. Release phải nhỏ hơn Cutoff.
+                            Cutoff phải ≤ firmware cap {{ EMERGENCY_CUTOFF_MAX_C }}°C. Release phải nhỏ hơn Cutoff.
                         </small>
                     </div>
 

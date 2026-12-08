@@ -374,6 +374,7 @@ export default {
                     <label class="cf-checkbox-label" style="display: flex; gap: 0.5rem; margin-bottom: 0.5rem;">
                         <input type="checkbox" v-model="safety.checked_firmware_cap" :disabled="!!activeTest"/>
                         <span style="color: #7f1d1d;">
+                            <!-- firmware cap = MAX_SAFE_C trong static/js/brooder-shared.js — sửa ở đó thì đối chiếu lại số dưới -->
                             Tôi đã kiểm tra setpoint không vượt firmware cap (34.6°C).
                         </span>
                     </label>

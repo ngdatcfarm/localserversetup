@@ -9,6 +9,8 @@
  *   - Read-only safety envelope panel
  *   - "Mô phỏng" → navigates to /brooder/profiles/:id/simulator
  */
+import { MAX_SAFE_C, EMERGENCY_CUTOFF_MAX_C } from '../brooder-shared.js';
+
 const { ref, reactive, computed, onMounted } = Vue;
 
 export default {
@@ -25,13 +27,14 @@ export default {
         const showEditStageModal = ref(false);
         const showDeleteProfileConfirm = ref(false);
         const editingStage = ref(null);
+        const stageToDelete = ref(null);   // giai đoạn đang chờ xác nhận xóa (modal thay native confirm)
 
         const profileForm = reactive({
             name: '',
             species: '',
             description: '',
-            emergency_cutoff_temp: 35.1,
-            emergency_release_temp: 34.6,
+            emergency_cutoff_temp: EMERGENCY_CUTOFF_MAX_C,
+            emergency_release_temp: MAX_SAFE_C,
             min_ambient_temp: 5.0,
             is_active: true,
         });
@@ -57,7 +60,7 @@ export default {
         // Heater limit exceeding firmware cap? Show warning chip.
         const exceedsFirmwareCap = computed(() => {
             if (!profile.value || !profile.value.schedules) return false;
-            return profile.value.schedules.some(s => s.heater_zone_limit > 35.1);
+            return profile.value.schedules.some(s => s.heater_zone_limit > EMERGENCY_CUTOFF_MAX_C);
         });
 
         // ── Methods ────────────────────────────────────────
@@ -238,8 +241,19 @@ export default {
             submitting.value = false;
         }
 
-        async function deleteStage(stage) {
-            if (!confirm(`Xóa giai đoạn ${stage.stage_order} (ngày ${stage.day_range_start}-${stage.day_range_end})?`)) return;
+        function deleteStage(stage) {
+            // Mở modal xác nhận (KHÔNG dùng native confirm — ui_style_guide)
+            stageToDelete.value = stage;
+        }
+
+        function closeDeleteStage() {
+            stageToDelete.value = null;
+        }
+
+        async function confirmDeleteStage() {
+            const stage = stageToDelete.value;
+            if (!stage) return;
+            stageToDelete.value = null;
             try {
                 await API.brooderProfiles.deleteStage(Number(props.id), stage.id);
                 if (typeof showToast === 'function') {
@@ -290,6 +304,7 @@ export default {
 
         return {
             profile,
+            MAX_SAFE_C, EMERGENCY_CUTOFF_MAX_C,
             loading,
             refreshing,
             submitting,
@@ -311,6 +326,9 @@ export default {
             closeEditStage,
             submitEditStage,
             deleteStage,
+            stageToDelete,
+            closeDeleteStage,
+            confirmDeleteStage,
             showDeleteProfileConfirm,
             confirmDeleteProfile,
             closeDeleteProfile,
@@ -390,10 +408,10 @@ export default {
                 <div class="cf-note-urgent">
                     <span class="cf-note-urgent-icon">⚠️</span>
                     <span>
-                        <b>Giới hạn heater vượt firmware cap (35.1°C).</b>
-                        Một hoặc nhiều giai đoạn có heater_zone_limit &gt; 35.1.
-                        Firmware sẽ tự kẹp ở 35.1°C bất kể giá trị này.
-                        Cân nhắc chỉnh về ≤ 35.1 để tránh hiểu nhầm về vai trò "an toàn" của con số.
+                        <b>Giới hạn heater vượt firmware cap ({{ EMERGENCY_CUTOFF_MAX_C }}°C).</b>
+                        Một hoặc nhiều giai đoạn có heater_zone_limit &gt; {{ EMERGENCY_CUTOFF_MAX_C }}.
+                        Firmware sẽ tự kẹp ở {{ EMERGENCY_CUTOFF_MAX_C }}°C bất kể giá trị này.
+                        Cân nhắc chỉnh về ≤ {{ EMERGENCY_CUTOFF_MAX_C }} để tránh hiểu nhầm về vai trò "an toàn" của con số.
                     </span>
                 </div>
             </div>
@@ -473,9 +491,9 @@ export default {
                                 <td><b>{{ s.setpoint_target.toFixed(1) }}°C</b></td>
                                 <td>
                                     {{ s.heater_zone_limit.toFixed(1) }}°C
-                                    <span v-if="s.heater_zone_limit > 35.1"
+                                    <span v-if="s.heater_zone_limit > EMERGENCY_CUTOFF_MAX_C"
                                           style="color: #b45309; font-weight: 700; margin-left: 0.25rem;"
-                                          title="Vượt firmware cap 35.1°C">⚠</span>
+                                          :title="'Vượt firmware cap ' + EMERGENCY_CUTOFF_MAX_C + '°C'">⚠</span>
                                 </td>
                                 <td>
                                     <span v-if="s.humidity_min_pct !== null && s.humidity_max_pct !== null">
@@ -537,7 +555,7 @@ export default {
                                     <label class="cf-label-sub">Cutoff (°C)</label>
                                     <input v-model.number="profileForm.emergency_cutoff_temp"
                                            type="number" step="0.1" class="cf-input"
-                                           min="10" max="35.1"/>
+                                           min="10" :max="EMERGENCY_CUTOFF_MAX_C"/>
                                 </div>
                                 <div>
                                     <label class="cf-label-sub">Release (°C)</label>
@@ -613,15 +631,15 @@ export default {
                                 <label class="cf-label">Setpoint (°C)</label>
                                 <input v-model.number="stageForm.setpoint_target"
                                        type="number" step="0.1" class="cf-input"
-                                       min="15" max="34.6"/>
-                                <small style="color: #94a3b8;">Cap firmware: ≤ 34.6°C</small>
+                                       min="15" :max="MAX_SAFE_C"/>
+                                <small style="color: #94a3b8;">Cap firmware: ≤ {{ MAX_SAFE_C }}°C</small>
                             </div>
                             <div>
                                 <label class="cf-label">Heater zone limit (°C)</label>
                                 <input v-model.number="stageForm.heater_zone_limit"
                                        type="number" step="0.1" class="cf-input"
-                                       min="15" max="35.1"/>
-                                <small style="color: #94a3b8;">Cap firmware: ≤ 35.1°C</small>
+                                       min="15" :max="EMERGENCY_CUTOFF_MAX_C"/>
+                                <small style="color: #94a3b8;">Cap firmware: ≤ {{ EMERGENCY_CUTOFF_MAX_C }}°C</small>
                             </div>
                         </div>
                         <div class="cf-col-grid-2 cf-form-group">
@@ -673,6 +691,30 @@ export default {
                         <button @click="closeDeleteProfile" class="cf-btn-secondary">Hủy</button>
                         <button @click="deleteProfile" class="cf-btn-primary"
                                 style="background-color: #b91c3c;">Ngưng kích hoạt</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Delete Stage Confirm Modal (thay native confirm) -->
+            <div v-if="stageToDelete" class="cf-modal-overlay" @click.self="closeDeleteStage">
+                <div class="cf-modal-box cf-modal-narrow">
+                    <div class="cf-modal-header">
+                        <div class="cf-modal-header-left">
+                            <h3 class="cf-modal-title">Xóa giai đoạn?</h3>
+                        </div>
+                        <button @click="closeDeleteStage" class="cf-modal-close-btn">✕</button>
+                    </div>
+                    <div class="cf-modal-body">
+                        <p style="color: #475569;">
+                            Xóa giai đoạn <b>{{ stageToDelete.stage_order }}</b>
+                            (ngày {{ stageToDelete.day_range_start }}–{{ stageToDelete.day_range_end >= 999 ? '∞' : stageToDelete.day_range_end }})
+                            khỏi hồ sơ {{ profile.code }}?
+                        </p>
+                    </div>
+                    <div class="cf-modal-footer">
+                        <button @click="closeDeleteStage" class="cf-btn-secondary">Hủy</button>
+                        <button @click="confirmDeleteStage" class="cf-btn-primary"
+                                style="background-color: #b91c3c;">Xóa giai đoạn</button>
                     </div>
                 </div>
             </div>

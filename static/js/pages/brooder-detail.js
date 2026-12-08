@@ -16,6 +16,13 @@
  * Props: { id: Number } (zone ID)
  */
 
+import {
+    buildChartPath, CHART_W, CHART_H, CHART_PAD,
+    secondsToRelString, formatLastSeen, lastSeenClass,
+    MANUAL_PRESETS as dayAgePresets,
+    MANUAL_SP_MIN_C, MANUAL_SP_MAX_C,
+} from '../brooder-shared.js';
+
 const { ref, reactive, computed, onMounted, onUnmounted, watch } = Vue;
 
 
@@ -56,6 +63,8 @@ export default {
         // Heater edit modal
         const heaterEditOpen = ref(false);
         const heaterEditTarget = ref(null);  // existing heater or null for new
+        // Heater delete confirm (modal thay native confirm — style guide)
+        const heaterToDelete = ref(null);    // heater đang chờ xác nhận gỡ
         const heaterEditForm = reactive({
             device_code: '',
             channel: 1,
@@ -124,29 +133,25 @@ export default {
             return availableTempSubs.value.length > 0;
         });
 
-        const TEMP_MIN = 18.0;
-        const TEMP_MAX = 36.0;
+        // Dải manual override của operator (spec 05/12/2026): 28–35 °C.
+        // Backend clamp + Pydantic + DB constraint cùng một dải — FE chỉ
+        // là lớp chặn sớm. Cold regimes (< 28) thuộc cascade tự động.
+        const TEMP_MIN = MANUAL_SP_MIN_C;
+        const TEMP_MAX = MANUAL_SP_MAX_C;
         const DELTA_MIN = -5.0;
         const DELTA_MAX = 5.0;
 
-        // Day-age quick-pick chips — mirrors SETPOINT_TABLE in
-        // src/iot/brooder_service.py:50-57. Click a chip to lock the zone
-        // setpoint to the recommended temperature for that age band; ESPs
-        // receive the value via the retained MQTT /setpoint topic and the
-        // audit row is auto-tagged with the band name.
-        const dayAgePresets = [
-            { label: '1-3 ngày',   value: 33.5, note: 'preset 1-3 ngày tuổi' },
-            { label: '4-7 ngày',   value: 32.0, note: 'preset 4-7 ngày tuổi' },
-            { label: '8-14 ngày',  value: 29.5, note: 'preset 8-14 ngày tuổi' },
-            { label: '15-21 ngày', value: 27.0, note: 'preset 15-21 ngày tuổi' },
-            { label: '22-28 ngày', value: 25.0, note: 'preset 22-28 ngày tuổi' },
-            { label: '29+ ngày',   value: 22.0, note: 'preset 29+ ngày (ngừng úm)' },
-        ];
+        // Day-age quick-pick chips — SETPOINT_TABLE import từ
+        // brooder-shared.js (mirror của src/iot/brooder_service.py:50-57).
+        // Click a chip to lock the zone setpoint to the recommended
+        // temperature for that age band; ESPs receive the value via the
+        // retained MQTT /setpoint topic and the audit row is auto-tagged
+        // with the band name.
         async function applyPreset(preset) {
             // One-click apply: enable override, set value, save with the
             // preset's auto-tagged audit note. Skipped if a save is in flight
             // or the value falls outside the slider range (shouldn't happen —
-            // every preset in dayAgePresets is in [22.0, 33.5] ⊂ [TEMP_MIN, TEMP_MAX]).
+            // dayAgePresets = MANUAL_PRESETS, already filtered to [28, 35]).
             if (!zone.value || submittingOverride.value) return;
             if (preset.value < TEMP_MIN || preset.value > TEMP_MAX) {
                 showToast(`Setpoint ${preset.value}°C ngoài khoảng ${TEMP_MIN}-${TEMP_MAX}°C`, 'error');
@@ -158,59 +163,67 @@ export default {
             await saveOverride();
         }
 
-        // ── Polling (every 5s) ────────────────────────────────
-        let pollTimer = null;
+        // ── Polling (S5: 1 dashboard call / 5s, not 10 chained calls) ──
+        let pollTimer = null;      // refreshLive — 5s
+        let telemetryTimer = null; // 24h chart — 60s (heavy hypertable read)
+        let pollTicks = 0;
+        const pollError = ref(null);   // nuốt lỗi → banner nhỏ cạnh nút Tải lại
+
+        // Phân phối payload dashboard vào các ref hiện có. Toàn bộ state
+        // live (zone/members/heaters/boost/standby/manifest/thermal/estop/
+        // test) nằm trong MỘT response — không còn race giữa các call.
+        function applyDashboard(d) {
+            zone.value = d.zone;
+            members.value = d.members || [];
+            heaters.value = d.heaters || [];
+            computeAvailableHeaterChannels();
+            applyBoostState(d.boost);
+            applyStandbyState(d.standby);
+            applyManifestState(d.manifest);
+            applyThermalState(d.thermal);
+            applyEstopState(d.emergency_stop);
+            applyTestModeState(d.test_mode);
+            controllerOwner.value = d.controller_owner || 'PLUS_TIME';
+        }
 
         async function fetchAll() {
-            try {
-                const z = await API.brooder.zones.get(zoneId.value);
-                zone.value = z;
-                syncManualFormToZone();
-            } catch (e) {
-                console.warn('zone fetch error:', e);
-            }
+            // Mount / reload: dashboard (nội bộ refreshLive) + các loader
+            // tần suất thấp chạy song song.
+            await refreshLive();
             await Promise.all([
-                loadMembers(),
-                loadHeaters(),
                 loadSensors(),
                 loadHistory(),
                 loadTelemetry(),
-                loadPowerHistory(),
-                syncBoost(),
-                syncStandby(),
-                syncPlusTime(),
-                loadPlusTimeTuning(),
-                syncManifest(),
-                loadManifestTuning(),
-                syncEvOutdoor(),
+                loadAvailableMembers(),
             ]);
             lastUpdated.value = new Date();
         }
         async function refreshLive() {
             try {
-                const z = await API.brooder.zones.get(zoneId.value);
-                zone.value = z;
-                await loadMembers();
-                await loadHeaters();
-                // Server activities feed — poll every 5s so the operator
-                // sees fresh PID/setpoint/manual commands as they happen.
-                await loadPowerHistory();
-                await syncBoost();
-                await syncStandby();
-                await syncPlusTime();
-                await syncManifest();
-                await syncEvOutdoor();
+                const d = await API.brooder.zones.dashboard(zoneId.value);
+                applyDashboard(d);
+                pollError.value = null;
                 lastUpdated.value = new Date();
+                // Low-freq side-polls every 3rd tick (15s): outdoor sensor
+                // and the server-activities feed (hypertable-backed).
+                pollTicks += 1;
+                if (pollTicks % 3 === 0) {
+                    syncEvOutdoor();
+                    loadPowerHistory();
+                }
             } catch (e) {
-                console.warn('zone live refresh error:', e);
+                console.warn('zone dashboard refresh error:', e);
+                pollError.value = e.message || String(e);
             }
         }
         function startPolling() {
             stopPolling();
             pollTimer = setInterval(refreshLive, 5000);
+            telemetryTimer = setInterval(loadTelemetry, 60000);
         }
         function stopPolling() {
             if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+            if (telemetryTimer) { clearInterval(telemetryTimer); telemetryTimer = null; }
         }
 
         function backToBrooder() {
@@ -221,12 +234,11 @@ export default {
         }
 
         // ── Section loaders ───────────────────────────────────
-        async function loadMembers() {
-            try {
-                const r = await API.brooder.zones.members.list(zoneId.value);
-                members.value = r.members || [];
-            } catch (e) { members.value = []; }
-            // Available members: barn ESPs not yet in this zone
+        // Members + heaters come from the dashboard poll now (in-memory
+        // overlay — the split endpoints read the same objects). Only the
+        // available-members list (wizard-ish, rarely changes) has its own
+        // loader, run on mount + after member add/remove.
+        async function loadAvailableMembers() {
             try {
                 const bid = zone.value?.barn_id;
                 const r = await API.brooder.zones.members.listAvailable(
@@ -235,13 +247,10 @@ export default {
                 availableMembers.value = r.members || [];
             } catch (e) { availableMembers.value = []; }
         }
-        async function loadHeaters() {
-            try {
-                const r = await API.brooder.zones.heaters.list(zoneId.value);
-                heaters.value = r.heaters || [];
-            } catch (e) { heaters.value = []; }
-            // Available heater channels (members' (device, channel) pairs not yet assigned)
-            computeAvailableHeaterChannels();
+        // refreshLive + (khi member thay đổi) nạp lại danh sách ESP khả dụng
+        async function refreshWithAvailable() {
+            await refreshLive();
+            await loadAvailableMembers();
         }
         function computeAvailableHeaterChannels() {
             const assigned = new Set(heaters.value.map(h => `${h.device_code}#${h.channel}`));
@@ -256,17 +265,23 @@ export default {
             }
             availableHeaterChannels.value = avail;
         }
+        // Loader fail → set pollError (banner cạnh nút Tải lại) — không im
+        // lặng nuốt lỗi nữa. Loader nào cũng-safe: data cũ giữ nguyên.
+        function noteLoaderError(where, e) {
+            console.warn(`brooder detail ${where} error:`, e);
+            pollError.value = `${where}: ${e.message || e}`;
+        }
         async function loadSensors() {
             try {
                 const r = await API.brooder.zones.sensors.list(zoneId.value);
                 sensors.value = r.zone_sensors || [];
-            } catch (e) { sensors.value = []; }
+            } catch (e) { sensors.value = []; noteLoaderError('sensors', e); }
         }
         async function loadHistory() {
             try {
                 const r = await API.brooder.zones.setpointHistory(zoneId.value, 20);
                 history.value = r.history || [];
-            } catch (e) { history.value = []; }
+            } catch (e) { history.value = []; noteLoaderError('history', e); }
         }
         async function loadTelemetry() {
             try {
@@ -278,25 +293,19 @@ export default {
                 };
             } catch (e) {
                 telemetry.value = { zone_temp: [], total_power: [], per_heater: {} };
+                noteLoaderError('telemetry', e);
             }
         }
         async function loadPowerHistory() {
-            // Server-side 5s cache; the SPA polls every 5s which translates
-            // to ~1 hypertable hit / 20s / zone (cached hit otherwise).
+            // Server-side 5s cache; polled every 15s now (3rd dashboard tick).
             try {
                 const r = await API.brooder.zones.heaters.powerHistory(zoneId.value, 20);
                 powerHistory.value = r.rows || [];
-            } catch (e) { powerHistory.value = []; }
+            } catch (e) { powerHistory.value = []; noteLoaderError('activities', e); }
         }
-        // "X phút trước" formatter for power-history rows (created_at ISO string).
-        // Mirrors formatLastSeen() but reads ISO timestamps instead of int seconds.
-        // Both share secondsToRelString() so the bucketing stays in sync.
-        function secondsToRelString(sec) {
-            if (sec < 60)        return sec + ' giây trước';
-            if (sec < 3600)      return Math.floor(sec / 60) + ' phút trước';
-            if (sec < 86400)     return Math.floor(sec / 3600) + ' giờ trước';
-            return Math.floor(sec / 86400) + ' ngày trước';
-        }
+        // "X phút trước" formatter for power-history rows (created_at ISO
+        // string). secondsToRelString() import từ brooder-shared.js —
+        // dùng chung bucket với formatLastSeen() nên hai nơi luôn sync.
         function relTime(iso) {
             if (!iso) return '—';
             const ms = Date.now() - new Date(iso).getTime();
@@ -394,7 +403,7 @@ export default {
                 );
                 showToast(`Đã đặt setpoint zone ${manualTemp.value.toFixed(1)}°C`, 'success');
                 manualNote.value = '';
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
@@ -411,7 +420,7 @@ export default {
                 showToast('Đã xoá manual override — về chế độ auto', 'success');
                 manualEnabled.value = false;
                 manualNote.value = '';
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
@@ -429,7 +438,7 @@ export default {
                 savingDelta.value = true;
                 await API.brooder.zones.setFallbackDelta(zoneId.value, v);
                 showToast(`Đã lưu fallback delta ${v.toFixed(2)}°C`, 'success');
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
@@ -466,7 +475,7 @@ export default {
                     );
                     startBoostCountdown();
                 }
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
@@ -482,29 +491,28 @@ export default {
                 boostSecondsLeft.value = 0;
                 stopBoostCountdown();
                 showToast('Đã huỷ gia nhiệt nhanh — về PID', 'info');
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
                 boostBusy.value = false;
             }
         }
+        // S5: đếm ngược TRỪ CỤC BỘ từ seconds_remaining của poll 5s —
+        // không còn HTTP mỗi giây. Hết boost → refreshLive xác nhận với
+        // server (applyBoostState sẽ tắt badge nếu server đã clear).
         function startBoostCountdown() {
             stopBoostCountdown();
             boostTimer = setInterval(async () => {
-                try {
-                    const r = await API.brooder.zones.boostStatus(zoneId.value);
-                    if (r.boost_active) {
-                        boostSecondsLeft.value = r.seconds_remaining;
-                    } else {
-                        boostActive.value = false;
-                        boostSecondsLeft.value = 0;
-                        stopBoostCountdown();
-                        showToast('Hết thời gian gia nhiệt nhanh — về PID', 'info');
-                        await fetchAll();
-                    }
-                } catch (e) {
-                    // transient — keep ticking
+                if (boostSecondsLeft.value > 1) {
+                    boostSecondsLeft.value -= 1;
+                    return;
+                }
+                boostSecondsLeft.value = 0;
+                stopBoostCountdown();
+                await refreshLive();
+                if (!boostActive.value) {
+                    showToast('Hết thời gian gia nhiệt nhanh — về PID', 'info');
                 }
             }, 1000);
         }
@@ -514,11 +522,12 @@ export default {
                 boostTimer = null;
             }
         }
-        // Make sure the countdown is torn down if the user navigates away
-        // mid-boost — otherwise the interval would keep firing after the
-        // component is unmounted.
+        // Make sure the countdowns are torn down if the user navigates away
+        // mid-boost/mid-test — otherwise the intervals would keep firing
+        // after the component is unmounted.
         onUnmounted(() => {
             stopBoostCountdown();
+            stopTestCountdown();
         });
 
         // ── Persistent low-power standby (chờ gà) ───────────────
@@ -534,35 +543,25 @@ export default {
 
         async function startStandby(powerPct) {
             if (standbyBusy.value) return;
+            const wasBoost = boostActive.value;
             try {
                 standbyBusy.value = true;
                 const r = await API.brooder.zones.standby(
                     zoneId.value, true, powerPct,
                 );
-                if (r.standby_active) {
-                    standbyActive.value = true;
-                    standbyPower.value = r.standby_power_pct;
-                    standbySince.value = r.since;
-                    // Boost is mutually exclusive — if it was active, the
-                    // server just cancelled it; surface that.
-                    const boostNow = await API.brooder.zones.boostStatus(
-                        zoneId.value,
-                    );
-                    if (!boostNow.boost_active && boostActive.value) {
-                        showToast(
-                            'Chế độ chờ gà đã huỷ gia nhiệt nhanh',
-                            'info',
-                        );
-                        boostActive.value = false;
-                        boostSecondsLeft.value = 0;
-                        stopBoostCountdown();
-                    }
+                applyStandbyState(r);
+                await refreshLive();
+                // Boost là mutual-exclusive — standby vừa cancel boost
+                // trên server; dashboard refresh sẽ phản ánh, ta chỉ toast.
+                if (wasBoost && !boostActive.value) {
+                    showToast('Chế độ chờ gà đã huỷ gia nhiệt nhanh', 'info');
+                }
+                if (standbyActive.value) {
                     showToast(
-                        `Đã bật chế độ chờ gà — giữ ${r.standby_power_pct}%`,
+                        `Đã bật chế độ chờ gà — giữ ${standbyPower.value}%`,
                         'success',
                     );
                 }
-                await fetchAll();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
@@ -577,52 +576,41 @@ export default {
                 standbyActive.value = false;
                 standbySince.value = null;
                 showToast('Đã huỷ chờ gà — về PID', 'info');
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
                 standbyBusy.value = false;
             }
         }
-        async function syncStandby() {
-            // Pull authoritative server state — used after mount and on
-            // the 5s refresh so the badge stays in sync with server-side
-            // changes (e.g., another operator's tab, server-driven cancel).
-            try {
-                const r = await API.brooder.zones.standbyStatus(zoneId.value);
-                if (r.standby_active) {
-                    standbyActive.value = true;
-                    standbyPower.value = r.standby_power_pct;
-                    standbySince.value = r.since;
-                } else if (standbyActive.value) {
-                    // Server cleared it (boost or external change) — drop
-                    // the badge silently, no toast (operator may already
-                    // know if they're the one who triggered the change).
-                    standbyActive.value = false;
-                    standbySince.value = null;
-                }
-            } catch (e) { /* transient — keep ticking */ }
+        // apply* nhận thẳng payload con từ dashboard (không tự fetch) —
+        // badge luôn sync với server mỗi 5s kể cả khi tab khác đổi state.
+        function applyStandbyState(r) {
+            if (!r) return;
+            if (r.standby_active) {
+                standbyActive.value = true;
+                standbyPower.value = r.standby_power_pct;
+                standbySince.value = r.since;
+            } else if (standbyActive.value) {
+                // Server cleared it (boost/external) — drop silently.
+                standbyActive.value = false;
+                standbySince.value = null;
+            }
         }
-        async function syncBoost() {
-            // Mirror of syncStandby for boost. Restores the badge + starts
-            // the countdown if the page is mounted mid-boost (e.g., reload
-            // during a 60s window). Also clears local state if the server
-            // already auto-expired the boost.
-            try {
-                const r = await API.brooder.zones.boostStatus(zoneId.value);
-                if (r.boost_active) {
-                    const wasOff = !boostActive.value;
-                    boostActive.value = true;
-                    boostPower.value = r.boost_power_pct;
-                    boostSecondsLeft.value = r.seconds_remaining;
-                    if (wasOff) startBoostCountdown();
-                } else if (boostActive.value) {
-                    // Server cleared it (auto-expired or external cancel)
-                    boostActive.value = false;
-                    boostSecondsLeft.value = 0;
-                    stopBoostCountdown();
-                }
-            } catch (e) { /* transient — keep ticking */ }
+        function applyBoostState(r) {
+            if (!r) return;
+            if (r.boost_active) {
+                const wasOff = !boostActive.value;
+                boostActive.value = true;
+                boostPower.value = r.boost_power_pct;
+                boostSecondsLeft.value = r.seconds_remaining;
+                if (wasOff) startBoostCountdown();
+            } else if (boostActive.value) {
+                // Server cleared it (auto-expired or external cancel)
+                boostActive.value = false;
+                boostSecondsLeft.value = 0;
+                stopBoostCountdown();
+            }
         }
 
         // ── MANIFEST mode (2026-10-01) ─────────────────────────
@@ -701,18 +689,12 @@ export default {
                 manifestMeasuredAt.value = null;
             }
         }
-        async function syncManifest() {
-            // Mirrors syncStandby — runs on mount and every 5s so the badge
-            // survives a reload or another operator's tab.
-            try {
-                const r = await API.brooder.zones.manifestStatus(zoneId.value);
-                applyManifestState(r);
-            } catch (e) { /* transient — keep ticking */ }
-        }
         async function loadManifestTuning() {
             try {
-                manifestTuning.value = await API.brooder.manifestTuning();
-            } catch (e) { /* tuning panel is optional */ }
+                manifestTuning.value = await API.brooder.zones.manifestTuning();
+            } catch (e) {
+                console.warn('brooder loadManifestTuning failed:', e);
+            }
         }
         function openManifestDialog() {
             // Pre-fill with whatever the anchor already says, so editing is
@@ -765,7 +747,7 @@ export default {
                     + '%. PLUS TIME của zone này đã dừng.',
                     'success',
                 );
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 // The 400 here is the "no anchor" case, and its message is
                 // written for the operator — show it verbatim.
@@ -781,7 +763,7 @@ export default {
                 const r = await API.brooder.zones.manifest(zoneId.value, false);
                 applyManifestState(r);
                 showToast('Đã tắt MANIFEST — về PLUS TIME', 'info');
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast('Lỗi: ' + e.message, 'error');
             } finally {
@@ -830,14 +812,11 @@ export default {
             return Math.round(mins / 60) + ' giờ trước';
         }
 
-        // ── PLUS TIME state (read-only since 2026-09-30) ───────
-        // The mode is the always-on default controller; there is no toggle
-        // to reflect. syncPlusTime() just mirrors the server's fixed state so
-        // a future per-zone opt-out has somewhere to land.
-        const plusTimeActive = ref(true);
-        const plusTimeSince = ref(null);
-
         // ── PLUS TIME tuning (hot-reloadable, 2026-09-30) ────────────────
+        // S5: PLUS TIME *status* card + syncPlusTime deleted — the mode is
+        // always on (theater). Ownership is now one badge on the controller
+        // card (dashboard.controller_owner). Tuning editor lives in the
+        // advanced-params <details>, fetched lazily on open.
         // 10 weights served by GET /api/brooder/plus-time/tuning. Operator
         // can edit + Save (POST) without restarting the server. The card
         // also offers "Áp dụng ngay" which force-recreates the running
@@ -916,19 +895,347 @@ export default {
             }
         }
 
-        async function syncPlusTime() {
-            try {
-                const r = await API.brooder.zones.plusTimeStatus(zoneId.value);
-                if (r.plus_time_active) {
-                    plusTimeActive.value = true;
-                    plusTimeSince.value = r.since;
-                } else if (plusTimeActive.value) {
-                    // Server cleared it (external cancel). Drop the badge
-                    // silently — operator may already know.
-                    plusTimeActive.value = false;
-                    plusTimeSince.value = null;
+
+        // ── S5: Bộ điều khiển hợp nhất (owner badge) ─────────────────
+        // _controller_owner() trên server giải chuỗi ưu tiên
+        // estop > boost > standby > test > THERMAL > MANIFEST > PLUS TIME.
+        // FE chỉ render ĐÚNG MỘT badge — không tự suy lại chuỗi này.
+        const controllerOwner = ref('PLUS_TIME');
+        const OWNER_META = {
+            ESTOP:     { label: '🛑 DỪNG KHẨN CẤP', cls: 'cf-badge-red' },
+            BOOST:     { label: '🔥 GIA NHIỆT NHANH', cls: 'cf-badge-orange' },
+            STANDBY:   { label: '🐔 CHỜ GÀ', cls: 'cf-badge-blue' },
+            TEST:      { label: '🧪 TEST MODE', cls: 'cf-badge-yellow' },
+            THERMAL:   { label: '🌡 THERMAL', cls: 'cf-badge-green' },
+            MANIFEST:  { label: 'MANIFEST', cls: 'cf-badge-green' },
+            PLUS_TIME: { label: 'PLUS TIME', cls: 'cf-badge-purple-outline' },
+        };
+        function ownerMeta(owner) {
+            return OWNER_META[owner] || OWNER_META.PLUS_TIME;
+        }
+
+        // ── S6 (2026-12-07): lớp ngôn ngữ đời thường ────────────────
+        // Operator không đọc P* = a + b·ΔT — mọi trạng thái dịch thành
+        // 1 câu ngắn; giá trị kỹ thuật thật lùi vào title tooltip.
+        const ENV_BADGE = {
+            env_hot:       'cf-badge-yellow',
+            capacity_gap:  'cf-badge-red',
+            control_error: 'cf-badge-orange',
+            sensor_stale:  'cf-badge-gray',
+            ok:            'cf-badge-green',
+        };
+        const statusSentence = computed(() => {
+            const z = zone.value;
+            if (!z) return '';
+            let head = 'chưa có dữ liệu nhiệt độ';
+            if (z.effective_setpoint != null) {
+                if (z.last_zone_temp != null) {
+                    const d = z.effective_setpoint - z.last_zone_temp;
+                    const verdict = d > 0.4 ? 'hơi lạnh'
+                                  : d < -0.4 ? 'hơi nóng' : 'đúng nhiệt';
+                    head = fmtNum(z.last_zone_temp, 1) + '°C · mục tiêu '
+                         + fmtNum(z.effective_setpoint, 1) + '°C — ' + verdict;
+                } else {
+                    head = 'mục tiêu ' + fmtNum(z.effective_setpoint, 1)
+                         + '°C · chưa có nhiệt độ zone';
                 }
-            } catch (e) { /* transient — keep ticking */ }
+            }
+            let act = 'đang giữ';
+            switch (controllerOwner.value) {
+                case 'ESTOP':
+                    act = 'đã cắt toàn bộ nhiệt'; break;
+                case 'BOOST':
+                    act = 'đang ép ' + boostPower.value + '%'; break;
+                case 'STANDBY':
+                    act = 'đang ép ' + standbyPower.value + '% (chờ gà)'; break;
+                case 'TEST':
+                    act = 'đang ép ' + (testPowerNow.value != null ? testPowerNow.value : '—') + '% (test)'; break;
+                default:
+                    act = z.last_power_total_pct != null
+                        ? 'đang sưởi ' + fmtNum(z.last_power_total_pct, 0) + '%'
+                        : 'đang giữ';
+            }
+            return head + '. ' + act;
+        });
+        // "trời bằng trong thì giữ ~a% · mỗi lạnh hơn 1°C += b%" — dịch
+        // P* = a + b·(sp − t_amb) ra tiếng người; số gốc ở tooltip.
+        function thermalModelSentence(m) {
+            if (!m) return 'chưa có model — THERMAL chạy PID thuần';
+            // S7: model cũ (đàn mới sau lần fit / job fit chết) — server đã
+            // hạ feed-forward, câu này là lời khuyên đo lại cho operator.
+            if (m.stale) return '⚠ ' + m.stale + ' — THERMAL đang bỏ feed-forward';
+            const a = m.a_pct != null ? m.a_pct.toFixed(1) : '?';
+            const b = m.b_pct_per_c != null ? m.b_pct_per_c.toFixed(2) : '?';
+            const r = m.r2 != null ? Math.round(m.r2 * 100) : '?';
+            return 'trời bằng trong thì giữ ~' + a + '% · mỗi lạnh hơn 1 °C += '
+                 + b + '% · độ tin cậy ' + r + '% (model '
+                 + thermalModelSourceLabel(m.source) + ')';
+        }
+        function thermalModelTooltip(m) {
+            if (!m) return 'Chưa đủ dữ liệu fit — THERMAL chạy PID thuần, không feed-forward';
+            return 'P* = a + b·(setpoint − nhiệt ngoài trời)'
+                 + '\na = ' + (m.a_pct != null ? m.a_pct.toFixed(2) + ' %' : '?')
+                 + ' · b = ' + (m.b_pct_per_c != null ? m.b_pct_per_c.toFixed(2) + ' %/°C' : '?')
+                 + ' · R² = ' + (m.r2 != null ? m.r2.toFixed(3) : '?')
+                 + ' · n = ' + (m.n || 0)
+                 + ' · nguồn: ' + thermalModelSourceLabel(m.source)
+                 + (m.fit_at ? ' · lúc ' + fmtDate(m.fit_at) : '');
+        }
+
+        // Lazy fetch cho <details> tham số nâng cao (manifest + plus-time).
+        const advTuningLoaded = ref(false);
+        function onAdvTuningToggle(e) {
+            if (!e.target.open || advTuningLoaded.value) return;
+            advTuningLoaded.value = true;
+            loadManifestTuning();
+            loadPlusTimeTuning();
+        }
+
+        // ── S5: THERMAL (S3 unified controller) ─────────────────────
+        const thermalEnabled = ref(false);
+        const thermalModel = ref(null);      // {a_pct,b_pct_per_c,r2,n,source,fit_at,...}
+        const thermalEnv = ref(null);        // {env_class, note}
+        const thermalBusy = ref(false);
+        const thermalOffConfirm = ref(false); // modal xác nhận TẮT
+        const thermalTuning = reactive({});
+        const thermalTuningBusy = ref(false);
+        const thermalTuningSavedAt = ref(null);
+        // Bounds mirror ThermalTuningRequest (src/server/routes/brooder.py)
+        const THERMAL_FIELDS = [
+            { key: 'kp',                label: 'Kp (%/°C)',              step: 0.1,  min: 0,   max: 50 },
+            { key: 'ki',                label: 'Ki (%/°C·phút)',         step: 0.01, min: 0,   max: 10 },
+            { key: 'deadband_c',        label: 'Vùng giữ (°C)',          step: 0.01, min: 0,   max: 2 },
+            { key: 'i_min',             label: 'I sàn (%)',              step: 0.5,  min: -50, max: 0 },
+            { key: 'i_max',             label: 'I trần (%)',             step: 0.5,  min: 0,   max: 50 },
+            { key: 'fast_err_c',        label: 'Ngưỡng lỗi nhanh (°C)',  step: 0.1,  min: 0,   max: 5 },
+            { key: 'fast_step_pct',     label: 'Bước nhanh (%/tick)',    step: 1,    min: 0,   max: 100 },
+            { key: 'slow_step_pct',     label: 'Bước chậm (%/tick)',     step: 1,    min: 0,   max: 100 },
+            { key: 'u_min',             label: 'U sàn (%)',              step: 1,    min: 0,   max: 100 },
+            { key: 'u_max',             label: 'U trần (%)',             step: 1,    min: 0,   max: 100 },
+            { key: 't_over_c',          label: 'T_over cutoff (°C)',     step: 0.1,  min: 0,   max: 5 },
+            { key: 't_over_release_c',  label: 'T_over nhả (°C)',        step: 0.1,  min: 0,   max: 2 },
+            { key: 'max_dt_s',          label: 'Chậm nhất chấp nhận (s)', step: 5,   min: 10,  max: 600 },
+        ];
+        function applyThermalState(t) {
+            if (!t) return;
+            thermalEnabled.value = !!t.thermal_enabled;
+            thermalModel.value = t.model || null;
+            thermalEnv.value = t.env || null;
+            if (t.tuning) Object.assign(thermalTuning, t.tuning);
+        }
+        // Badge màu theo nguồn fit của model (mirror nhiệt độ màu r²):
+        // test = đáng tin nhất (khóa mở vòng), auto = ước lượng nền.
+        function thermalModelSourceClass(src) {
+            switch (src) {
+                case 'test':   return 'cf-badge-green';
+                case 'manual': return 'cf-badge-blue';
+                case 'auto':   return 'cf-badge-yellow';
+                default:       return 'cf-badge-gray';
+            }
+        }
+        function thermalModelSourceLabel(src) {
+            const m = { test: 'từ test mở vòng', auto: 'tự ước lượng',
+                        manual: 'nhập tay' };
+            return m[src] || (src || '—');
+        }
+        async function toggleThermal() {
+            if (thermalBusy.value) return;
+            if (thermalEnabled.value) {
+                // TẮT là quyết định lớn (về MANIFEST/PLUS TIME) — confirm.
+                thermalOffConfirm.value = true;
+                return;
+            }
+            await doThermalToggle(true);
+        }
+        async function doThermalToggle(enabled) {
+            thermalOffConfirm.value = false;
+            try {
+                thermalBusy.value = true;
+                const r = await API.brooder.zones.thermal.toggle(
+                    zoneId.value, enabled);
+                applyThermalState(r);
+                await refreshLive();
+                showToast(enabled
+                    ? 'Đã bật THERMAL — bộ điều khiển hợp nhất chạy zone này'
+                    : 'Đã tắt THERMAL — zone về MANIFEST/PLUS TIME',
+                    enabled ? 'success' : 'info');
+            } catch (e) {
+                showToast(`Lỗi: ${e.message}`, 'error');
+            } finally {
+                thermalBusy.value = false;
+            }
+        }
+        async function saveThermalTuning() {
+            if (thermalTuningBusy.value) return;
+            try {
+                thermalTuningBusy.value = true;
+                const updates = {};
+                const bad = [];
+                for (const f of THERMAL_FIELDS) {
+                    const raw = thermalTuning[f.key];
+                    if (raw === '' || raw === null || raw === undefined) continue;
+                    const v = Number(raw);
+                    if (!Number.isFinite(v)) continue;
+                    if (v < f.min || v > f.max) {
+                        bad.push(f.label + ' phải trong [' + f.min + ', '
+                                 + f.max + '] (đang nhập ' + v + ')');
+                        continue;
+                    }
+                    updates[f.key] = v;
+                }
+                if (bad.length) { showToast(bad.join(' — '), 'error'); return; }
+                if (!Object.keys(updates).length) {
+                    showToast('Không có giá trị hợp lệ để lưu', 'error');
+                    return;
+                }
+                const r = await API.brooder.zones.thermal.tuningUpdate(updates);
+                Object.assign(thermalTuning, r);
+                thermalTuningSavedAt.value = new Date();
+                showToast('Đã lưu THERMAL tuning — áp dụng tick kế tiếp',
+                          'success');
+                await refreshLive();
+            } catch (e) {
+                showToast(`Lỗi lưu tuning: ${e.message}`, 'error');
+            } finally {
+                thermalTuningBusy.value = false;
+            }
+        }
+
+        // ── S5: Khẩn cấp / Thí nghiệm (S4 e-stop + S2 test-mode) ────
+        const estopActive = ref(false);
+        const estopSince = ref(null);
+        const estopBy = ref(null);
+        const estopNoteText = ref(null);
+        const estopBusy = ref(false);
+        const estopModal = ref(null);        // 'activate' | 'release' | null
+        const estopActivateNote = ref('');
+        function applyEstopState(s) {
+            if (!s) return;
+            estopActive.value = !!s.emergency_stop;
+            estopSince.value = s.since || null;
+            estopBy.value = s.activated_by || null;
+            estopNoteText.value = s.note || null;
+        }
+        function openEstopActivate() {
+            estopActivateNote.value = '';
+            estopModal.value = 'activate';
+        }
+        async function confirmEstopActivate() {
+            if (estopBusy.value) return;
+            try {
+                estopBusy.value = true;
+                const r = await API.brooder.zones.estop.activate(
+                    zoneId.value, estopActivateNote.value || null);
+                applyEstopState(r);
+                estopModal.value = null;
+                showToast('🛑 Đã dừng nóng toàn zone — heater về 0%', 'info');
+                await refreshLive();
+            } catch (e) {
+                showToast(`Lỗi: ${e.message}`, 'error');
+            } finally {
+                estopBusy.value = false;
+            }
+        }
+        async function confirmEstopRelease() {
+            if (estopBusy.value) return;
+            try {
+                estopBusy.value = true;
+                const r = await API.brooder.zones.estop.release(zoneId.value);
+                applyEstopState(r);
+                estopModal.value = null;
+                showToast('Đã nhả dừng nóng — điều khiển nối lại từ 0%',
+                          'success');
+                await refreshLive();
+            } catch (e) {
+                // 403 = không phải admin — server đã trả message tiếng Việt.
+                showToast('Không nhả được: ' + e.message, 'error');
+            } finally {
+                estopBusy.value = false;
+            }
+        }
+
+        const testActive = ref(false);
+        const testPowerInput = ref(50);
+        const testDurationMin = ref(10);
+        const testSecondsLeft = ref(0);
+        const testPowerNow = ref(null);
+        const testBusy = ref(false);
+        let testTimer = null;
+        function applyTestModeState(s) {
+            if (!s) return;
+            if (s.test_mode_active) {
+                const wasOff = !testActive.value;
+                testActive.value = true;
+                testPowerNow.value = s.test_power_pct;
+                testSecondsLeft.value = s.seconds_remaining || 0;
+                if (wasOff) startTestCountdown();
+            } else if (testActive.value) {
+                testActive.value = false;
+                testSecondsLeft.value = 0;
+                testPowerNow.value = null;
+                stopTestCountdown();
+            }
+        }
+        // Đếm ngược cục bộ — dashboard poll 5s là neo hiệu chỉnh, không
+        // HTTP mỗi giây (same pattern as boost countdown).
+        function startTestCountdown() {
+            stopTestCountdown();
+            testTimer = setInterval(async () => {
+                if (testSecondsLeft.value > 1) {
+                    testSecondsLeft.value -= 1;
+                    return;
+                }
+                testSecondsLeft.value = 0;
+                stopTestCountdown();
+                await refreshLive();
+                if (!testActive.value) {
+                    showToast('Test run kết thúc — controller cũ nối lại',
+                              'info');
+                }
+            }, 1000);
+        }
+        function stopTestCountdown() {
+            if (testTimer) { clearInterval(testTimer); testTimer = null; }
+        }
+        async function startTestMode() {
+            if (testBusy.value) return;
+            const p = Number(testPowerInput.value);
+            const d = Math.round(Number(testDurationMin.value) * 60);
+            if (!Number.isFinite(p) || p < 0 || p > 100) {
+                showToast('Công suất test phải từ 0 đến 100%', 'error');
+                return;
+            }
+            if (!Number.isFinite(d) || d < 60 || d > 14400) {
+                showToast('Thời lượng phải từ 1 đến 240 phút', 'error');
+                return;
+            }
+            try {
+                testBusy.value = true;
+                const r = await API.brooder.zones.testMode.start(
+                    zoneId.value, p, d);
+                applyTestModeState(r);
+                showToast('🧪 Đã bắt đầu test run ' + p + '% / ' + d + 's',
+                          'success');
+                await refreshLive();
+            } catch (e) {
+                showToast(`Lỗi: ${e.message}`, 'error');
+            } finally {
+                testBusy.value = false;
+            }
+        }
+        async function cancelTestMode() {
+            if (testBusy.value) return;
+            try {
+                testBusy.value = true;
+                const r = await API.brooder.zones.testMode.cancel(zoneId.value);
+                applyTestModeState(r);
+                showToast('Đã huỷ test run', 'info');
+                await refreshLive();
+            } catch (e) {
+                showToast(`Lỗi: ${e.message}`, 'error');
+            } finally {
+                testBusy.value = false;
+            }
         }
 
         // ── Member add/remove ─────────────────────────────────
@@ -947,7 +1254,7 @@ export default {
                 );
                 showToast('Đã thêm member', 'success');
                 memberAddCode.value = '';
-                await fetchAll();
+                await refreshWithAvailable();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
@@ -958,7 +1265,7 @@ export default {
             try {
                 await API.brooder.zones.members.remove(zoneId.value, code);
                 showToast(`Đã gỡ ${code}`, 'success');
-                await fetchAll();
+                await refreshWithAvailable();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             }
@@ -1018,19 +1325,28 @@ export default {
                     showToast('Đã thêm heater', 'success');
                 }
                 heaterEditOpen.value = false;
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
                 heaterEditSaving.value = false;
             }
         }
-        async function deleteHeater(h) {
-            if (!confirm(`Gỡ heater ${h.device_code} ch${h.channel}?`)) return;
+        function deleteHeater(h) {
+            // Mở modal xác nhận (KHÔNG dùng native confirm — ui_style_guide)
+            heaterToDelete.value = h;
+        }
+        function cancelDeleteHeater() {
+            heaterToDelete.value = null;
+        }
+        async function confirmDeleteHeater() {
+            const h = heaterToDelete.value;
+            if (!h) return;
+            heaterToDelete.value = null;
             try {
                 await API.brooder.zones.heaters.delete(h.id);
                 showToast('Đã gỡ heater', 'success');
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             }
@@ -1045,7 +1361,7 @@ export default {
                     enabled: true,
                 });
                 showToast(`Đã gán ${item.device_code} ch${item.channel}`, 'success');
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             }
@@ -1084,7 +1400,7 @@ export default {
                 await API.brooder.zones.heaters.setFallbackDelta(h.id, delta);
                 showToast(`Đã lưu override cho ${h.device_code} ch${h.channel}`, 'success');
                 heaterOverrideOpen.value = false;
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
@@ -1096,7 +1412,7 @@ export default {
                 heaterOverrideSaving.value = true;
                 await API.brooder.zones.heaters.setSetpoint(h.id, null, 'clear');
                 showToast(`Đã xoá manual setpoint cho ${h.device_code} ch${h.channel}`, 'success');
-                await fetchAll();
+                await refreshLive();
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
@@ -1120,7 +1436,7 @@ export default {
                 await API.brooder.zones.assignSensorToHeater(sensorId, payload);
                 const action = payload === null ? 'gỡ' : 'gán';
                 showToast(`Đã ${action} sensor ↔ heater`, 'success');
-                await fetchAll();
+                await Promise.all([refreshLive(), loadSensors()]);
             } catch (e) {
                 showToast(`Lỗi: ${e.message}`, 'error');
             } finally {
@@ -1244,31 +1560,8 @@ export default {
         }
 
         // ── Chart geometry ────────────────────────────────────
-        const CHART_W = 720;
-        const CHART_H = 220;
-        const CHART_PAD = { l: 36, r: 36, t: 12, b: 32 };
-
-        function buildChartPath(samples, accessor, yMin, yMax) {
-            if (!samples.length) return { line: '', area: '', points: [] };
-            const innerW = CHART_W - CHART_PAD.l - CHART_PAD.r;
-            const innerH = CHART_H - CHART_PAD.t - CHART_PAD.b;
-            const t0 = new Date(samples[0].time).getTime();
-            const t1 = new Date(samples[samples.length - 1].time).getTime();
-            const tSpan = Math.max(1, t1 - t0);
-            const points = samples.map(s => {
-                const x = CHART_PAD.l
-                    + ((new Date(s.time).getTime() - t0) / tSpan) * innerW;
-                const v = accessor(s);
-                const y = CHART_PAD.t + innerH - ((v - yMin) / (yMax - yMin)) * innerH;
-                return { x, y, v };
-            });
-            const line = 'M ' + points.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' L ');
-            const baseline = CHART_PAD.t + innerH;
-            const area = line
-                + ` L ${points[points.length - 1].x.toFixed(1)},${baseline}`
-                + ` L ${points[0].x.toFixed(1)},${baseline} Z`;
-            return { line, area, points };
-        }
+        // CHART_W / CHART_H / CHART_PAD / buildChartPath import từ
+        // brooder-shared.js.
 
         const tempChart = computed(() => {
             const samples = telemetry.value.zone_temp || [];
@@ -1355,20 +1648,8 @@ export default {
         );
 
         // ── "last seen" humanizer + freshness bucket ─────────────
-        // Server returns `last_seen_seconds` (null when never seen).
-        // Bucket mirrors the dashboard: <2 min green, 2-15 min yellow,
-        // >15 min red, null gray. Same strings + classes so users see
-        // consistent freshness signals on both pages.
-        function formatLastSeen(seconds) {
-            if (seconds === null || seconds === undefined) return '— chưa có dữ liệu';
-            return secondsToRelString(seconds);
-        }
-        function lastSeenClass(seconds) {
-            if (seconds === null || seconds === undefined) return 'cf-badge-gray';
-            if (seconds < 120)   return 'cf-badge-green';   // <2 min
-            if (seconds < 900)   return 'cf-badge-yellow';  // 2-15 min
-            return 'cf-badge-red';                          // >15 min
-        }
+        // formatLastSeen / lastSeenClass import từ brooder-shared.js
+        // (chung bucket với dashboard → freshness signal nhất quán).
         // Convert ISO timestamp → seconds since now (null if invalid/missing).
         // Used by Heaters row to show "cập nhật X giây trước" under the
         // power % bar — tells the operator if the value is still fresh
@@ -1490,6 +1771,7 @@ export default {
             syncManualFormToZone,
             reloadAll, saveOverride, clearOverride, saveFallbackDelta,
             openHeaterNew, openHeaterEdit, saveHeater, deleteHeater,
+            heaterToDelete, confirmDeleteHeater, cancelDeleteHeater,
             quickAssignHeaterChannel,
             openHeaterOverride, saveHeaterOverride, clearHeaterOverride,
             assignSensorToHeater, setSensorMode,
@@ -1517,11 +1799,29 @@ export default {
             manifestRateText, manifestFreshness,
             // Outdoor ambient reference (display only, 2026-10-02)
             evOutdoor, syncEvOutdoor, evOutdoorAge,
-            // PLUS TIME tuning (hot-reloadable, 2026-09-30)
+            // PLUS TIME tuning (hot-reloadable, 2026-09-30) — lives in
+            // the advanced-params <details> now (lazy fetch on open).
             PLUS_TIME_FIELDS,
             plusTimeTuning, plusTimeTuningBusy,
             plusTimeTuningSavedAt, plusTimeTuningNote,
             savePlusTimeTuning,
+            // S5: owner card + THERMAL + khẩn cấp/test-mode
+            pollError,
+            controllerOwner, ownerMeta,
+            // S6 language layer
+            statusSentence, ENV_BADGE,
+            thermalModelSentence, thermalModelTooltip,
+            advTuningLoaded, onAdvTuningToggle,
+            thermalEnabled, thermalModel, thermalEnv, thermalBusy,
+            thermalOffConfirm, doThermalToggle, toggleThermal,
+            thermalTuning, thermalTuningBusy, thermalTuningSavedAt,
+            THERMAL_FIELDS, saveThermalTuning,
+            thermalModelSourceClass, thermalModelSourceLabel,
+            estopActive, estopSince, estopBy, estopNoteText, estopBusy,
+            estopModal, estopActivateNote,
+            openEstopActivate, confirmEstopActivate, confirmEstopRelease,
+            testActive, testPowerInput, testDurationMin, testSecondsLeft,
+            testPowerNow, testBusy, startTestMode, cancelTestMode,
             relTime, powerSourceClass, powerPctClass,   // server-activities row formatters
             sourceTooltip,                              // human-readable source badge tooltip
             fmtNum, fmtDate,
@@ -1566,6 +1866,20 @@ export default {
                     <span v-else>&#128260;</span>
                     Tải lại
                 </button>
+            </div>
+        </div>
+
+        <!-- S5: loader/dashboard error — hiển thị thay vì nuốt im lặng -->
+        <div v-if="pollError" class="cf-brooder-nozone-banner mt-2"
+             style="background:#fef2f2;border-color:#fecaca;">
+            <div class="cf-brooder-nozone-banner-icon">&#9888;&#65039;</div>
+            <div class="cf-brooder-nozone-banner-body">
+                <div class="cf-brooder-nozone-banner-title">
+                    Lỗi tải dữ liệu: {{ pollError }}
+                </div>
+                <div class="cf-brooder-nozone-banner-text">
+                    Số liệu trên màn hình có thể đã cũ. Bấm Tải lại để thử tiếp.
+                </div>
             </div>
         </div>
 
@@ -2034,7 +2348,7 @@ export default {
                         <select v-model="zsAddSensor" class="cf-select">
                             <option value="" disabled>— chọn sensor —</option>
                             <option v-for="c in availableCandidates" :key="c.device_code" :value="c.device_code">
-                                {{ c.device_code }}<template v-if="c.name"> · {{ c.name }}</template>
+                                {{ c.device_code }}<template v-if="c.name"> · {{ c.name }}</template><template v-if="c.no_data"> — ⚠ chưa có dữ liệu</template>
                             </option>
                         </select>
                     </div>
@@ -2122,23 +2436,166 @@ export default {
                 </div>
             </div>
 
-            <!-- 8. Manual Override + Fallback Delta -->
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+            <!-- 8. Vùng hành động (S6, 2026-12-07): đúng 3 card —
+                 "Bộ điều khiển" | "Thí nghiệm & Khẩn cấp" |
+                 "Cấu hình nâng cao" (ui_style_guide §4.3: 1–3 action card).
+                 Lớp ngôn ngữ S6: statusSentence + badge env tiếng Việt;
+                 chữ kỹ thuật lùi vào title tooltip. -->
+            <div class="grid grid-cols-1 gap-4 mt-4">
+
+                <!-- Card 1 — Bộ điều khiển -->
                 <div class="card">
-                    <div class="card-title mb-2">Manual Override (toàn zone)</div>
-                    <div class="cf-text-muted text-sm mb-4">
-                        Setpoint áp dụng cho cả zone. Publish retained tới tất cả member ESPs.
-                    </div>
-                    <div class="flex items-center gap-3 mb-4">
-                        <label class="cf-brooder-toggle">
-                            <input type="checkbox" v-model="manualEnabled">
-                            <span class="cf-brooder-toggle-slider"></span>
-                        </label>
-                        <span class="text-sm font-medium"
-                              :class="manualEnabled ? 'text-yellow-700' : 'text-gray-500'">
-                            {{ manualEnabled ? 'Đang khoá setpoint thủ công' : 'Đang theo bảng ngày tuổi' }}
+                    <div class="card-title mb-1 flex items-center gap-2">
+                        <span>Bộ điều khiển</span>
+                        <span class="cf-badge" :class="ownerMeta(controllerOwner).cls"
+                              title="Ưu tiên: dừng khẩn cấp > gia nhiệt nhanh > chờ gà > test > THERMAL > MANIFEST > PLUS TIME">
+                            {{ ownerMeta(controllerOwner).label }}
                         </span>
                     </div>
+                    <div class="text-sm font-medium mb-3">{{ statusSentence }}</div>
+
+                    <!-- Hàng 1: Chế độ tạm thời (boost + standby compact) -->
+                    <div class="border-t pt-3 mb-3">
+                        <div class="cf-text-muted text-xs uppercase mb-2">Chế độ tạm thời</div>
+                        <div v-if="!boostActive && !standbyActive" class="flex flex-wrap items-center gap-2">
+                            <button class="cf-btn cf-btn-sm bg-red-100 hover:bg-red-200 text-red-800 border border-red-300 disabled:opacity-50"
+                                    :disabled="boostBusy"
+                                    title="Ép toàn bộ heater lên 95% trong 60 giây — sấy trấu, nâng nhiệt trước khi thả gà con. Hết giờ tự trả về điều khiển thường."
+                                    @click="startBoost(60, 95)">
+                                🔥 Sấy trấu 95% / 60s
+                            </button>
+                            <button class="cf-btn cf-btn-sm bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 disabled:opacity-50"
+                                    :disabled="boostBusy"
+                                    title="Bản ngắn của sấy trấu — 95% trong 30 giây"
+                                    @click="startBoost(30, 95)">95% / 30s</button>
+                            <button class="cf-btn cf-btn-sm bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 disabled:opacity-50"
+                                    :disabled="boostBusy"
+                                    title="Nhẹ hơn — 80% trong 15 giây"
+                                    @click="startBoost(15, 80)">80% / 15s</button>
+                            <span class="text-gray-300 mx-1">|</span>
+                            <button class="cf-btn cf-btn-sm bg-blue-100 hover:bg-blue-200 text-blue-800 border border-blue-300 disabled:opacity-50"
+                                    :disabled="standbyBusy"
+                                    title="Giữ toàn bộ heater ở mức thấp cho tới khi bạn tắt (hoặc bật sấy trấu) — ủ ấm chuồng chờ gà về, không đốt lò vô ích."
+                                    @click="startStandby(10)">
+                                🐔 Chờ gà 10%
+                            </button>
+                            <button class="cf-btn cf-btn-sm bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 disabled:opacity-50"
+                                    :disabled="standbyBusy" @click="startStandby(15)">15%</button>
+                            <button class="cf-btn cf-btn-sm bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 disabled:opacity-50"
+                                    :disabled="standbyBusy" @click="startStandby(20)">20%</button>
+                        </div>
+                        <div v-else class="flex flex-wrap items-center gap-2">
+                            <span v-if="boostActive" class="cf-badge cf-badge-orange animate-pulse">
+                                ĐANG ÉP {{ boostPower }}% · còn {{ boostSecondsLeft }}s
+                            </span>
+                            <button v-if="boostActive" class="cf-btn-danger cf-btn-sm"
+                                    :disabled="boostBusy" @click="cancelBoost">✕ Huỷ sấy</button>
+                            <span v-if="standbyActive" class="cf-badge cf-badge-blue animate-pulse">
+                                ĐANG GIỮ {{ standbyPower }}%
+                            </span>
+                            <button v-if="standbyActive" class="cf-btn-primary cf-btn-sm"
+                                    :disabled="standbyBusy" @click="cancelStandby">✓ Về bình thường</button>
+                        </div>
+                        <div class="cf-text-muted text-xs mt-2">
+                            Ép cả zone theo ý bạn trong lúc chuẩn bị — tự nối lại điều khiển thường khi tắt.
+                        </div>
+                    </div>
+
+                    <!-- Hàng 2: Bộ điều khiển dài hạn (THERMAL + MANIFEST/PLUS TIME) -->
+                    <div class="border-t pt-3 mb-3">
+                        <div class="cf-text-muted text-xs uppercase mb-2">Bộ điều khiển dài hạn</div>
+                        <div class="flex items-center gap-3 mb-2">
+                            <label class="cf-brooder-toggle">
+                                <input type="checkbox" :checked="thermalEnabled"
+                                       :disabled="thermalBusy" @click.prevent="toggleThermal">
+                                <span class="cf-brooder-toggle-slider"></span>
+                            </label>
+                            <span class="text-sm font-medium"
+                                  :class="thermalEnabled ? 'text-green-700' : 'text-gray-500'">
+                                <span v-if="thermalBusy">&#9203; Đang gửi…</span>
+                                <span v-else-if="thermalEnabled">THERMAL đang chạy — model nhiệt + PID hợp nhất</span>
+                                <span v-else>THERMAL tắt — zone chạy MANIFEST / PLUS TIME</span>
+                            </span>
+                        </div>
+                        <div v-if="thermalEnabled" class="flex flex-wrap items-center gap-2 mb-2">
+                            <span v-if="thermalEnv" class="cf-badge"
+                                  :class="ENV_BADGE[thermalEnv.env_class] || 'cf-badge-gray'"
+                                  :title="thermalEnv.note || ''">
+                                {{ thermalEnv.label || thermalEnv.env_class || '—' }}
+                            </span>
+                            <span class="cf-text-muted text-xs"
+                                  :title="thermalModelTooltip(thermalModel)">{{ thermalModelSentence(thermalModel) }}</span>
+                        </div>
+                        <!-- MANIFEST compact — 4-stat grid + details cũ tan thành 1 dòng -->
+                        <div v-if="manifestActive" class="bg-green-50 border border-green-200 rounded p-2">
+                            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+                                <span class="font-medium text-green-900">
+                                    P* {{ manifestPStar != null ? manifestPStar.toFixed(1) + '%' : '—' }}
+                                </span>
+                                <span class="cf-text-muted text-xs"
+                                      title="MANIFEST giữ công suất quanh điểm cân bằng P* — mức mà zone đứng yên về nhiệt độ">
+                                    {{ manifestSource === 'manual' ? 'bạn nhập tay' : manifestSource === 'auto' ? 'tự ước lượng' : (manifestSource || 'chưa rõ nguồn') }}<span v-if="manifestObserverOwned"> · observer tự chỉnh</span><span v-else> · P* khoá tay</span>
+                                </span>
+                                <span class="cf-text-muted text-xs"
+                                      :title="manifestRateText() + ' · ' + manifestFreshness()">
+                                    {{ manifestRate != null ? (manifestHolding ? 'đang giữ nhiệt' : (manifestRate > 0 ? '+' : '') + manifestRate.toFixed(3) + ' °C/phút') : 'chưa quan sát được tốc độ đổi nhiệt' }}
+                                </span>
+                                <span v-if="evOutdoor" class="cf-text-muted text-xs"
+                                      title="Nhiệt độ ngoài trời tham chiếu + lượng bù vào P*">
+                                    ngoài trời {{ evOutdoor.temperature_c.toFixed(1) }}°C ·
+                                    {{ manifestAmbOffset !== 0
+                                       ? 'bù ' + (manifestAmbOffset > 0 ? '+' : '') + manifestAmbOffset.toFixed(1) + '%'
+                                       : 'bù tắt (k=0)' }}
+                                </span>
+                                <span v-if="manifestStale" class="cf-badge cf-badge-yellow"
+                                      title="P* được đo ở setpoint khác — chỉ là điểm khởi đầu, hệ thống đã ngừng tự hiệu chỉnh">P* cũ</span>
+                            </div>
+                            <div class="flex flex-wrap gap-2 mt-2">
+                                <button class="cf-btn cf-btn-sm" :disabled="manifestBusy"
+                                        @click="openManifestDialog">✎ Sửa P*</button>
+                                <button class="cf-btn cf-btn-sm" :disabled="manifestBusy"
+                                        title="Đo P* ngay trên 6 giờ dữ liệu gần nhất (không ghi đè anchor)"
+                                        @click="measureManifest">📐 Đo P*</button>
+                                <button class="cf-btn cf-btn-sm"
+                                        :disabled="manifestBusy || manifestPStar == null"
+                                        :title="manifestObserverOwned ? 'Observer đang tự nâng/giảm P* theo sai số nhiệt — bấm để khoá lại, P* đứng nguyên ở số bạn nhập' : 'P* đang khoá tay, không tự đổi theo đêm — bấm để observer tự chỉnh theo sai số nhiệt'"
+                                        @click="toggleObserverOwnership">
+                                    {{ manifestObserverOwned ? '🔒 Lấy lại quyền chỉnh' : '🔓 Cho tự chỉnh' }}
+                                </button>
+                                <button class="cf-btn cf-btn-sm" :disabled="manifestBusy"
+                                        @click="cancelManifest">✓ Tắt (về PLUS TIME)</button>
+                            </div>
+                        </div>
+                        <div v-else-if="!thermalEnabled" class="flex flex-wrap items-center gap-2">
+                            <span class="cf-text-muted text-xs">
+                                Đang chạy PLUS TIME (mặc định, luôn bật) — bật MANIFEST để giữ quanh điểm cân bằng P*:
+                            </span>
+                            <button class="cf-btn cf-btn-sm" :disabled="manifestBusy"
+                                    @click="openManifestDialog">Bật MANIFEST</button>
+                            <button class="cf-btn cf-btn-sm" :disabled="manifestBusy"
+                                    title="Đo P* trước khi bật — không ghi đè anchor"
+                                    @click="measureManifest">📐 Đo P*</button>
+                        </div>
+                    </div>
+
+                    <!-- Hàng 3: Setpoint thủ công — giữ nổi bật, gọn hơn -->
+                    <div class="border-t pt-3 pb-1 rounded"
+                         :class="manualEnabled ? 'bg-amber-50 border border-amber-300 px-3' : ''">
+                        <div class="cf-text-muted text-xs uppercase mb-2">Setpoint thủ công (Manual Override)</div>
+                        <div class="flex items-center gap-3 mb-3">
+                            <label class="cf-brooder-toggle">
+                                <input type="checkbox" v-model="manualEnabled">
+                                <span class="cf-brooder-toggle-slider"></span>
+                            </label>
+                            <span class="text-sm font-medium"
+                                  :class="manualEnabled ? 'text-yellow-700' : 'text-gray-500'">
+                                {{ manualEnabled ? 'Đang khoá setpoint thủ công' : 'Đang theo bảng ngày tuổi' }}
+                            </span>
+                            <span class="cf-text-muted text-xs"
+                                  title="Setpoint áp dụng cho cả zone, publish retained tới tất cả member ESP32.">
+                                áp dụng cả zone
+                            </span>
+                        </div>
 
                     <!-- Day-age preset chips: one-click apply of the
                          SETPOINT_TABLE values from brooder_service.py. -->
@@ -2184,301 +2641,186 @@ export default {
                     </div>
                 </div>
 
-                <div class="card" :class="boostActive ? 'border-red-400 border-2' : ''">
-                    <div class="card-title mb-2">
-                        <span>Gia nhiệt nhanh (sấy trấu)</span>
-                        <span v-if="boostActive"
-                              class="cf-badge cf-badge-orange ml-2 animate-pulse">
-                            ĐANG ÉP {{ boostPower }}%
+                </div>
+
+                <!-- Card 2 — Thí nghiệm & Khẩn cấp (e-stop tách riêng,
+                     đáy card, divider đỏ — không lẫn với nút thường) -->
+                <div class="card" :class="estopActive ? 'border-red-500 border-2' : ''">
+                    <div class="card-title mb-2">Thí nghiệm &amp; Khẩn cấp</div>
+
+                    <div class="mb-1 flex flex-wrap items-center gap-2">
+                        <span class="text-sm font-medium">Test mode</span>
+                        <span v-if="testActive" class="cf-badge cf-badge-yellow animate-pulse">
+                            🧪 {{ testPowerNow }}% · còn {{ testSecondsLeft }}s
                         </span>
-                    </div>
-                    <div class="cf-text-muted text-sm mb-4">
-                        Ép công suất toàn bộ heater trong zone lên một mức cố định
-                        trong tối đa 60 giây — phục vụ sấy trấu / nâng nhiệt trước
-                        khi thả gà con. Sau khi hết thời gian, hệ thống tự trả về PID.
-                        <span v-if="boostActive" class="block mt-2 text-red-700 font-medium">
-                            Còn {{ boostSecondsLeft }} giây — tự động ngắt khi hết.
-                        </span>
-                    </div>
-                    <div v-if="!boostActive">
-                        <!-- Big primary "start" button (default preset). -->
-                        <button class="cf-btn-danger cf-btn w-full"
-                                :disabled="boostBusy"
-                                @click="startBoost(60, 95)">
-                            <span v-if="boostBusy">⏳</span>
-                            <span v-else>🔥</span>
-                            Bắt đầu sấy trấu — 95% / 60s
+                        <button v-if="testActive" class="cf-btn cf-btn-sm"
+                                :disabled="testBusy" @click="cancelTestMode">
+                            <span v-if="testBusy">&#9203;</span> Huỷ test run
                         </button>
-                        <!-- Secondary presets as smaller chips. -->
-                        <div class="text-xs text-gray-500 mt-3 mb-1">
-                            Hoặc chọn mức khác:
-                        </div>
-                        <div class="flex flex-wrap gap-2">
-                            <button class="cf-btn cf-btn-sm bg-red-100 hover:bg-red-200 text-red-800 border border-red-300"
-                                    :disabled="boostBusy"
-                                    @click="startBoost(30, 95)">
-                                95% / 30s
+                        <template v-else>
+                            <label class="text-xs text-gray-500" for="test-power">Công suất (%)</label>
+                            <input id="test-power" type="number" min="0" max="100" step="1"
+                                   v-model.number="testPowerInput"
+                                   class="cf-input cf-input-sm w-20">
+                            <label class="text-xs text-gray-500" for="test-dur">Phút</label>
+                            <input id="test-dur" type="number" min="1" max="240" step="1"
+                                   v-model.number="testDurationMin"
+                                   class="cf-input cf-input-sm w-20">
+                            <button class="cf-btn-primary cf-btn-sm"
+                                    :disabled="testBusy" @click="startTestMode">
+                                <span v-if="testBusy">&#9203;</span> Bắt đầu test
                             </button>
-                            <button class="cf-btn cf-btn-sm bg-red-100 hover:bg-red-200 text-red-800 border border-red-300"
-                                    :disabled="boostBusy"
-                                    @click="startBoost(15, 80)">
-                                80% / 15s
-                            </button>
-                        </div>
+                        </template>
                     </div>
-                    <div v-else>
-                        <button class="cf-btn-danger cf-btn w-full"
-                                :disabled="boostBusy"
-                                @click="cancelBoost">
-                            <span v-if="boostBusy">⏳</span>
-                            <span v-else>✕</span>
-                            Huỷ / Dừng sấy
+                    <div class="cf-text-muted text-xs mb-4"
+                         title="Ép toàn zone chạy một mức công suất cố định trong thời gian chọn trước — dùng để đo model nhiệt (nguồn fit = test). Hết giờ, bộ điều khiển cũ tự nối lại.">
+                        Giữ cứng một mức công suất để đo phản ứng nhiệt — chỉ dùng khi được hướng dẫn.
+                    </div>
+
+                    <div class="pt-3" style="border-top: 2px solid #fecaca;">
+                        <div class="text-sm font-medium mb-1 flex items-center gap-2">
+                            🛑 Dừng nóng toàn zone
+                            <span v-if="estopActive" class="cf-badge cf-badge-red animate-pulse">ĐANG DỪNG</span>
+                        </div>
+                        <div v-if="estopActive" class="cf-text-muted text-xs mb-2">
+                            từ {{ estopSince ? fmtDate(estopSince) : '—' }}
+                            <span v-if="estopBy"> · bởi {{ estopBy }}</span>
+                            <span v-if="estopNoteText"> · {{ estopNoteText }}</span>
+                        </div>
+                        <div v-else class="cf-text-muted text-xs mb-2"
+                             title="Cắt mọi heater trong zone ngay lập tức, bất chấp bộ điều khiển nào đang chạy. Nhả lock cần quyền quản trị (admin).">
+                            Tắt mọi heater ngay lập tức khi quá nhiệt / mất an toàn. Nhả cần quyền admin.
+                        </div>
+                        <button v-if="!estopActive" class="cf-btn-danger cf-btn w-full"
+                                :disabled="estopBusy" @click="openEstopActivate">
+                            🛑 Dừng nóng ngay
+                        </button>
+                        <button v-else class="cf-btn-primary cf-btn w-full"
+                                :disabled="estopBusy" @click="estopModal = 'release'">
+                            <span v-if="estopBusy">&#9203;</span> Nhả dừng nóng
                         </button>
                     </div>
                 </div>
 
-                <div class="card" :class="standbyActive ? 'border-blue-400 border-2' : ''">
-                    <div class="card-title mb-2">
-                        <span>Chờ gà (giữ nhiệt thấp)</span>
-                        <span v-if="standbyActive"
-                              class="cf-badge cf-badge-blue ml-2 animate-pulse">
-                            ĐANG GIỮ {{ standbyPower }}%
-                        </span>
-                    </div>
-                    <div class="cf-text-muted text-sm mb-4">
-                        Ép toàn bộ heater trong zone xuống mức thấp (mặc định
-                        10%) và giữ nguyên cho tới khi bạn tắt hoặc bật
-                        <strong>Gia nhiệt nhanh</strong>. Dùng trong khoảng
-                        "trước khi thả gà" — giữ thiết bị đủ ấm để không
-                        ngưng tụ / đóng băng nhưng không đốt lò vô ích.
-                        <span v-if="standbyActive" class="block mt-2 text-blue-700 font-medium">
-                            Đang giữ {{ standbyPower }}% — tự động ngắt khi bạn tắt hoặc bật gia nhiệt nhanh.
-                        </span>
-                    </div>
-                    <div v-if="!standbyActive">
-                        <!-- Big primary "start" button (default preset = 10%). -->
-                        <button class="bg-blue-600 hover:bg-blue-700 disabled:opacity-50
-                                       text-white font-bold py-2.5 px-5 rounded-lg
-                                       w-full transition cursor-pointer border-none
-                                       inline-flex items-center justify-center gap-2"
-                                :disabled="standbyBusy"
-                                @click="startStandby(10)">
-                            <span v-if="standbyBusy">⏳</span>
-                            <span v-else>🐔</span>
-                            Bắt đầu chờ gà — giữ 10%
-                        </button>
-                        <!-- Secondary presets as smaller chips. -->
-                        <div class="text-xs text-gray-500 mt-3 mb-1">
-                            Hoặc giữ ở mức khác:
-                        </div>
-                        <div class="flex flex-wrap gap-2">
-                            <button class="cf-btn cf-btn-sm bg-blue-100 hover:bg-blue-200 text-blue-800 border border-blue-300"
-                                    :disabled="standbyBusy"
-                                    @click="startStandby(15)">
-                                15%
-                            </button>
-                            <button class="cf-btn cf-btn-sm bg-blue-100 hover:bg-blue-200 text-blue-800 border border-blue-300"
-                                    :disabled="standbyBusy"
-                                    @click="startStandby(20)">
-                                20%
-                            </button>
-                        </div>
-                    </div>
-                    <div v-else class="flex gap-2">
-                        <button class="cf-btn-primary cf-btn w-full"
-                                :disabled="standbyBusy"
-                                @click="cancelStandby">
-                            <span v-if="standbyBusy">⏳</span>
-                            <span v-else>✓</span>
-                            Về bình thường (PID)
-                        </button>
-                    </div>
-                </div>
-
-                <!-- MANIFEST — balanced-power hold (2026-10-01) -->
-                <div class="card" :class="manifestActive ? 'border-green-500 border-2' : ''">
-                    <div class="card-title mb-2 flex items-center gap-2">
-                        <span>MANIFEST — giữ quanh P*</span>
-                        <span v-if="manifestActive"
-                              class="cf-badge cf-badge-green animate-pulse">
-                            ĐANG GIỮ {{ manifestPStar != null ? Math.round(manifestPStar) : '?' }}%
-                        </span>
-                    </div>
-                    <div class="cf-text-muted text-sm mb-4">
-                        Thay vì đi tìm setpoint rồi rơi về 0%, MANIFEST giữ
-                        công suất quanh <b>điểm cân bằng P*</b> — mức công suất
-                        mà zone đứng yên về nhiệt độ — rồi hiệu chỉnh quanh
-                        nó. Bật thì <b>PLUS TIME của zone này dừng</b>, không
-                        có hai bộ cùng ra lệnh.
-                        <span class="block mt-2">
-                            P* bạn nhập là <b>giá trị chính</b> — hệ thống tự
-                            đo để so sánh chứ không ghi đè. Muốn hệ thống tự
-                            kéo P* về giá trị đo được thì đổi <code>source</code>
-                            sang <code>auto</code> qua API.
-                        </span>
+                <!-- Card 3 — Cấu hình nâng cao: mọi thứ kỹ thuật dồn
+                     vào đây, mặc định đóng; tuning lazy-fetch khi mở. -->
+                <div class="card">
+                    <div class="card-title mb-1">Cấu hình nâng cao</div>
+                    <div class="cf-text-muted text-sm mb-3">
+                        Chỉ chỉnh khi được hướng dẫn — mỗi số ở đây đổi cách
+                        cả zone sưởi.
                     </div>
 
-                    <!-- Anchor + measurement, side by side -->
-                    <div class="bg-green-50 border border-green-300 rounded p-3 mb-3">
-                        <div class="grid grid-cols-4 gap-3">
-                            <div>
-                                <div class="text-xs text-green-800 font-medium">
-                                    Đang dùng (bạn đặt)
-                                </div>
-                                <div class="text-2xl font-bold text-green-900">
-                                    <span v-if="manifestPStar != null">{{ manifestPStar.toFixed(1) }}%</span>
-                                    <span v-else class="text-green-500">chưa có</span>
-                                </div>
-                                <div class="text-xs text-green-700">
-                                    <span v-if="manifestSource === 'manual'">nguồn: bạn nhập tay</span>
-                                    <span v-else-if="manifestSource === 'auto'">nguồn: tự ước lượng</span>
-                                    <span v-else>nguồn: {{ manifestSource || '—' }}</span>
-                                </div>
-                            </div>
-                            <div>
-                                <div class="text-xs text-green-800 font-medium">
-                                    Tốc độ đổi nhiệt quan sát được
-                                </div>
-                                <div class="text-2xl font-bold text-green-900">
-                                    <span v-if="manifestRate != null">{{ manifestHolding ? 'đang giữ' : (manifestRate > 0 ? '+' : '') + manifestRate.toFixed(3) }}</span>
-                                    <span v-else class="text-green-500">chưa quan sát được</span>
-                                </div>
-                                <div class="text-xs text-green-700">
-                                    <span v-if="manifestRate != null">{{ manifestRateText() }} &middot; {{ manifestFreshness() }}</span>
-                                    <span v-else>&deg;C/min &middot; chờ đủ dữ liệu</span>
-                                </div>
-                            </div>
-                            <div>
-                                <div class="text-xs text-green-800 font-medium">
-                                    Nhiệt độ ngoài trời
-                                </div>
-                                <div class="text-2xl font-bold text-blue-700">
-                                    <span v-if="evOutdoor">{{ evOutdoor.temperature_c.toFixed(1) }}&deg;C</span>
-                                    <span v-else class="text-green-500">chưa có</span>
-                                </div>
-                                <div class="text-xs text-green-700">
-                                    <span v-if="evOutdoor">
-                                        {{ evOutdoorAge() }}
-                                        <span v-if="evOutdoor.stale">&middot; dữ liệu cũ</span>
-                                    </span>
-                                    <span v-else>tham chiếu P*</span>
-                                </div>
-                            </div>
-                            <div>
-                                <div class="text-xs text-green-800 font-medium">
-                                    Bù nhiệt độ ngoài trời
-                                </div>
-                                <div class="text-2xl font-bold text-green-900">
-                                    <span>{{ manifestAmbOffset > 0 ? '+' : '' }}{{ manifestAmbOffset.toFixed(1) }}%</span>
-                                </div>
-                                <div class="text-xs text-green-700">
-                                    <span v-if="manifestAmbOffset !== 0">
-                                        từ {{ manifestAmbC != null ? manifestAmbC.toFixed(1) : '?' }}&deg;C ngoài trời
-                                        <span v-if="manifestAmbStale">&middot; dữ liệu cũ</span>
-                                    </span>
-                                    <span v-else>tắt (k=0)</span>
-                                </div>
-                            </div>
+                    <div class="mb-4">
+                        <div class="text-sm font-medium mb-1"
+                             title="Khi 3 phút không có zone_temp, ESP dùng local_SHT40 − delta làm ước lượng nhiệt chick-zone. Dương = phía heater đọc nóng hơn phía gà (+1.5 → +3.0°C).">
+                            Fallback delta (nhiệt dự phòng khi mất cảm biến zone)
                         </div>
-                        <div v-if="manifestObserverOwned"
-                             class="mt-3 pt-2 border-t border-green-300 text-sm text-green-800">
-                            Anchor do quan sát tự chỉnh theo sai số nhiệt —
-                            cùng cách bạn chỉnh tay, nhưng chạy liên tục.
-                            Đặt tay sẽ khoá lại, quan sát không đụng nữa.
-                        </div>
-                        <div v-if="manifestStale"
-                             class="mt-2 text-sm text-amber-800 font-medium">
-                            ⚠ P* được đo ở setpoint khác — P* phụ thuộc nhiệt
-                            độ nên giá trị này chỉ là điểm khởi đầu, hệ thống
-                            đã ngừng tự hiệu chỉnh.
-                        </div>
-                    </div>
-
-                    <div v-if="!manifestActive" class="flex gap-2">
-                        <button class="cf-btn-primary cf-btn w-full"
-                                :disabled="manifestBusy"
-                                @click="openManifestDialog">
-                            Bật MANIFEST
-                        </button>
-                        <button class="cf-btn cf-btn-sm self-center whitespace-nowrap"
-                                :disabled="manifestBusy"
-                                title="Đo P* ngay trên 6 giờ dữ liệu gần nhất (không ghi đè anchor)"
-                                @click="measureManifest">
-                            <span v-if="manifestBusy">⏳</span>
-                            <span v-else>📐</span>
-                            Đo P*
-                        </button>
-                    </div>
-                    <div v-else class="flex gap-2">
-                        <button class="cf-btn cf-btn w-full"
-                                :disabled="manifestBusy"
-                                @click="openManifestDialog">
-                            ✎ Sửa P*
-                        </button>
-                        <button class="cf-btn-primary cf-btn w-full"
-                                :disabled="manifestBusy"
-                                @click="cancelManifest">
-                            <span v-if="manifestBusy">⏳</span>
-                            <span v-else>✓</span>
-                            Tắt (về PLUS TIME)
-                        </button>
-                    </div>
-
-                    <!-- Ownership: who may move the anchor from here on.
-                         Separate from the toggle above on purpose — the
-                         number you enable with is yours, and giving up
-                         manual control of the balance point is a bigger
-                         decision than switching a mode on. -->
-                    <div v-if="manifestActive"
-                         class="mt-2 p-3 rounded border"
-                         :class="manifestObserverOwned
-                                 ? 'bg-green-50 border-green-300'
-                                 : 'bg-amber-50 border-amber-300'">
-                        <div class="text-sm font-medium mb-2"
-                             :class="manifestObserverOwned
-                                    ? 'text-green-800' : 'text-amber-800'">
-                            <span v-if="manifestObserverOwned">
-                                Observer đang tự điều chỉnh P*
-                            </span>
-                            <span v-else>
-                                ⚠ P* đang bị khoá cứng — bạn nhập tay
+                        <div class="cf-brooder-slider-row">
+                            <span class="text-xs text-gray-500">Delta (&deg;C):</span>
+                            <input type="range" :min="DELTA_MIN" :max="DELTA_MAX" step="0.1"
+                                   v-model.number="fallbackDelta" class="cf-brooder-slider">
+                            <span class="cf-brooder-slider-value">
+                                {{ fallbackDelta >= 0 ? '+' : '' }}{{ fallbackDelta.toFixed(1) }}&deg;C
                             </span>
                         </div>
-                        <div class="text-xs mb-2"
-                             :class="manifestObserverOwned
-                                    ? 'text-green-700' : 'text-amber-700'">
-                            <span v-if="manifestObserverOwned">
-                                Mỗi chu kỳ quan sát, anchor bị nâng/giảm
-                                theo sai số nhiệt. Đêm lạnh nó sẽ tự leo
-                                lên thay vì kẹt ở con số bạn gõ lúc 8 giờ tối.
-                            </span>
-                            <span v-else>
-                                Anchor không tự đổi theo đêm. Nhiệt ngoài
-                                trời tụt ~12 °C công suất mỗi 1 °C, nên
-                                một con số khoá cứng là chắc chắn trượt.
-                            </span>
-                        </div>
-                        <button class="cf-btn cf-btn-sm w-full"
-                                :disabled="manifestBusy || manifestPStar == null"
-                                @click="toggleObserverOwnership">
-                            <span v-if="manifestBusy">⏳</span>
-                            <span v-else>{{ manifestObserverOwned ? '🔒' : '🔓' }}</span>
-                            {{ manifestObserverOwned
-                                ? 'Lấy lại quyền kiểm soát'
-                                : 'Trao P* cho observer tự chỉnh' }}
+                        <button class="cf-btn-primary cf-btn-sm mt-2"
+                                :disabled="savingDelta" @click="saveFallbackDelta">
+                            <span v-if="savingDelta">&#9203;</span> Lưu delta
                         </button>
                     </div>
 
-                    <details class="mt-3">
+                    <details @toggle="onAdvTuningToggle">
                         <summary class="cursor-pointer text-sm text-gray-600">
-                            Tham số MANIFEST (hot-reload)
+                            Tham số nâng cao — MANIFEST / PLUS TIME / THERMAL tuning
                         </summary>
-                        <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1 mt-2 text-sm">
-                            <div v-for="(v, k) in manifestTuning" :key="k"
-                                 class="flex justify-between border-b border-gray-100 py-0.5">
-                                <span class="text-gray-600">{{ k }}</span>
-                                <span class="font-mono">{{ v }}</span>
+                        <div v-if="!advTuningLoaded" class="cf-text-muted text-xs mt-2">
+                            Lần mở đầu sẽ tải tham số hiện tại từ server.
+                        </div>
+                        <div class="mt-2">
+                            <div class="text-xs font-medium text-gray-600 mb-1">
+                                MANIFEST (read-only — chỉnh qua API)
                             </div>
+                            <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1 text-sm">
+                                <div v-for="(v, k) in manifestTuning" :key="k"
+                                     class="flex justify-between border-b border-gray-100 py-0.5">
+                                    <span class="text-gray-600">{{ k }}</span>
+                                    <span class="font-mono">{{ v }}</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="mt-3 pt-2 border-t">
+                            <div class="text-xs font-medium text-gray-600 mb-1">
+                                PLUS TIME tuning (hot-reload) —
+                                <span class="cf-badge cf-badge-purple-outline">12 tham số</span>
+                            </div>
+                            <div class="cf-text-muted text-xs mb-2">
+                                Sửa + <b>Lưu</b> → tick kế tiếp của
+                                <code>IncrementalInverterController</code> dùng
+                                giá trị mới (seed từ <code>last_power_pct</code>,
+                                không "snap"). Không cần restart server.
+                            </div>
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 mb-2">
+                                <div v-for="f in PLUS_TIME_FIELDS" :key="f.key"
+                                     class="flex items-center gap-2">
+                                    <label class="text-xs text-gray-600 flex-1"
+                                           :for="'plus-time-' + f.key">
+                                        {{ f.label }}
+                                    </label>
+                                    <input :id="'plus-time-' + f.key"
+                                           type="number"
+                                           :step="f.step"
+                                           :min="f.min"
+                                           :max="f.max"
+                                           v-model.number="plusTimeTuning[f.key]"
+                                           class="cf-input cf-input-sm w-24 text-right">
+                                </div>
+                            </div>
+                            <button class="cf-btn-primary cf-btn-sm"
+                                    :disabled="plusTimeTuningBusy"
+                                    @click="savePlusTimeTuning">
+                                <span v-if="plusTimeTuningBusy">&#9203;</span>
+                                <span v-else>&#128190;</span>
+                                Lưu
+                            </button>
+                            <span v-if="plusTimeTuningSavedAt"
+                                  class="text-xs text-gray-500 ml-2">
+                                Đã lưu lúc {{ fmtDate(plusTimeTuningSavedAt) }}
+                            </span>
+                            <div v-if="plusTimeTuningNote"
+                                 class="cf-brooder-callout mt-2 text-xs">
+                                {{ plusTimeTuningNote }}
+                            </div>
+                        </div>
+                        <div class="mt-3 pt-2 border-t">
+                            <div class="text-xs font-medium text-gray-600 mb-1">
+                                THERMAL tuning (13 tham số — hot-reload)
+                            </div>
+                            <div class="cf-text-muted text-xs mb-2">
+                                ⚠ Bảng tuning <b>toàn cục (singleton)</b> — lưu
+                                sẽ áp dụng cho <b>mọi zone đang bật THERMAL</b>.
+                            </div>
+                            <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-2 mb-2">
+                                <div v-for="f in THERMAL_FIELDS" :key="f.key"
+                                     class="flex items-center gap-2">
+                                    <label class="text-xs text-gray-600 flex-1"
+                                           :for="'thermal-' + f.key">{{ f.label }}</label>
+                                    <input :id="'thermal-' + f.key"
+                                           type="number"
+                                           :step="f.step" :min="f.min" :max="f.max"
+                                           v-model.number="thermalTuning[f.key]"
+                                           class="cf-input cf-input-sm w-24 text-right">
+                                </div>
+                            </div>
+                            <button class="cf-btn-primary cf-btn-sm"
+                                    :disabled="thermalTuningBusy"
+                                    @click="saveThermalTuning">
+                                <span v-if="thermalTuningBusy">&#9203;</span>
+                                <span v-else>&#128190;</span> Lưu tuning
+                            </button>
+                            <span v-if="thermalTuningSavedAt" class="text-xs text-gray-500 ml-2">
+                                Đã lưu lúc {{ fmtDate(thermalTuningSavedAt) }}
+                            </span>
                         </div>
                     </details>
                 </div>
@@ -2538,113 +2880,74 @@ export default {
                     </div>
                 </div>
 
-                <!-- PLUS TIME — default controller since 2026-09-30 -->
-                <div class="card">
-                    <div class="card-title mb-2 flex items-center gap-2">
-                        <span>PLUS TIME</span>
-                        <span class="cf-badge cf-badge-purple-outline">
-                            {{ manifestActive ? 'đã bị MANIFEST thay' : 'luôn bật' }}
-                        </span>
-                    </div>
-                    <div class="cf-text-muted text-sm mb-3">
-                        Từ 30/09/2026, PLUS TIME là bộ điều khiển nhiệt độ
-                        <b>duy nhất</b> của heater — PID cũ (positional) đã bị bỏ.
-                        Mỗi dòng audit ghi <code>Lý do = plus_time</code>.
-                    </div>
-                    <div class="bg-purple-50 border border-purple-300 rounded p-3">
-                        <div class="text-purple-900 font-medium">
-                            <span v-if="manifestActive">
-                                ⏸ Đã nhường cho MANIFEST
-                            </span>
-                            <span v-else>⏱ Đang chạy (mặc định)</span>
+                <!-- S5: xác nhận TẮT THERMAL (thay native confirm) -->
+                <div v-if="thermalOffConfirm" class="cf-modal-backdrop" @click.self="thermalOffConfirm = false">
+                    <div class="cf-modal">
+                        <div class="cf-modal-header">
+                            <div class="cf-modal-title">Tắt THERMAL?</div>
                         </div>
-                        <div class="text-purple-800 text-xs mt-1">
-                            <template v-if="manifestActive">
-                                Zone đang chạy MANIFEST, nên dòng audit ghi
-                                <code>Lý do = manifest</code> cho tới khi bạn
-                                tắt MANIFEST. Tắt là PLUS TIME tự nối lại
-                                liền mạch, không snap.
-                            </template>
-                            <template v-else>
-                                Boost, Chờ gà và MANIFEST vẫn override được;
-                                PLUS TIME tự nối lại liền mạch (không snap)
-                                khi chúng kết thúc. Không có nút bật/tắt —
-                                restart server không mất chế độ.
-                            </template>
+                        <div class="cf-modal-body">
+                            <p class="cf-text-muted text-sm">
+                                Zone sẽ quay về bộ điều khiển cũ (MANIFEST nếu
+                                đang bật, ngược lại PLUS TIME). Không mất dữ
+                                liệu model — bật lại bất cứ lúc nào.
+                            </p>
+                        </div>
+                        <div class="cf-modal-footer">
+                            <button class="cf-btn" @click="thermalOffConfirm = false">Huỷ</button>
+                            <button class="cf-btn-danger" :disabled="thermalBusy"
+                                    @click="doThermalToggle(false)">Tắt THERMAL</button>
                         </div>
                     </div>
                 </div>
 
-                <!-- PLUS TIME tuning weights (hot-reloadable, 2026-09-30) -->
-                <div class="card">
-                    <div class="card-title mb-2 flex items-center gap-2">
-                        <span>PLUS TIME Tuning</span>
-                        <span class="cf-badge cf-badge-purple-outline">hot-reload</span>
-                    </div>
-                    <div class="cf-text-muted text-sm mb-3">
-                        12 tham số cho <code>IncrementalInverterController</code>.
-                        Sửa + <b>Lưu</b> → tick kế tiếp của controller sẽ
-                        dùng giá trị mới (cache hash thay đổi ⇒ tạo controller
-                        mới, seed từ <code>last_power_pct</code> để không bị
-                        "snap"). Không cần restart server.
-                    </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 mb-3">
-                        <div v-for="f in PLUS_TIME_FIELDS" :key="f.key"
-                             class="flex items-center gap-2">
-                            <label class="text-xs text-gray-600 flex-1"
-                                   :for="'plus-time-' + f.key">
-                                {{ f.label }}
-                            </label>
-                            <input :id="'plus-time-' + f.key"
-                                   type="number"
-                                   :step="f.step"
-                                   :min="f.min"
-                                   :max="f.max"
-                                   v-model.number="plusTimeTuning[f.key]"
-                                   class="cf-input cf-input-sm w-24 text-right">
+                <!-- S5: xác nhận dừng nóng / nhả dừng nóng (thay native confirm) -->
+                <div v-if="estopModal === 'activate'" class="cf-modal-backdrop" @click.self="estopModal = null">
+                    <div class="cf-modal">
+                        <div class="cf-modal-header">
+                            <div class="cf-modal-title">🛑 Dừng nóng toàn zone?</div>
+                        </div>
+                        <div class="cf-modal-body">
+                            <p class="cf-text-muted text-sm mb-3">
+                                Toàn bộ heater trong zone tắt ngay — gà con mất
+                                nguồn sưởi cho tới khi nhả lock. Chỉ dùng khi
+                                quá nhiệt hoặc mất an toàn.
+                            </p>
+                            <label class="cf-form-label" for="estop-note">Lý do (audit)</label>
+                            <input id="estop-note" type="text" class="cf-form-input"
+                                   v-model="estopActivateNote"
+                                   placeholder="VD: zone vượt 38°C, kiểm tra quạt" />
+                        </div>
+                        <div class="cf-modal-footer">
+                            <button class="cf-btn" @click="estopModal = null">Huỷ</button>
+                            <button class="cf-btn-danger" :disabled="estopBusy"
+                                    @click="confirmEstopActivate">
+                                <span v-if="estopBusy">&#9203;</span> Dừng nóng ngay
+                            </button>
                         </div>
                     </div>
-                    <div class="flex flex-wrap gap-2">
-                        <button class="cf-btn-primary cf-btn-sm"
-                                :disabled="plusTimeTuningBusy"
-                                @click="savePlusTimeTuning">
-                            <span v-if="plusTimeTuningBusy">&#9203;</span>
-                            <span v-else>&#128190;</span>
-                            Lưu
-                        </button>
-                    </div>
-                    <div v-if="plusTimeTuningSavedAt"
-                         class="text-xs text-gray-500 mt-2">
-                        Đã lưu lúc {{ fmtDate(plusTimeTuningSavedAt) }}
-                    </div>
-                    <div v-if="plusTimeTuningNote"
-                         class="cf-brooder-callout mt-2 text-xs">
-                        {{ plusTimeTuningNote }}
+                </div>
+                <div v-if="estopModal === 'release'" class="cf-modal-backdrop" @click.self="estopModal = null">
+                    <div class="cf-modal">
+                        <div class="cf-modal-header">
+                            <div class="cf-modal-title">Nhả dừng nóng?</div>
+                        </div>
+                        <div class="cf-modal-body">
+                            <p class="cf-text-muted text-sm">
+                                Bộ điều khiển sẽ nối lại từ 0% (không snap lên
+                                công suất cũ). Xác nhận zone đã an toàn.
+                            </p>
+                        </div>
+                        <div class="cf-modal-footer">
+                            <button class="cf-btn" @click="estopModal = null">Huỷ</button>
+                            <button class="cf-btn-primary" :disabled="estopBusy"
+                                    @click="confirmEstopRelease">
+                                <span v-if="estopBusy">&#9203;</span> Nhả lock
+                            </button>
+                        </div>
                     </div>
                 </div>
 
-                <div class="card">
-                    <div class="card-title mb-2">Fallback delta (Tier-2)</div>
-                    <div class="cf-text-muted text-sm mb-4">
-                        Khi 3 phút không có zone_temp, ESP dùng <code>local_SHT40 − delta</code> làm
-                        ước lượng chick-zone. Dương = heater-zone đọc nóng hơn chick-zone (+1.5 → +3.0°C).
-                    </div>
-                    <div class="mb-4">
-                        <div class="cf-brooder-slider-row">
-                            <span class="text-xs text-gray-500">Delta (&deg;C):</span>
-                            <input type="range" :min="DELTA_MIN" :max="DELTA_MAX" step="0.1"
-                                   v-model.number="fallbackDelta" class="cf-brooder-slider">
-                            <span class="cf-brooder-slider-value">
-                                {{ fallbackDelta >= 0 ? '+' : '' }}{{ fallbackDelta.toFixed(1) }}&deg;C
-                            </span>
-                        </div>
-                    </div>
-                    <div class="flex gap-2">
-                        <button class="cf-btn-primary cf-btn-sm" :disabled="savingDelta" @click="saveFallbackDelta">
-                            <span v-if="savingDelta">&#9203;</span> Lưu delta
-                        </button>
-                    </div>
-                </div>
             </div>
 
             <!-- 9. 24h chart -->
@@ -2935,6 +3238,32 @@ export default {
                                 @click="saveHeaterOverride">
                             <span v-if="heaterOverrideSaving">&#9203;</span> Lưu override
                         </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Heater delete confirm modal (thay native confirm) -->
+            <div v-if="heaterToDelete" class="cf-modal-backdrop"
+                 @click.self="cancelDeleteHeater">
+                <div class="cf-modal">
+                    <div class="cf-modal-header">
+                        <div class="cf-modal-title">Gỡ heater?</div>
+                        <button class="cf-btn cf-btn-ghost cf-btn-sm"
+                                @click="cancelDeleteHeater">&#10005;</button>
+                    </div>
+                    <div class="cf-modal-body">
+                        <div class="cf-text-muted text-sm">
+                            Gỡ chảo nhiệt
+                            <b>{{ heaterToDelete.device_code }} ch{{ heaterToDelete.channel }}</b>
+                            khỏi zone? Heater sẽ được soft-delete (is_active=FALSE)
+                            và có thể tạo lại bất cứ lúc nào.
+                        </div>
+                    </div>
+                    <div class="cf-modal-footer">
+                        <button class="cf-btn cf-btn-ghost cf-btn-sm"
+                                @click="cancelDeleteHeater">Huỷ</button>
+                        <button class="cf-btn-danger cf-btn-sm"
+                                @click="confirmDeleteHeater">Gỡ heater</button>
                     </div>
                 </div>
             </div>

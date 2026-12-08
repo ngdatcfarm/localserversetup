@@ -1,8 +1,7 @@
 /**
  * Brooder Dashboard — Zone-based thermal control (Phase D).
  *
- * The legacy per-node dashboard has been moved to brooder-legacy.js for
- * rollback. This page shows the new zone model: 1 zone = 1 PID + N heaters
+ * Zone model: 1 zone = 1 PID + N heaters
  * (across N ESP32 nodes, 2 channels each) + M reference sensors.
  *
  * Layout (per docs/ui_style_guide.md §4.2 Dashboard):
@@ -17,6 +16,11 @@
  *
  * Data refresh: every 5s via /api/brooder/zones (cheap in-memory overlay).
  */
+
+import {
+    formatLastSeen, lastSeenClass,
+    MANUAL_SP_MIN_C, MANUAL_SP_MAX_C,
+} from '../brooder-shared.js';
 
 const { ref, reactive, computed, onMounted, onUnmounted } = Vue;
 
@@ -138,26 +142,8 @@ export default {
             };
         });
 
-        // ── "last seen" humanizer + freshness bucket ─────────────
-        // Server returns `last_seen_seconds` (null when never seen).
-        // We bucket by freshness so the user can tell at a glance:
-        //   <2 min   = green   (just talked)
-        //   2-15 min = yellow  (quiet but not concerning)
-        //   >15 min  = red     (something is wrong)
-        //   null     = gray    (never reported)
-        function formatLastSeen(seconds) {
-            if (seconds === null || seconds === undefined) return '— chưa có dữ liệu';
-            if (seconds < 60)        return seconds + ' giây trước';
-            if (seconds < 3600)      return Math.floor(seconds / 60) + ' phút trước';
-            if (seconds < 86400)     return Math.floor(seconds / 3600) + ' giờ trước';
-            return Math.floor(seconds / 86400) + ' ngày trước';
-        }
-        function lastSeenClass(seconds) {
-            if (seconds === null || seconds === undefined) return 'cf-badge-gray';
-            if (seconds < 120)   return 'cf-badge-green';   // <2 min
-            if (seconds < 900)   return 'cf-badge-yellow';  // 2-15 min
-            return 'cf-badge-red';                          // >15 min
-        }
+        // formatLastSeen / lastSeenClass → shared với trang detail,
+        // xem static/js/brooder-shared.js
 
         const statusClass = computed(() => {
             if (!zones.value.length) return 'is-unknown';
@@ -176,7 +162,9 @@ export default {
         async function loadBarns() {
             try {
                 const r = await API.barns.list();
-                barns.value = (r.barns || []).map(b => ({
+                // API trả mảng thẳng (không wrap {barns:...}) — chấp cả hai
+                const arr = Array.isArray(r) ? r : (r.barns || []);
+                barns.value = arr.map(b => ({
                     id: b.id, name: b.name,
                 }));
             } catch (e) {
@@ -442,8 +430,7 @@ export default {
             try {
                 deleteSaving.value = true;
                 const id = deletingZone.value.id;
-                const url = '/api/brooder/zones/' + id + (deleteHard.value ? '?hard=true' : '');
-                await API.del(url);
+                await API.brooder.zones.delete(id, deleteHard.value);
                 showToast(deleteHard.value ? 'Đã xóa cứng zone' : 'Đã tắt zone', 'success');
                 deleteOpen.value = false;
                 deletingZone.value = null;
@@ -485,7 +472,6 @@ export default {
             openAddForm, nextStep, prevStep, submitWizard,
             toggleMember, togglePerHeaterSensor, onSensorChange,
             sensorForHeater, heaterLabelByLocalKey,
-            // (legacy addForm kept off the return — wizard replaces it)
             wizardOpen,
             editOpen, editSaving, editForm, editingZone,
             openEditForm, saveEdit,
@@ -493,6 +479,7 @@ export default {
             openDeleteConfirm, confirmDelete,
             reloadAll, openZone, fmtNum, fmtDate,
             formatLastSeen, lastSeenClass,
+            MANUAL_SP_MIN_C, MANUAL_SP_MAX_C,
         };
     },
 
@@ -566,7 +553,7 @@ export default {
             </div>
             <div v-if="zonesSummary.anyFailsafe" class="cf-brooder-summary-stat is-warn">
                 <span class="cf-brooder-summary-num">!</span>
-                <span class="cf-broeder-summary-label">Failsafe / Stale</span>
+                <span class="cf-brooder-summary-label">Failsafe / Stale</span>
             </div>
             <!-- v1.5.3: zones with no reference sensors → firmware HEATER
                  DISABLED (no Tier-2 fallback). Tile only renders when count > 0
@@ -607,6 +594,9 @@ export default {
                         <span v-if="z.manual_setpoint != null"
                               class="cf-badge cf-badge-yellow">Manual</span>
                         <span v-else class="cf-badge cf-badge-green">Auto</span>
+                        <span v-if="z.thermal_enabled"
+                              class="cf-badge cf-badge-green ml-1"
+                              title="Zone đang chạy bộ điều khiển hợp nhất THERMAL">THERMAL</span>
                         <span class="cf-brooder-zone-actions" @click.stop>
                             <button class="cf-btn cf-btn-ghost cf-btn-sm cf-btn-icon"
                                     @click="openEditForm(z, $event)"
@@ -730,7 +720,8 @@ export default {
                             <div class="cf-form-group">
                                 <label class="cf-label">Manual setpoint (&deg;C)</label>
                                 <input type="number" v-model.number="wizard.meta.manual_setpoint"
-                                       step="0.1" min="0" max="45" class="cf-input"
+                                       step="0.1" :min="MANUAL_SP_MIN_C" :max="MANUAL_SP_MAX_C"
+                                       class="cf-input"
                                        placeholder="null = theo ngày tuổi">
                             </div>
                             <div class="cf-form-group">
@@ -838,7 +829,7 @@ export default {
                                             :selected="sensorForHeater(h)
                                                 && sensorForHeater(h).sensor_device_code === s.device_code
                                                 && sensorForHeater(h).sub_sensor === sub">
-                                        {{ s.device_code }}<template v-if="s.name"> · {{ s.name }}</template>
+                                        {{ s.device_code }}<template v-if="s.name"> · {{ s.name }}</template><template v-if="s.no_data"> — ⚠ chưa có dữ liệu</template>
                                     </option>
                                 </select>
                                 <div v-if="sensorForHeater(h)" class="cf-text-muted text-xs mt-1">
@@ -854,7 +845,7 @@ export default {
                                 <select v-model="wizard.sharedSensor" class="cf-select">
                                     <option :value="null">— chọn sensor —</option>
                                     <option v-for="s in wizard.availableSensors" :key="s.device_code" :value="s.device_code">
-                                        {{ s.device_code }}<template v-if="s.name"> · {{ s.name }}</template>
+                                        {{ s.device_code }}<template v-if="s.name"> · {{ s.name }}</template><template v-if="s.no_data"> — ⚠ chưa có dữ liệu</template>
                                     </option>
                                 </select>
                             </div>
@@ -966,7 +957,8 @@ export default {
                         <div class="cf-form-group">
                             <label class="cf-label">Manual setpoint (&deg;C)</label>
                             <input type="number" v-model.number="editForm.manual_setpoint"
-                                   step="0.1" min="0" max="45" class="cf-input"
+                                   step="0.1" :min="MANUAL_SP_MIN_C" :max="MANUAL_SP_MAX_C"
+                                   class="cf-input"
                                    placeholder="null = theo ngày tuổi">
                         </div>
                         <div class="cf-form-group">
