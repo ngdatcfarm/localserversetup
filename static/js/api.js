@@ -1140,4 +1140,16 @@ const API = {
             URL.revokeObjectURL(a.href);
         },
     },
+
+    // Sổ Kế hoạch — dự án (now/next/later) + việc + ma trận rollout trại
+    plans: {
+        board(includeDone = false) { return API.get('/api/plans?include_done=' + includeDone); },
+        createProject(d) { return API.post('/api/plans/projects', d); },
+        updateProject(id, d) { return API.put(`/api/plans/projects/${id}`, d); },
+        deleteProject(id) { return API.del(`/api/plans/projects/${id}`); },
+        createTask(d) { return API.post('/api/plans/tasks', d); },
+        updateTask(id, d) { return API.put(`/api/plans/tasks/${id}`, d); },
+        deleteTask(id) { return API.del(`/api/plans/tasks/${id}`); },
+        setRollout(projectId, barnId, d) { return API.post(`/api/plans/projects/${projectId}/rollout/${barnId}`, d); },
+    },
 };

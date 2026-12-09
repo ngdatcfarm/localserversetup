@@ -70,6 +70,7 @@ from src.server.routes.dimmer import router as dimmer_router
 from src.server.routes.security import router as security_router
 from src.server.routes.relay_bind import router as relay_bind_router
 from src.server.routes.admin import router as admin_router
+from src.server.routes.plans import router as plans_router
 from src.security.security_service import security_service, set_main_event_loop
 from src.services.database.db import db
 from src.server.session_store import SessionStore
@@ -793,6 +794,7 @@ app.include_router(dimmer_router)
 app.include_router(security_router)
 app.include_router(relay_bind_router)
 app.include_router(admin_router)
+app.include_router(plans_router)
 
 
 @app.get("/", response_class=HTMLResponse)
