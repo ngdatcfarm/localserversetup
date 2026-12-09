@@ -491,6 +491,64 @@ async def run_snapshot(date: str = None) -> dict:
     return await service.create_all_snapshots(date)
 
 
+async def _refresh_recent_care(days: int = 7) -> int:
+    """Nightly: recompute CARE fields on existing snapshots of recent days.
+
+    The 0h30 capture is one-shot, so care rows entered later that evening
+    (or back-filled days later) never reach the snapshot — C20's feed read
+    7.525 kg vs the real 12.025 kg (2026-12-08). This refreshes ONLY
+    care_data + deaths_today, deliberately NOT the whole row:
+    _get_environment_state reads the LIVE devices/curtain state, so a full
+    rewrite would stamp today's environment onto past days.
+
+    Returns the number of snapshot rows updated.
+    """
+    from datetime import date as date_cls
+
+    if days <= 0:
+        return 0
+    today = datetime.now(VN_TZ).date()
+    since = today - timedelta(days=days)
+    service = get_snapshot_service()
+    rows = await db.fetch(
+        """SELECT cycle_id, snapshot_date FROM cycle_daily_snapshots
+           WHERE snapshot_date >= $1 AND snapshot_date < $2""",
+        since, today,
+    )
+    updated = 0
+    for r in rows:
+        d = r["snapshot_date"]
+        if isinstance(d, str):
+            d = date_cls.fromisoformat(d)
+        try:
+            care = await service._get_care_aggregates(r["cycle_id"], d.isoformat())
+            await db.execute(
+                """UPDATE cycle_daily_snapshots
+                      SET care_data = $3::jsonb,
+                          deaths_today = $4,
+                          updated_at = NOW()
+                    WHERE cycle_id = $1 AND snapshot_date = $2""",
+                r["cycle_id"], d, json.dumps(snapshot_care_payload(care)),
+                int(care.get("total_deaths", 0) or 0),
+            )
+            updated += 1
+        except Exception as e:
+            logger.warning(f"Care refresh failed cycle={r['cycle_id']} "
+                           f"date={d}: {e}")
+    return updated
+
+
+def snapshot_care_payload(care: dict) -> dict:
+    """Map _get_care_aggregates output to the care_data jsonb shape —
+    SAME keys as create_snapshot() writes (keep the two in sync)."""
+    return {
+        "feed_kg": care.get("total_feed_kg", 0),
+        "medication_count": care.get("total_medications", 0),
+        "water_liters": care.get("total_water", 0),
+        "sales_count": care.get("total_sales", 0),
+    }
+
+
 async def _backfill_snapshots(days_back: int) -> int:
     """One-shot backfill at scheduler startup.
 
@@ -626,6 +684,13 @@ async def start_snapshot_scheduler(
                 f"Daily snapshot for {snapshot_date}: "
                 f"{result.get('successful', 0)}/{result.get('total_cycles', 0)} cycles"
             )
+
+            # Re-care-check the recent window so rows entered AFTER the 0h30
+            # capture (evening shift notes, back-filled days) land in the
+            # snapshots — care fields only (env/count stay as captured).
+            refreshed = await _refresh_recent_care(days=7)
+            if refreshed:
+                logger.info(f"Nightly care refresh: {refreshed} snapshot row(s) updated")
 
         except asyncio.CancelledError:
             logger.info("Snapshot scheduler cancelled — exiting")

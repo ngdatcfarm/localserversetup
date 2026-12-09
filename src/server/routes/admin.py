@@ -1070,12 +1070,18 @@ def _snap_num(care_data, key):
     return float(v) if v is not None else None
 
 
-def build_cycle_analysis(cycle, snaps, wrows, totals, price_feed, today, since):
+def build_cycle_analysis(cycle, snaps, wrows, totals, price_feed, today, since,
+                         feed_day=None):
     """Pure — testable. Một đàn → chuỗi ngày + KPI cửa sổ + FCR toàn kỳ.
     snaps:  [{snapshot_date, day_age, current_count, deaths_today, care_data, sensor_data}]
     wrows:  [{weigh_date, avg_weight}] TOÀN BỘ lịch sử (window cho chart, full cho FCR)
     totals: {'feed_kg','deaths','sold','revenue'} toàn kỳ
-    price_feed: {'price_per_kg','price_source'} | {} (rỗng → chưa có giá)"""
+    price_feed: {'price_per_kg','price_source'} | {} (rỗng → chưa có giá)
+    feed_day: {date: kg} từ care_feeds theo ngày — NGUỒN SỰ THẬT. Snapshot
+        job chạy 0h30 và chỉ chụp feed_date = hôm đó MỘT lần; cám ghi bù sau
+        (chiều tối / nhiều ngày) vĩnh viễn không vào snapshot → feed_kg cửa
+        sổ previously undercounted (C20: 7.525 vs 12.025 — 08/12/2026).
+        Có feed_day → override mọi giá trị cám; None → fallback snapshot."""
     start = cycle["start_date"]
     end_ref = cycle.get("actual_end_date") or today
     w_start, w_end = max(since, start), min(today, end_ref)
@@ -1087,11 +1093,15 @@ def build_cycle_analysis(cycle, snaps, wrows, totals, price_feed, today, since):
     water_window = 0.0
     feed_days = 0
     temps = []
+    snap_dates = set()
     for s in snaps:
         d = s["snapshot_date"]
         if not (w_start <= d <= w_end):
             continue
-        fk = _snap_num(s["care_data"], "feed_kg") or 0.0
+        if feed_day is not None:
+            fk = float(feed_day.get(d, 0.0) or 0.0)   # care_feeds wins
+        else:
+            fk = _snap_num(s["care_data"], "feed_kg") or 0.0
         wl = _snap_num(s["care_data"], "water_liters")
         temp = None
         sd = s.get("sensor_data")
@@ -1107,6 +1117,25 @@ def build_cycle_analysis(cycle, snaps, wrows, totals, price_feed, today, since):
             feed_days += 1
         if temp is not None:
             temps.append(float(temp))
+        snap_dates.add(d)
+    # Birds count must come from snapshot rows — feed-only backfill rows
+    # below carry count=None (they exist only so window sums are truthful).
+    birds_now = series[-1]["count"] if series else None
+
+    if feed_day:
+        # care_feeds là nguồn sự thật: tổng cửa sổ tính thẳng từ nó, kể cả
+        # ngày chưa có snapshot row (ghi bù sau đêm chụp).
+        for d, kg in sorted(feed_day.items()):
+            if kg > 0 and w_start <= d <= w_end and d not in snap_dates:
+                series.append({"date": d.isoformat(),
+                               "day_age": (d - start).days if start else None,
+                               "feed_kg": kg, "water_l": None,
+                               "deaths": 0, "count": None, "temp": None})
+        series.sort(key=lambda r: r["date"])
+        feed_window = sum(kg for d, kg in feed_day.items() if w_start <= d <= w_end)
+        feed_days = sum(1 for d, kg in feed_day.items()
+                        if w_start <= d <= w_end and kg > 0)
+
     for w in wrows:
         d = w["weigh_date"]
         if d and w_start <= d <= w_end and w.get("avg_weight"):
@@ -1123,7 +1152,6 @@ def build_cycle_analysis(cycle, snaps, wrows, totals, price_feed, today, since):
     deaths = int(totals.get("deaths") or 0)
     sold = int(totals.get("sold") or 0)
     alive = max(initial - deaths - sold, 0)
-    birds_now = series[-1]["count"] if series else None
     if birds_now is None:
         birds_now = alive if cycle["status"] == "closed" else None
     avg_g = round(feed_window * 1000 / window_days / birds_now, 1) \
@@ -1246,6 +1274,12 @@ async def analysis(days: int = 60, include_closed: int = 1):
     feed_tot = await db.fetch(
         """SELECT cycle_id, SUM(quantity) AS kg FROM care_feeds
            WHERE cycle_id IS NOT NULL GROUP BY cycle_id""")
+    # cám THEO NGÀY từ nguồn sự thật — snapshot feed_kg stale vì job 0h30 chỉ
+    # chụp một lần, ghi bù sau không bao giờ vào snapshot (xem C20: 7.525/12.025)
+    feed_daily = await db.fetch(
+        """SELECT cycle_id, feed_date, SUM(quantity) AS kg FROM care_feeds
+           WHERE cycle_id IS NOT NULL AND feed_date >= $1 AND feed_date <= $2
+           GROUP BY cycle_id, feed_date""", since, today)
     death_tot = await db.fetch("SELECT cycle_id, SUM(count) AS n FROM care_deaths GROUP BY cycle_id")
     sale_tot = await db.fetch(
         """SELECT cycle_id, SUM(count) AS n, COALESCE(SUM(total_amount), 0) AS amt
@@ -1276,6 +1310,9 @@ async def analysis(days: int = 60, include_closed: int = 1):
     for w in weights:
         w_by.setdefault(w["cycle_id"], []).append(dict(w))
     feed_map = {r["cycle_id"]: float(r["kg"] or 0) for r in feed_tot}
+    feed_day_by: dict = {}
+    for r in feed_daily:
+        feed_day_by.setdefault(r["cycle_id"], {})[r["feed_date"]] = float(r["kg"] or 0)
     death_map = {r["cycle_id"]: int(r["n"] or 0) for r in death_tot}
     sale_map = {r["cycle_id"]: (int(r["n"] or 0), float(r["amt"] or 0)) for r in sale_tot}
     feed_lines_by: dict = {}
@@ -1297,7 +1334,8 @@ async def analysis(days: int = 60, include_closed: int = 1):
         totals = {"feed_kg": feed_map.get(cid, 0.0), "deaths": death_map.get(cid, 0),
                   "sold": sold, "revenue": rev}
         flock = build_cycle_analysis(c, snaps_by.get(cid, []), w_by.get(cid, []),
-                                     totals, {}, today, since)
+                                     totals, {}, today, since,
+                                     feed_day=feed_day_by.get(cid, {}))
         cc = cost_by_cycle.get(cid, {})
         flock["est_feed_cost"] = cc.get("feed_cost")
         flock["est_med_cost"] = cc.get("med_cost")

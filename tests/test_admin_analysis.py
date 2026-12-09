@@ -121,6 +121,46 @@ def test_no_revenue_flag_and_series_shape():
     assert a["temp_avg"] == 24.5
 
 
+# ── build_cycle_analysis: feed_day override (care_feeds = nguồn sự thật) ──
+
+def test_feed_day_overrides_stale_snapshots():
+    """C20 bug 2026-12-08: snapshot chụp 1 lần luc 0h30 → cám ghi bù sau
+    vĩnh viễn thiếu (7.525 vs 12.025). feed_day phải thắng toàn bộ."""
+    snaps = [_snap(TODAY - timedelta(days=i), feed=0) for i in range(10)]
+    feed_day = {TODAY - timedelta(days=i): 250.0 for i in range(10)}
+    a = build_cycle_analysis(_cycle(), snaps, [], {"feed_kg": 2500}, {},
+                             TODAY, SINCE, feed_day=feed_day)
+    assert a["feed_kg"] == 2500.0            # 10 × 250, không phải 0
+    assert a["feed_days"] == 10
+    assert all(r["feed_kg"] == 250.0 for r in a["series"])
+    assert a["avg_g_per_bird_day"] == round(2500 * 1000 / 60 / 2500, 1)
+
+
+def test_feed_day_includes_days_without_snapshot_row():
+    """Ngày có cám nhưng job chưa kịp chụp snapshot → vẫn vào tổng + series,
+    birds_now KHÔNG lấy từ row bổ sung (count=None)."""
+    snaps = [_snap(TODAY - timedelta(days=i), feed=0) for i in (0, 1)]
+    feed_day = {TODAY: 100.0, TODAY - timedelta(days=1): 100.0,
+                TODAY - timedelta(days=2): 100.0}
+    a = build_cycle_analysis(_cycle(), snaps, [], {"feed_kg": 300}, {},
+                             TODAY, SINCE, feed_day=feed_day)
+    assert a["feed_kg"] == 300.0
+    assert a["birds_now"] == 2500                     # từ snapshot cuối, không phải None
+    extra = [r for r in a["series"] if r["date"] == (TODAY - timedelta(days=2)).isoformat()]
+    assert extra and extra[0]["count"] is None and extra[0]["feed_kg"] == 100.0
+
+
+def test_feed_day_window_and_empty_dict_semantics():
+    """Ngoài cửa sổ → loại; feed_day={} (đàn chưa ghi cám) → 0 kể cả khi
+    snapshot còn giá trị cũ từ đàn trước."""
+    snaps = [_snap(TODAY - timedelta(days=2)), _snap(TODAY - timedelta(days=1))]
+    feed_day = {TODAY - timedelta(days=90): 5000.0}   # xa hơn SINCE
+    a = build_cycle_analysis(_cycle(), snaps, [], {"feed_kg": 5000}, {},
+                             TODAY, SINCE, feed_day=feed_day)
+    assert a["feed_kg"] == 0.0
+    assert a["series"][0]["feed_kg"] == 0.0           # snapshot 100 cũ bị override
+
+
 # ── build_ledger_cycle_costs ─────────────────────────────────────
 
 def test_unmapped_feed_uses_default_price():
