@@ -137,6 +137,20 @@ def test_migration_135_hw_steps():
     assert "information_schema.columns" in sql
 
 
+def test_migration_136_seed2():
+    sql = (REPO / "scripts" / "136_plans_seed2.sql").read_text(encoding="utf-8")
+    for key in ("ota_verify", "ev_sensor", "ops_debt"):
+        assert f"('{key}', N'" in sql
+    # 4 bug việc brooder_sop từ research 04/12
+    for t in ("keepalive Heater", "manual_setpoint", "kp=14.0", "PLUS TIME"):
+        assert t in sql
+    # idempotent: projects theo key, tasks theo title
+    assert "ON CONFLICT (key) DO NOTHING" in sql
+    assert "x.project_id = p.id AND x.title = t.title" in sql
+    # không được lọt ký tự CJK (bẫy cũ 134)
+    assert not any('一' <= c <= '鿿' for c in sql)
+
+
 def test_page_is_mindmap():
     js = (REPO / "static" / "js" / "pages" / "plans.js").read_text(encoding="utf-8")
     # mindmap SVG, không phải board list 3 cột
