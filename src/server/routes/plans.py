@@ -53,6 +53,8 @@ class TaskCreate(BaseModel):
     project_id: Optional[int] = None
     title: str = Field(min_length=1, max_length=300)
     due_date: Optional[date] = None
+    hw_work: bool = False
+    hw_step: Optional[Literal["mua_vl", "thi_cong", "flash", "lap", "nghiem_thu"]] = None
 
 
 class TaskUpdate(BaseModel):
@@ -60,6 +62,8 @@ class TaskUpdate(BaseModel):
     due_date: Optional[date] = None
     status: Optional[Literal["open", "done", "skipped"]] = None
     skip_reason: Optional[str] = None
+    hw_work: Optional[bool] = None
+    hw_step: Optional[Literal["mua_vl", "thi_cong", "flash", "lap", "nghiem_thu"]] = None
 
 
 class RolloutUpdate(BaseModel):
@@ -68,6 +72,22 @@ class RolloutUpdate(BaseModel):
 
 
 # ── Pure helpers (testable, no DB) ──────────────────
+
+HW_STEPS = ("mua_vl", "thi_cong", "flash", "lap", "nghiem_thu")
+
+
+def next_hw_step(current: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """Bước kế tiếp của việc phần cứng → (hw_step mới, status mới).
+
+    Chưa bắt đầu → mua_vl; qua hết nghiem_thu → done (mốc cuối giữ nguyên
+    để mindmap hiển thị chuỗi tròn)."""
+    if current is None:
+        return HW_STEPS[0], None
+    i = HW_STEPS.index(current)
+    if i == len(HW_STEPS) - 1:
+        return current, "done"
+    return HW_STEPS[i + 1], None
+
 
 def _as_date(v) -> Optional[date]:
     if isinstance(v, datetime):
@@ -222,9 +242,10 @@ async def create_task(body: TaskCreate):
         if not exists:
             raise HTTPException(404, "Dự án không tồn tại")
     row = await db.fetchrow(
-        """INSERT INTO plan_tasks (project_id, title, due_date)
-           VALUES ($1,$2,$3) RETURNING *""",
-        body.project_id, body.title, body.due_date)
+        """INSERT INTO plan_tasks (project_id, title, due_date, hw_work, hw_step)
+           VALUES ($1,$2,$3,$4,$5) RETURNING *""",
+        body.project_id, body.title, body.due_date,
+        body.hw_work, body.hw_step if body.hw_work else None)
     return {"ok": True, "task": dict(row)}
 
 
@@ -247,6 +268,24 @@ async def update_task(task_id: int, body: TaskUpdate):
     if not row:
         raise HTTPException(404, "Việc không tồn tại")
     return {"ok": True, "task": dict(row)}
+
+
+@router.post("/tasks/{task_id}/advance")
+async def advance_task(task_id: int):
+    """Đẩy việc phần cứng sang mốc dây chuyền kế tiếp (qua mốc cuối → done)."""
+    row = await db.fetchrow("SELECT * FROM plan_tasks WHERE id = $1", task_id)
+    if not row:
+        raise HTTPException(404, "Việc không tồn tại")
+    if not row["hw_work"] or row["status"] != "open":
+        raise HTTPException(400, "Chỉ đẩy mốc cho việc phần cứng đang mở")
+    step, status = next_hw_step(row["hw_step"])
+    updated = await db.fetchrow(
+        """UPDATE plan_tasks SET hw_step = $2, status = COALESCE($3, status),
+                   done_at = CASE WHEN $3 IS NOT NULL THEN NOW() ELSE done_at END,
+                   updated_at = NOW()
+             WHERE id = $1 RETURNING *""",
+        task_id, step, status)
+    return {"ok": True, "task": dict(updated)}
 
 
 @router.delete("/tasks/{task_id}")

@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 REPO = Path(__file__).resolve().parents[1]
 TODAY = date(2026, 12, 9)
 
-from src.server.routes.plans import compute_board_stats  # noqa: E402
+from src.server.routes.plans import compute_board_stats, next_hw_step  # noqa: E402
 
 
 def _proj(pid, lane="now", stage="pilot", waiting=None, rollout=False):
@@ -84,6 +84,24 @@ def test_orphan_tasks_count_in_summary_only():
     assert b["summary"]["overdue"] == 1 and b["projects"] == []
 
 
+# ── next_hw_step: dây chuyền 5 mốc việc phần cứng ─────────────
+
+def test_hw_step_chain():
+    assert next_hw_step(None) == ("mua_vl", None)
+    assert next_hw_step("mua_vl") == ("thi_cong", None)
+    assert next_hw_step("flash") == ("lap", None)
+    assert next_hw_step("lap") == ("nghiem_thu", None)
+    # mốc cuối → task done, giữ nguyên step để mindmap hiện chuỗi tròn
+    assert next_hw_step("nghiem_thu") == ("nghiem_thu", "done")
+
+
+def test_advance_endpoint_exists_gated():
+    src = (REPO / "src" / "server" / "routes" / "plans.py").read_text(encoding="utf-8")
+    assert '/tasks/{task_id}/advance' in src
+    # chỉ đẩy mốc cho việc phần cứng đang mở
+    assert 'not row["hw_work"] or row["status"] != "open"' in src
+
+
 # ── Anchors: migration + wiring ────────────────────────────────
 
 def test_migration_134_shape():
@@ -107,6 +125,27 @@ def test_router_requires_auth_and_no_open_paths():
     src = (REPO / "src" / "server" / "routes" / "plans.py").read_text(encoding="utf-8")
     assert "dependencies=[Depends(require_auth)]" in src
     # không được dùng require_admin — đây là trang vận hành hằng ngày
+
+
+def test_migration_135_hw_steps():
+    sql = (REPO / "scripts" / "135_plans_hw_steps.sql").read_text(encoding="utf-8")
+    assert "ADD COLUMN hw_work BOOLEAN" in sql
+    assert "ADD COLUMN hw_step VARCHAR(20)" in sql
+    for step in ("mua_vl", "thi_cong", "flash", "lap", "nghiem_thu"):
+        assert f"'{step}'" in sql
+    # idempotent: ALTER bọc trong DO ... IF NOT EXISTS columns
+    assert "information_schema.columns" in sql
+
+
+def test_page_is_mindmap():
+    js = (REPO / "static" / "js" / "pages" / "plans.js").read_text(encoding="utf-8")
+    # mindmap SVG, không phải board list 3 cột
+    assert "<svg" in js and "plan-node" in js
+    assert "translate(' + view.tx" in js          # pan/zoom group
+    assert "@wheel=" in js and "pointerdown" in js  # zoom con lăn + kéo nền
+    assert "advanceTask" in js and "HW_STEPS" in js
+    # thuật toán layout cây tự tính trong computed tree
+    assert "ROWH" in js and "COLX" in js
 
 
 def test_frontend_wiring():

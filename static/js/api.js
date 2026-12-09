@@ -1150,6 +1150,7 @@ const API = {
         createTask(d) { return API.post('/api/plans/tasks', d); },
         updateTask(id, d) { return API.put(`/api/plans/tasks/${id}`, d); },
         deleteTask(id) { return API.del(`/api/plans/tasks/${id}`); },
+        advanceTask(id) { return API.post(`/api/plans/tasks/${id}/advance`); },
         setRollout(projectId, barnId, d) { return API.post(`/api/plans/projects/${projectId}/rollout/${barnId}`, d); },
     },
 };

@@ -1,13 +1,24 @@
 /**
- * Trang Kế hoạch — sổ dự án Now/Next/Later + việc + ma trận rollout trại.
+ * Trang Kế hoạch — SƠ ĐỒ MINDMAP (SVG thuần, không thư viện ngoài).
  *
- * Thiết kế chốt 2026-12-09: bảng 3 cột (lane) trả lời "làm gì trước", mỗi card
- * hiện BƯỚC KẾ TIẾP + blocker; bấm card → modal chi tiết (sửa, việc, rollout).
- * Chuyển lane bằng nút ◀ ▶ (không kéo thả — mobile-first). Theo docs/ui_style_guide.md.
+ * Cấu trúc cây: Gốc → lane (Bây giờ/Kế tiếp/Sau này) → dự án → việc.
+ * - Màu node = tiến trình: xanh (xong) · vàng (đang làm) · đỏ (chờ blocker) · xám (chưa).
+ * - Việc phần cứng (hw_work) hiện chuỗi 5 mốc ●●◐○○: Mua VL→Thi công→Flash→Lắp→Nghiệm.
+ * - Bấm dự án/việc → modal chi tiết (sửa, đẩy mốc, rollout). Bấm ▾ để thu gọn nhánh.
+ * - Pan: kéo nền · Zoom: con lăn hoặc nút +/− · Fit: nút ⟲.
+ *
+ * Thiết kế chốt 2026-12-09 với operator (thay board list). Theo docs/ui_style_guide.md.
  */
-const { ref, reactive, computed, onMounted } = Vue;
+const { ref, reactive, computed, onMounted, onBeforeUnmount } = Vue;
 
-const LANES = ['now', 'next', 'later'];
+const HW_STEPS = ['mua_vl', 'thi_cong', 'flash', 'lap', 'nghiem_thu'];
+const HW_LABELS = { mua_vl: 'Mua VL', thi_cong: 'Thi công', flash: 'Flash', lap: 'Lắp', nghiem_thu: 'Nghiệm' };
+const LANE_TITLES = { now: '🔥 Bây giờ', next: '📍 Kế tiếp', later: '🌙 Sau này' };
+const CAT_ICON = { hardware: '🔧', software: '💻', husbandry: '📋', finance: '💰', other: '📦' };
+
+const COLX = [16, 150, 320, 560];
+const NODEW = [110, 120, 210, 250];
+const ROWH = 46;
 
 export default {
     setup() {
@@ -19,25 +30,14 @@ export default {
         const rollout = ref([]);
         const summary = reactive({ overdue: 0, due_today: 0, waiting: 0, active: 0 });
         const includeDone = ref(false);
+        const collapsed = ref([]);          // node id đã thu gọn
 
-        const STAGES = {
-            idea:      { label: 'Ý tưởng',    badge: 'badge-gray' },
-            design:    { label: 'Thiết kế',   badge: 'badge-blue' },
-            prototype: { label: 'Nguyên mẫu', badge: 'badge-purple' },
-            pilot:     { label: 'Pilot',      badge: 'badge-yellow' },
-            rollout:   { label: 'Triển khai', badge: 'badge-green' },
-            paused:    { label: 'Tạm dừng',   badge: 'badge-gray' },
-            done:      { label: 'Xong',       badge: 'badge-green' },
-        };
-        const CATS = {
-            hardware:  'Thiết bị/Cứng',
-            software:  'Phần mềm/TĐH',
-            husbandry: 'Quy trình',
-            finance:   'Tài chính/Kho',
-            other:     'Khác',
-        };
-        const stageOf = s => STAGES[s] || STAGES.idea;
-        const catLabel = c => CATS[c] || c;
+        const stageOf = s => ({ idea: 'Ý tưởng', design: 'Thiết kế', prototype: 'Nguyên mẫu',
+                                pilot: 'Pilot', rollout: 'Triển khai', paused: 'Tạm dừng',
+                                done: 'Xong' }[s] || s);
+        const catLabel = c => ({ hardware: 'Thiết bị/Cứng', software: 'Phần mềm/TĐH',
+                                 husbandry: 'Quy trình', finance: 'Tài chính/Kho',
+                                 other: 'Khác' }[c] || c);
 
         function todayLocal() {
             const d = new Date();
@@ -46,16 +46,7 @@ export default {
         }
         const fmtDue = iso => iso ? iso.slice(8, 10) + '/' + iso.slice(5, 7) : '';
         const isOverdue = iso => iso && iso < todayLocal();
-
-        const byLane = computed(() => {
-            const g = { now: [], next: [], later: [], done: [] };
-            for (const p of projects.value) {
-                if (p.stage === 'done') g.done.push(p); else g[p.lane].push(p);
-            }
-            return g;
-        });
-        const tasksOf = pid => tasks.value.filter(t => t.project_id === pid);
-        const rolloutOf = pid => rollout.value.filter(r => r.project_id === pid);
+        const clip = (s, n) => { s = s || ''; return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 
         async function load() {
             refreshing.value = !!projects.value.length;
@@ -71,20 +62,120 @@ export default {
             refreshing.value = false;
         }
 
-        // ── Lane ──
-        async function moveLane(p, dir) {
-            const i = LANES.indexOf(p.lane) + dir;
-            if (i < 0 || i >= LANES.length) return;
-            try { await API.plans.updateProject(p.id, { lane: LANES[i] }); await load(); }
-            catch (e) { showToast(e.message, 'error'); }
+        // ── Trạng thái suy diễn cho tô màu ──
+        function projState(p) {
+            if (p.stage === 'done') return 'done';
+            const ts = tasks.value.filter(t => t.project_id === p.id && t.status !== 'skipped');
+            if (p.waiting_on) return 'waiting';
+            if (ts.length && ts.every(t => t.status === 'done')) return 'done';
+            if (ts.some(t => t.hw_step || t.status === 'done')) return 'doing';
+            return p.lane === 'now' ? 'doing' : 'idle';
+        }
+        const STATE_FILL = { done: '#dcfce7', doing: '#fef3c7', waiting: '#fee2e2', idle: '#f3f4f6' };
+        const STATE_LINE = { done: '#16a34a', doing: '#d97706', waiting: '#dc2626', idle: '#9ca3af' };
+        function taskState(t) {
+            if (t.status === 'done') return 'done';
+            if (t.status === 'skipped') return 'idle';
+            if (t.hw_step) return 'doing';
+            return t.due_date && isOverdue(t.due_date) ? 'waiting' : 'idle';
         }
 
-        // ── Modal chi tiết dự án ──
+        // ── Dựng cây + layout ──
+        const tree = computed(() => {
+            const lanes = ['now', 'next', 'later'].map(l => ({
+                id: 'lane-' + l, kind: 'lane', lane: l,
+                title: LANE_TITLES[l],
+                children: projects.value
+                    .filter(p => p.lane === l && p.stage !== 'done')
+                    .map(p => ({
+                        id: 'p-' + p.id, kind: 'project', project: p,
+                        title: (CAT_ICON[p.category] || '📦') + ' ' + p.title,
+                        children: tasks.value
+                            .filter(t => t.project_id === p.id && t.status !== 'skipped')
+                            .map(t => ({
+                                id: 't-' + t.id, kind: 'task', task: t, project: p,
+                                title: t.title,
+                            })),
+                    })),
+            }));
+            const root = { id: 'root', kind: 'root', title: '🌐 Trang trại', children: lanes };
+            const nodes = [], links = [];
+            let row = 0;
+            (function walk(n, depth) {
+                n.x = COLX[Math.min(depth, 3)]; n.w = NODEW[Math.min(depth, 3)]; n.depth = depth;
+                const kids = collapsed.value.includes(n.id) ? [] : (n.children || []);
+                if (!kids.length) { n.y = row * ROWH + 30; row += 1; }
+                else { kids.forEach(k => { k.parent = n; links.push({ from: n, to: k }); walk(k, depth + 1); });
+                       n.y = (kids[0].y + kids[kids.length - 1].y) / 2; }
+                n.count = (n.children || []).length;
+                n.collapsedHere = collapsed.value.includes(n.id);
+                nodes.push(n);
+            })(root, 0);
+            if (includeDone.value) {
+                const done = projects.value.filter(p => p.stage === 'done');
+                if (done.length) {
+                    const dn = { id: 'lane-done', kind: 'lane', title: '✅ Đã xong', parent: root,
+                                 x: COLX[1], w: NODEW[1], depth: 1,
+                                 y: row * ROWH + 30, count: done.length, children: [] };
+                    root.children.push(dn); links.push({ from: root, to: dn }); nodes.push(dn);
+                }
+            }
+            return { nodes, links, height: row * ROWH + 70 };
+        });
+
+        function toggleCollapse(id) {
+            const i = collapsed.value.indexOf(id);
+            if (i >= 0) collapsed.value.splice(i, 1); else collapsed.value.push(id);
+        }
+
+        // ── Pan / zoom ──
+        const view = reactive({ k: 1, tx: 20, ty: 20 });
+        const svgEl = ref(null);
+        let dragging = null;
+
+        function onWheel(e) {
+            e.preventDefault();
+            const k2 = Math.min(2.2, Math.max(0.35, view.k * Math.exp(-e.deltaY * 0.0012)));
+            const r = svgEl.value.getBoundingClientRect();
+            const mx = e.clientX - r.left, my = e.clientY - r.top;
+            view.tx = mx - (mx - view.tx) * (k2 / view.k);
+            view.ty = my - (my - view.ty) * (k2 / view.k);
+            view.k = k2;
+        }
+        function onDown(e) {
+            if (e.target.closest('g.plan-node')) return;    // node click ≠ pan
+            dragging = { x: e.clientX, y: e.clientY, tx: view.tx, ty: view.ty };
+        }
+        function onMove(e) {
+            if (!dragging) return;
+            view.tx = dragging.tx + (e.clientX - dragging.x);
+            view.ty = dragging.ty + (e.clientY - dragging.y);
+        }
+        function onUp() { dragging = null; }
+        function zoom(f) { view.k = Math.min(2.2, Math.max(0.35, view.k * f)); }
+        function fit() {
+            const el = svgEl.value; if (!el) return;
+            const w = el.clientWidth || 1000;
+            const contentW = COLX[3] + NODEW[3] + 40;
+            view.k = Math.min(1.1, w / contentW);
+            view.tx = 10; view.ty = 10;
+        }
+
+        // ── Node click ──
+        function nodeClick(n) {
+            if (n.kind === 'root' || n.kind === 'lane') { toggleCollapse(n.id); return; }
+            if (n.kind === 'task') { openDetail(n.project); return; }
+            openDetail(n.project);
+        }
+
+        // ── Modal dự án (giữ nguyên mô hình 134) ──
         const showDetail = ref(false);
-        const detail = ref(null);          // project đang xem
+        const detail = ref(null);
         const pForm = reactive({ title: '', category: 'other', stage: 'idea', lane: 'later',
                                  next_action: '', waiting_on: '', notes: '', track_rollout: false });
         const saving = ref(false);
+        const taskForm = reactive({ title: '', due: '', hw: false });
+        const addingTask = ref(false);
 
         function openDetail(p) {
             detail.value = p;
@@ -93,10 +184,9 @@ export default {
                 next_action: p.next_action || '', waiting_on: p.waiting_on || '',
                 notes: p.notes || '', track_rollout: !!p.track_rollout,
             });
-            taskForm.title = ''; taskForm.due = '';
+            taskForm.title = ''; taskForm.due = ''; taskForm.hw = false;
             showDetail.value = true;
         }
-
         async function saveDetail() {
             saving.value = true;
             try {
@@ -108,18 +198,15 @@ export default {
             saving.value = false;
         }
 
-        // ── Việc trong modal ──
-        const taskForm = reactive({ title: '', due: '' });
-        const addingTask = ref(false);
-
         async function addTask() {
             if (!taskForm.title.trim()) return;
             addingTask.value = true;
             try {
                 await API.plans.createTask({
                     project_id: detail.value.id, title: taskForm.title.trim(),
-                    due_date: taskForm.due || null });
-                taskForm.title = ''; taskForm.due = '';
+                    due_date: taskForm.due || null, hw_work: taskForm.hw,
+                    hw_step: taskForm.hw ? null : undefined });
+                taskForm.title = ''; taskForm.due = ''; taskForm.hw = false;
                 await load();
             } catch (e) { showToast(e.message, 'error'); }
             addingTask.value = false;
@@ -130,19 +217,19 @@ export default {
                 await load();
             } catch (e) { showToast(e.message, 'error'); }
         }
-        async function skipTask(t) {
-            try { await API.plans.updateTask(t.id, { status: 'skipped' }); await load(); }
+        async function advanceTask(t) {
+            try { await API.plans.advanceTask(t.id); await load(); showToast('Đã đẩy mốc', 'success'); }
             catch (e) { showToast(e.message, 'error'); }
         }
         async function delTask(t) {
             try { await API.plans.deleteTask(t.id); await load(); }
             catch (e) { showToast(e.message, 'error'); }
         }
+        const hwIndex = s => s ? HW_STEPS.indexOf(s) : -1;
 
-        // ── Rollout ──
         async function toggleRollout(barnId) {
-            const row = rolloutOf(detail.value.id).find(r => r.barn_id === barnId);
-            const applied = !(row && row.applied);
+            const rows = rollout.value.filter(r => r.project_id === detail.value.id && r.barn_id === barnId);
+            const applied = !(rows.length && rows[0].applied);
             try {
                 await API.plans.setRollout(detail.value.id, barnId, { applied });
                 await load();
@@ -154,7 +241,7 @@ export default {
             return !!(row && row.applied);
         };
 
-        // ── Dự án mới / xóa ──
+        // ── Dự án mới / xóa / xong ──
         const showNew = ref(false);
         const nForm = reactive({ title: '', category: 'hardware', lane: 'now',
                                  next_action: '', track_rollout: false });
@@ -172,18 +259,16 @@ export default {
             } catch (e) { showToast(e.message, 'error'); }
             saving.value = false;
         }
-        const confirmDel = ref(null);   // project chờ xác nhận xóa
+        const confirmDel = ref(null);
         function askDelete(p) { confirmDel.value = p; }
         async function doDelete() {
             try {
                 await API.plans.deleteProject(confirmDel.value.id);
-                confirmDel.value = null;
-                showDetail.value = false;
+                confirmDel.value = null; showDetail.value = false;
                 showToast('Đã xóa dự án', 'success');
                 await load();
             } catch (e) { showToast(e.message, 'error'); }
         }
-
         async function setDone(p) {
             try {
                 await API.plans.updateProject(p.id, { stage: 'done' });
@@ -193,16 +278,26 @@ export default {
             } catch (e) { showToast(e.message, 'error'); }
         }
 
-        onMounted(load);
+        function onDocUp() { onUp(); }
+        onMounted(() => {
+            load().then(() => Vue.nextTick(fit));
+            window.addEventListener('pointerup', onDocUp);
+        });
+        onBeforeUnmount(() => window.removeEventListener('pointerup', onDocUp));
+
+        const tasksOf = pid => tasks.value.filter(t => t.project_id === pid);
 
         return {
-            loading, refreshing, projects, summary, byLane, includeDone,
-            stageOf, catLabel, fmtDue, isOverdue, tasksOf, rolloutOf, isApplied,
-            load, moveLane, openDetail, showDetail, detail, pForm, saving,
-            saveDetail, taskForm, addTask, addingTask, toggleTask, skipTask, delTask,
-            toggleRollout, barns, showNew, nForm, createProject,
-            confirmDel, askDelete, doDelete, setDone,
-            LANES,
+            loading, refreshing, summary, includeDone, tree, view, svgEl,
+            collapsed, toggleCollapse, nodeClick, onWheel, onDown, onMove, onUp,
+            zoom, fit, projState, taskState, STATE_FILL, STATE_LINE,
+            stageOf, catLabel, catIcon: c => CAT_ICON[c] || '📦',
+            fmtDue, isOverdue, clip, hwIndex, HW_STEPS, HW_LABELS,
+            tasksOf, load,
+            showDetail, detail, pForm, saving, openDetail, saveDetail,
+            taskForm, addTask, addingTask, toggleTask, advanceTask, delTask,
+            toggleRollout, isApplied, barns, rollout,
+            showNew, nForm, createProject, confirmDel, askDelete, doDelete, setDone,
         };
     },
 
@@ -213,98 +308,92 @@ export default {
             <div class="cf-header-icon" style="background:#0891b2">🗓️</div>
             <div>
                 <h1 class="cf-h1">Kế hoạch</h1>
-                <p class="cf-subtitle">Dự án &amp; việc của trang trại — biết ngay nên làm gì trước</p>
+                <p class="cf-subtitle">Sơ đồ công việc trang trại — bấm vào node để xem &amp; cập nhật</p>
             </div>
         </div>
-        <div class="cf-header-right">
-            <button class="btn btn-ghost btn-sm" :disabled="refreshing" @click="load"
-                    title="Làm mới">{{ refreshing ? '⏳' : '🔄' }}</button>
+        <div class="cf-header-right flex items-center gap-1">
+            <button class="btn btn-ghost btn-sm" @click="zoom(0.8)" title="Thu nhỏ">−</button>
+            <button class="btn btn-ghost btn-sm" @click="fit" title="Vừa khung">{{ refreshing ? '⏳' : '⟲' }}</button>
+            <button class="btn btn-ghost btn-sm" @click="zoom(1.25)" title="Phóng to">+</button>
             <button class="btn btn-primary btn-sm" @click="showNew = true">+ Dự án</button>
         </div>
     </div>
 
-    <!-- Tổng hợp -->
-    <div v-if="!loading" class="flex flex-wrap gap-2 mb-4">
-        <span class="badge" :class="summary.overdue ? 'badge-red' : 'badge-gray'">
-            ⚠ {{ summary.overdue }} việc quá hạn</span>
-        <span class="badge" :class="summary.due_today ? 'badge-yellow' : 'badge-gray'">
-            📌 {{ summary.due_today }} hôm nay</span>
-        <span class="badge" :class="summary.waiting ? 'badge-purple' : 'badge-gray'">
-            ⏳ {{ summary.waiting }} đang chờ quyết</span>
-        <label class="form-checkbox text-sm text-gray-500 ml-auto">
-            <input type="checkbox" v-model="includeDone" @change="load"> Hiện dự án đã xong
+    <!-- Tổng hợp + chú giải -->
+    <div v-if="!loading" class="flex flex-wrap gap-2 mb-2 text-xs items-center">
+        <span class="badge" :class="summary.overdue ? 'badge-red' : 'badge-gray'">⚠ {{ summary.overdue }} quá hạn</span>
+        <span class="badge" :class="summary.waiting ? 'badge-purple' : 'badge-gray'">⏳ {{ summary.waiting }} chờ quyết</span>
+        <span class="badge badge-gray">{{ summary.active }} dự án đang mở</span>
+        <label class="form-checkbox ml-auto">
+            <input type="checkbox" v-model="includeDone" @change="load"> Hiện đã xong
         </label>
     </div>
-
-    <!-- Skeleton first load -->
-    <div v-if="loading" class="grid grid-cols-1 md:grid-cols-3 gap-3">
-        <div v-for="i in 3" :key="i" class="card animate-pulse">
-            <div class="h-4 bg-gray-200 rounded w-1/3 mb-3"></div>
-            <div class="h-16 bg-gray-200 rounded mb-2"></div>
-            <div class="h-16 bg-gray-200 rounded"></div>
-        </div>
+    <div v-if="!loading" class="flex flex-wrap gap-3 mb-2 text-xs text-gray-500">
+        <span><span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#dcfce7;border:1px solid #16a34a"></span> xong</span>
+        <span><span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#fef3c7;border:1px solid #d97706"></span> đang làm</span>
+        <span><span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#fee2e2;border:1px solid #dc2626"></span> chờ / quá hạn</span>
+        <span><span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:#f3f4f6;border:1px solid #9ca3af"></span> chưa bắt đầu</span>
+        <span class="hidden sm:inline">Việc 🔧: ● mốc đã qua ◐ đang làm ○ chưa — dây chuyền Mua VL→Thi công→Flash→Lắp→Nghiệm</span>
     </div>
 
-    <!-- Board 3 cột -->
-    <div v-else class="grid grid-cols-1 md:grid-cols-3 gap-3">
-        <div v-for="lane in LANES" :key="lane">
-            <h3 class="text-sm font-semibold uppercase tracking-wide mb-2"
-                :class="lane === 'now' ? 'text-red-600' : lane === 'next' ? 'text-yellow-600' : 'text-gray-400'">
-                {{ lane === 'now' ? '🔥 Bây giờ' : lane === 'next' ? '📍 Kế tiếp' : '🌙 Sau này' }}
-                <span class="text-gray-400 font-normal">({{ byLane[lane].length }})</span>
-            </h3>
-            <div class="flex flex-col gap-2">
-                <div v-if="!byLane[lane].length" class="text-xs text-gray-400 italic p-2">— trống —</div>
-                <div v-for="p in byLane[lane]" :key="p.id"
-                     class="card p-3 cursor-pointer hover:shadow-md transition-shadow"
-                     @click="openDetail(p)">
-                    <div class="flex items-start justify-between gap-2">
-                        <span class="font-semibold text-sm">{{ p.title }}</span>
-                        <span class="badge text-xs" :class="stageOf(p.stage).badge">{{ stageOf(p.stage).label }}</span>
-                    </div>
-                    <div class="text-xs text-gray-500 mt-0.5">{{ catLabel(p.category) }}</div>
-                    <div v-if="p.next_action" class="text-xs mt-2 bg-blue-50 text-blue-700 rounded p-1.5">
-                        → {{ p.next_action }}</div>
-                    <div v-if="p.waiting_on" class="text-xs mt-1 bg-yellow-50 text-yellow-700 rounded p-1.5">
-                        ⏳ chờ: {{ p.waiting_on }}</div>
-                    <div class="flex flex-wrap items-center gap-1.5 mt-2 text-xs">
-                        <span v-if="p.open_tasks" class="badge"
-                              :class="p.overdue_tasks ? 'badge-red' : 'badge-gray'">
-                            {{ p.overdue_tasks ? '⚠ ' : '' }}{{ p.open_tasks }} việc</span>
-                        <span v-if="p.track_rollout" class="badge badge-blue">
-                            🏠 {{ p.rollout_applied }}/{{ p.rollout_total }} trại</span>
-                        <span class="ml-auto flex gap-1">
-                            <button class="btn btn-ghost btn-xs" :disabled="lane === 'now'"
-                                    title="Chuyển sang cột trái"
-                                    @click.stop="moveLane(p, -1)">◀</button>
-                            <button class="btn btn-ghost btn-xs" :disabled="lane === 'later'"
-                                    title="Chuyển sang cột phải"
-                                    @click.stop="moveLane(p, 1)">▶</button>
-                        </span>
-                    </div>
-                </div>
-            </div>
-        </div>
+    <div v-if="loading" class="card animate-pulse" style="height:300px"></div>
 
-        <!-- Đã xong -->
-        <div v-if="includeDone && byLane.done.length" class="md:col-span-3">
-            <h3 class="text-sm font-semibold uppercase tracking-wide mb-2 text-green-600">
-                ✅ Đã xong ({{ byLane.done.length }})</h3>
-            <div class="flex flex-wrap gap-2">
-                <div v-for="p in byLane.done" :key="p.id"
-                     class="card p-2 text-xs text-gray-400 cursor-pointer" @click="openDetail(p)">
-                    {{ p.title }}</div>
-            </div>
-        </div>
+    <!-- MINDMAP -->
+    <div v-else class="card" style="padding:0;overflow:hidden">
+        <svg ref="svgEl" :height="Math.max(420, tree.height * view.k)" width="100%"
+             style="display:block;touch-action:none;cursor:grab"
+             @wheel="onWheel" @pointerdown="onDown" @pointermove="onMove" @pointerup="onUp">
+            <g :transform="'translate(' + view.tx + ',' + view.ty + ') scale(' + view.k + ')'">
+                <!-- cạnh -->
+                <path v-for="(l, i) in tree.links" :key="'e'+i"
+                      :d="'M' + (l.from.x + l.from.w) + ',' + l.from.y +
+                          ' C' + (l.from.x + l.from.w + 30) + ',' + l.from.y +
+                          ' ' + (l.to.x - 30) + ',' + l.to.y +
+                          ' ' + l.to.x + ',' + l.to.y"
+                      fill="none"
+                      :stroke="l.to.kind === 'task' ? STATE_LINE[taskState(l.to.task)]
+                              : (l.to.kind === 'project' ? STATE_LINE[projState(l.to.project)] : '#cbd5e1')"
+                      :stroke-width="l.to.kind === 'project' ? 2 : 1.4"
+                      :stroke-dasharray="l.to.collapsedHere || (l.to.kind === 'project' && l.to.project.waiting_on) ? '4 3' : ''"
+                      :opacity="l.to.kind === 'task' && l.to.task.status === 'done' ? 0.4 : 0.8" />
+                <!-- node -->
+                <g v-for="n in tree.nodes" :key="n.id" class="plan-node"
+                   :transform="'translate(' + n.x + ',' + (n.y - 16) + ')'"
+                   style="cursor:pointer" @click.stop="nodeClick(n)">
+                    <rect :width="n.w" height="32" rx="8"
+                          :fill="n.kind === 'root' ? '#ccfbf1' : n.kind === 'lane' ? '#ffffff'
+                                  : n.kind === 'project' ? STATE_FILL[projState(n.project)]
+                                  : STATE_FILL[taskState(n.task)]"
+                          :stroke="n.kind === 'root' ? '#0891b2' : n.kind === 'lane' ? '#94a3b8'
+                                  : n.kind === 'project' ? STATE_LINE[projState(n.project)]
+                                  : STATE_LINE[taskState(n.task)]"
+                          stroke-width="1.3"/>
+                    <text x="9" y="20" font-size="12.5"
+                          :font-weight="n.kind === 'root' || n.kind === 'lane' ? 700 : 500"
+                          :fill="n.kind === 'task' && n.task.status === 'done' ? '#9ca3af' : '#111827'">
+                        <tspan v-if="n.kind === 'task'" :fill="n.task.hw_work ? '#d97706' : '#9ca3af'">{{ n.task.hw_work ? '🔧' : (n.task.status === 'done' ? '✔' : '○') }}</tspan><tspan>{{ n.collapsedHere ? '▸ ' : '' }}{{ n.kind === 'lane' ? n.title + ' (' + n.count + ')' : n.kind === 'root' ? n.title : clip(n.title, n.kind === 'task' ? 26 : 24) }}</tspan><tspan v-if="n.kind === 'project'" fill="#6b7280" font-size="10.5">  {{ n.project.rollout_applied ? n.project.rollout_applied + '/' + n.project.rollout_total + '🏠 ' : '' }}{{ n.project.open_tasks || n.count ? n.project.done_tasks + '/' + (n.project.done_tasks + n.project.open_tasks) + '✔' : '' }}</tspan><tspan v-else-if="n.kind === 'task' && n.task.due_date" :fill="taskState(n.task) === 'waiting' ? '#dc2626' : '#9ca3af'" font-size="10.5">  {{ fmtDue(n.task.due_date) }}</tspan>
+                    </text>
+                    <!-- chuỗi mốc HW dưới node việc -->
+                    <g v-if="n.kind === 'task' && n.task.hw_work" :transform="'translate(9,30)'">
+                        <circle v-for="(s, si) in HW_STEPS" :key="s"
+                                :cx="si * 14" cy="4" r="3.6"
+                                :fill="si < hwIndex(n.task.hw_step) ? '#16a34a'
+                                      : si === hwIndex(n.task.hw_step) ? '#d97706' : '#e5e7eb'"
+                                :stroke="si === hwIndex(n.task.hw_step) ? '#92400e' : 'none'"
+                                :stroke-width="1.5"/>
+                    </g>
+                </g>
+            </g>
+        </svg>
     </div>
 
-    <!-- Modal chi tiết dự án -->
+    <!-- ===== Modal chi tiết dự án ===== -->
     <teleport to="body">
         <div v-if="showDetail && detail" class="cf-modal-overlay" @click.self="showDetail = false">
-            <div class="cf-modal-box" style="max-width: 36rem;">
+            <div class="cf-modal-box" style="max-width: 38rem;">
                 <div class="cf-modal-header">
                     <div class="cf-modal-header-left">
-                        <div class="cf-modal-header-icon">🗓️</div>
+                        <div class="cf-modal-header-icon">{{ catIcon(pForm.category) }}</div>
                         <h3 class="cf-modal-title">{{ detail.title }}</h3>
                     </div>
                     <button @click="showDetail = false" class="cf-modal-close-btn">✕</button>
@@ -338,11 +427,11 @@ export default {
                             </select>
                         </div>
                         <div class="form-group">
-                            <label class="form-label">Cột</label>
+                            <label class="form-label">Nhánh cây</label>
                             <select v-model="pForm.lane" class="form-input">
-                                <option value="now">Bây giờ</option>
-                                <option value="next">Kế tiếp</option>
-                                <option value="later">Sau này</option>
+                                <option value="now">🔥 Bây giờ</option>
+                                <option value="next">📍 Kế tiếp</option>
+                                <option value="later">🌙 Sau này</option>
                             </select>
                         </div>
                     </div>
@@ -361,29 +450,43 @@ export default {
                         Theo dõi áp dụng từng trại (ma trận rollout)
                     </label>
 
-                    <!-- Việc -->
+                    <!-- Việc + dây chuyền HW -->
                     <div class="mt-4">
                         <div class="text-sm font-semibold mb-2">Việc ({{ tasksOf(detail.id).length }})</div>
                         <div v-for="t in tasksOf(detail.id)" :key="t.id"
-                             class="flex items-center gap-2 py-1.5 border-b border-gray-100 text-sm">
-                            <input type="checkbox" class="form-checkbox" :checked="t.status === 'done'"
-                                   @change="toggleTask(t)">
-                            <span :class="t.status !== 'open' ? 'line-through text-gray-400' : ''">
-                                {{ t.title }}
-                                <span v-if="t.status === 'skipped'" class="text-xs text-gray-400">(bỏ)</span>
-                            </span>
-                            <span v-if="t.due_date" class="badge text-xs ml-auto"
-                                  :class="t.status === 'open' && isOverdue(t.due_date) ? 'badge-red' : 'badge-gray'">
-                                {{ fmtDue(t.due_date) }}</span>
-                            <button v-if="t.status === 'open'" class="btn btn-ghost btn-xs" title="Bỏ việc này"
-                                    @click="skipTask(t)">⏭</button>
-                            <button class="btn btn-ghost btn-xs text-red-500" title="Xóa việc"
-                                    @click="delTask(t)">✕</button>
+                             class="border rounded-lg p-2 mb-2"
+                             :class="t.status !== 'open' ? 'opacity-60' : ''">
+                            <div class="flex items-center gap-2 text-sm">
+                                <input type="checkbox" class="form-checkbox" :checked="t.status === 'done'"
+                                       @change="toggleTask(t)">
+                                <span :class="t.status !== 'open' ? 'line-through text-gray-400' : 'font-medium'">
+                                    {{ t.title }}</span>
+                                <span v-if="t.due_date && t.status === 'open'"
+                                      class="badge text-xs"
+                                      :class="isOverdue(t.due_date) ? 'badge-red' : 'badge-gray'">
+                                    {{ fmtDue(t.due_date) }}</span>
+                                <button class="btn btn-ghost btn-xs ml-auto text-red-500"
+                                        title="Xóa việc" @click="delTask(t)">✕</button>
+                            </div>
+                            <!-- dây chuyền mốc -->
+                            <div v-if="t.hw_work" class="flex items-center gap-1 mt-1.5 flex-wrap">
+                                <span v-for="(s, si) in HW_STEPS" :key="s" class="text-xs px-1.5 py-0.5 rounded"
+                                      :class="si < hwIndex(t.hw_step) ? 'bg-green-100 text-green-700'
+                                              : si === hwIndex(t.hw_step) ? 'bg-yellow-100 text-yellow-700 font-semibold'
+                                              : 'bg-gray-100 text-gray-400'">
+                                    {{ HW_LABELS[s] }}</span>
+                                <button v-if="t.status === 'open'" class="btn btn-secondary btn-xs ml-auto"
+                                        @click="advanceTask(t)">
+                                    {{ hwIndex(t.hw_step) === 4 ? '✔ Nghiệm thu xong' : 'Xong bước này →' }}</button>
+                            </div>
                         </div>
-                        <div class="flex gap-2 mt-2">
+                        <div class="flex gap-2 mt-2 flex-wrap">
                             <input v-model="taskForm.title" type="text" class="form-input flex-1"
-                                   placeholder="+ Việc mới..." @keyup.enter="addTask">
+                                   placeholder="+ Việc mới..." @keyup.enter="addTask" style="min-width:10rem">
                             <input v-model="taskForm.due" type="date" class="form-input" style="width:9.5rem">
+                            <label class="form-checkbox text-sm flex items-center gap-1">
+                                <input type="checkbox" v-model="taskForm.hw"> 🔧 tự thi công
+                            </label>
                             <button class="btn btn-secondary btn-sm" :disabled="addingTask"
                                     @click="addTask">{{ addingTask ? '...' : 'Thêm' }}</button>
                         </div>
@@ -421,7 +524,7 @@ export default {
         </div>
     </teleport>
 
-    <!-- Modal dự án mới -->
+    <!-- ===== Modal dự án mới ===== -->
     <teleport to="body">
         <div v-if="showNew" class="cf-modal-overlay" @click.self="showNew = false">
             <div class="cf-modal-box" style="max-width: 28rem;">
@@ -450,11 +553,11 @@ export default {
                             </select>
                         </div>
                         <div class="form-group">
-                            <label class="form-label">Cột</label>
+                            <label class="form-label">Nhánh</label>
                             <select v-model="nForm.lane" class="form-input">
-                                <option value="now">Bây giờ</option>
-                                <option value="next">Kế tiếp</option>
-                                <option value="later">Sau này</option>
+                                <option value="now">🔥 Bây giờ</option>
+                                <option value="next">📍 Kế tiếp</option>
+                                <option value="later">🌙 Sau này</option>
                             </select>
                         </div>
                     </div>
@@ -484,7 +587,7 @@ export default {
                     <h3 class="cf-modal-title">Xóa dự án?</h3>
                 </div>
                 <div class="cf-modal-body text-sm">
-                    "{{ confirmDel.title }}" và toàn bộ việc + rollout của nó sẽ bị xóa.
+                    "{{ confirmDel.title }}" và toàn bộ việc + rollout sẽ bị xóa.
                 </div>
                 <div class="cf-modal-footer">
                     <button class="btn btn-secondary" @click="confirmDel = null">Hủy</button>
