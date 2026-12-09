@@ -17,7 +17,9 @@ goes through `src.services.database.db.fetchrow`.
 
 import logging
 import os
+import secrets
 import time
+from pathlib import Path
 from typing import Optional
 
 import bcrypt
@@ -29,13 +31,39 @@ from src.services.database.db import db
 logger = logging.getLogger(__name__)
 
 # ── Config ─────────────────────────────────────────────────────
-# Secret used to sign session cookies. In production this should come
-# from an env var; we generate a stable one from SECRET_KEY env, falling
-# back to a static dev value so cookies survive server restarts in dev.
-SESSION_SECRET = os.environ.get(
-    "CFARM_SESSION_SECRET",
-    "cfarm-dev-secret-change-me-9f3a2b1c8d7e6f5a4b3c2d1e0f9a8b7c",
-)
+# Secret used to sign session cookies. A static fallback in the repo would
+# let anyone with source access mint admin cookies (2026-12-09 audit) —
+# resolution order: env var → gitignored data/.session_secret → generate
+# and persist a random one. Losing the file only logs everyone out.
+_SECRET_FILE = Path(__file__).resolve().parents[2] / "data" / ".session_secret"
+
+
+def _resolve_session_secret() -> tuple[str, str]:
+    """Return (secret, source) — source for startup logging only."""
+    env = (os.environ.get("CFARM_SESSION_SECRET") or "").strip()
+    if env:
+        return env, "env"
+    try:
+        if _SECRET_FILE.exists():
+            stored = _SECRET_FILE.read_text(encoding="ascii").strip()
+            if len(stored) >= 32:
+                return stored, "file"
+    except OSError as e:
+        logger.error("Session secret file unreadable (%s) — using ephemeral", e)
+    fresh = secrets.token_hex(32)
+    try:
+        _SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _SECRET_FILE.write_text(fresh, encoding="ascii")
+        return fresh, "generated"
+    except OSError as e:
+        logger.error("Cannot persist session secret (%s) — sessions end on restart", e)
+        return fresh, "ephemeral"
+
+
+SESSION_SECRET, _SECRET_SOURCE = _resolve_session_secret()
+if _SECRET_SOURCE in ("generated", "ephemeral"):
+    logger.warning("CFARM_SESSION_SECRET not set — secret %s at %s",
+                   _SECRET_SOURCE, _SECRET_FILE)
 SESSION_TTL_SECONDS = 7 * 24 * 3600  # 7 days
 COOKIE_NAME = "cfarm_session"
 COOKIE_SECURE = os.environ.get("CFARM_COOKIE_SECURE", "0") == "1"
@@ -196,6 +224,9 @@ async def change_password(user_id: int, old_password: str, new_password: str) ->
         new_hash,
         user_id,
     )
+    # Invalidate the live-session gate so the must_change flag stops
+    # 403-ing this user for up to _GATE_TTL seconds after a successful change.
+    _gate_cache.pop(user_id, None)
     return True
 
 
@@ -222,16 +253,76 @@ async def get_current_user(
     }
 
 
+# ── Server-side gates for live sessions (2026-12-09 audit) ─────
+# The cookie is stateless, so until now a flag set on the user row —
+# must_change_password or active=FALSE — was NOT enforced against
+# already-issued cookies (login.js only checks at login time). The gate
+# below re-reads the row at most once per _GATE_TTL seconds per user.
+# /api/auth/* is always allowed so the change-password flow stays reachable.
+_AUTH_ALLOWED_PREFIX = "/api/auth/"
+_GATE_TTL = 60.0
+_gate_cache: dict = {}
+
+
+async def _user_gate(user_id: int) -> Optional[dict]:
+    """{active, must_change} | None (user no longer exists). Transient DB
+    errors fail OPEN (return skip sentinel) — a DB blip must not mass-logout
+    nor un-gate: we keep the last known flags when available."""
+    now = time.monotonic()
+    hit = _gate_cache.get(user_id)
+    if hit and now - hit[0] < _GATE_TTL:
+        return hit[1]
+    try:
+        row = await db.fetchrow(
+            "SELECT active, must_change_password FROM users WHERE id = $1",
+            user_id,
+        )
+    except Exception as e:
+        logger.error("auth gate lookup failed for uid=%s: %s", user_id, e)
+        return hit[1] if hit else {"skip": True}
+    flags = None if row is None else {
+        "active": bool(row["active"]),
+        "must_change": bool(row["must_change_password"]),
+    }
+    _gate_cache[user_id] = (now, flags)
+    return flags
+
+
 async def require_auth(
+    request: Request,
     user: Optional[dict] = Depends(get_current_user),
 ) -> dict:
-    """Dependency: 401 if no valid session, else return user dict."""
+    """Dependency: 401 if no valid session, else return user dict.
+
+    Server-side enforcement of must_change_password / account deactivation
+    for EXISTING sessions (403 code=password_change_required / 401)."""
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Chưa đăng nhập",
             headers={"WWW-Authenticate": "Cookie"},
         )
+    uid = user.get("id")
+    if uid is not None and not request.url.path.startswith(_AUTH_ALLOWED_PREFIX):
+        flags = await _user_gate(uid)
+        if flags is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Tài khoản không còn tồn tại",
+            )
+        if not flags.get("skip") and not flags.get("active", True):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Tài khoản đã bị vô hiệu hóa",
+            )
+        if flags.get("must_change"):
+            # Roles are irrelevant here: change-password lives under
+            # /api/auth/*, which stays reachable via the prefix exemption.
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "password_change_required",
+                        "detail": "Phải đổi mật khẩu trước khi tiếp tục"},
+            )
     return user
 
 

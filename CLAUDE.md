@@ -164,7 +164,9 @@ Reactivation (3 steps):
 ### Auth System
 - Session cookie `cfarm_session` (HttpOnly, SameSite=Lax, 7-day rolling TTL)
 - Default user: `admin`/`admin` (must change on first login)
-- Open routes (no auth): `/health`, `/api/auth/*`, `/api/sync/*`, `/api/firmware/*`, `/stream/*`, `/static/*`, `/snapshots/*`, `/dataset/*`, `/sw.js`, `/cfarm.crt`
+- Open routes (no auth): `/health`, `/api/auth/*`, `/api/firmware/*`, `/stream/*`, `/static/*`, `/snapshots/*`, `/dataset/*`, `/sw.js`, `/cfarm.crt`
+  (`/api/sync/*` was open until the 2026-12-09 audit — the whole router now requires admin)
+- `require_auth` enforces server-side (60s cached): deactivated → 401, `must_change_password` → 403 `{"code":"password_change_required"}` (`/api/auth/*` exempt so the change flow stays reachable). Session secret: env `CFARM_SESSION_SECRET` → `data/.session_secret` → auto-generated; no hardcoded fallback.
 - Rate limit: 5 failed logins per (username+ip) per 60s
 
 ### MQTT Topics

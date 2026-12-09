@@ -1,16 +1,25 @@
-"""Sync API routes - Cloud-Local bidirectional sync endpoints."""
+"""Sync API routes - Cloud-Local bidirectional sync endpoints.
+
+ARCHIVED (2026-09-07, Cloudflare Worker thay thế) nhưng các route vẫn mount
+cho bước re-enable. bản 2026-12-09 audit: router từng KHÔNG có auth nào —
+POST /config cho phép người lạ tự set cloud_url + local_token, rồi
+/full-sync đẩy cả DB đi và /command vượt verify bằng token attacker vừa
+set. Toàn bộ router giờ chốt sau require_admin (cloud inbound phải qua
+cf_relay HMAC, không qua các endpoint này)."""
 
 import logging
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, Header, Request
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from pydantic import BaseModel
 from typing import Optional
 
+from src.server.auth import require_admin
 from src.sync.sync_service import sync_service
 from src.utils.timezone import now_hcm
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api/sync", tags=["sync"])
+router = APIRouter(prefix="/api/sync", tags=["sync"],
+                   dependencies=[Depends(require_admin)])
 
 
 # ── Request Models ──────────────────────────────────

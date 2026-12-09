@@ -57,6 +57,13 @@ const API = {
         }
         if (!res.ok) {
             const err = await res.json().catch(() => ({ detail: res.statusText }));
+            if (res.status === 403 && !url.startsWith('/api/auth/')
+                && err.detail && err.detail.code === 'password_change_required') {
+                // Server-side gate (auth.py): must_change_password on an existing
+                // session — bounce to login where the forced change flow lives.
+                window.dispatchEvent(new CustomEvent('auth:unauthorized', { detail: { url } }));
+                throw new Error('Phải đổi mật khẩu trước khi tiếp tục');
+            }
             throw new Error(detailToMessage(err.detail, res.statusText));
         }
         return res.json();

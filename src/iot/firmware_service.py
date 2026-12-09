@@ -89,10 +89,21 @@ class FirmwareService:
         if not source_dir.exists():
             return None
 
-        # Find the .ino file (main sketch file). Use sorted() so the result
-        # is deterministic when the folder ever grows multiple .ino files.
+        # Find the mother sketch. sorted(glob)[0] picked the WRONG file for
+        # relay_4ch (audit 2026-12-09): a generated child "esp-61878.ino"
+        # sorts before the mother ("-" < "3") and had the dead cloud broker
+        # + :8443 OTA poll baked in. Rule: prefer <folder>.ino; otherwise
+        # skip generated children (esp-*.ino) and *.template.ino.
         ino_files = sorted(source_dir.glob("*.ino"))
-        return ino_files[0] if ino_files else None
+        if not ino_files:
+            return None
+        for f in ino_files:
+            if f.name == f"{source_dir.name}.ino":
+                return f
+        candidates = [f for f in ino_files
+                      if not re.fullmatch(r"esp[-\w]*\.ino", f.name)
+                      and not f.name.endswith(".template.ino")]
+        return candidates[0] if candidates else ino_files[0]
 
     async def generate_child_firmware(self, device: dict) -> Optional[dict]:
         """Generate customized firmware for a device from mother firmware.
