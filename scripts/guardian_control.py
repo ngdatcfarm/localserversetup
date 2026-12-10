@@ -63,7 +63,9 @@ METRICS_URL = os.environ.get("METRICS_URL", "http://localhost:2000/api/status")
 
 LOG_FILE = os.path.join(LOG_DIR, "guardian.log")
 PID_FILE = os.path.join(LOG_DIR, "guardian.pid")
-INHIBIT_FILE = "guardian.inhibit"
+# guardian.py (B4) đọc LOG_DIR/guardian.inhibit — path ROOT là decoy khiến
+# panel báo DEV/WRK sai và cmd_service nhầm dev-mode (12/2026 fix).
+INHIBIT_FILE = os.path.join(LOG_DIR, "guardian.inhibit")
 CONFIG_FILE = os.path.join(LOG_DIR, "guardian.conf")
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -420,13 +422,39 @@ def _svc_current(svc):
     return check_process(svc["exe"])
 
 
+def _wait_gone(svc, timeout=20):
+    """Chờ port trống / hết instance SAU kill. psutil.kill() chỉ GUARD tiến
+    trình — socket LISTEN còn hiển thị PID cũ vài giây. 12/2026 bug live:
+    restart poll ngay → 'HEALTHY (PID <vừa giết>' giả, process thật chết sau
+    đó, app nằm không tới tick guardian kế tiếp. Phải thấy CHẾT rồi mới được
+    tính Sống lại."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        alive, _ = _svc_current(svc)
+        if not alive:
+            return True
+        time.sleep(1)
+    return False
+
+
 def _wait_alive(svc, timeout=90):
     deadline = time.time() + timeout
     detail = ""
     while time.time() < deadline:
-        alive, detail = _svc_current(svc)
-        if alive:
-            return True, detail
+        if svc["port"]:
+            pid = listener_pid(svc["port"])
+            if pid is not None:
+                # PID mới là chưa đủ — app chỉ thật sự dậy khi /health 200
+                h_ok, h_msg = check_http(svc["port"], "/health")
+                if h_ok:
+                    return True, f"PID {pid}, /health 200"
+                detail = f"PID {pid} chờ /health ({h_msg})"
+            else:
+                detail = f"port {svc['port']} trống"
+        else:
+            alive, detail = check_process(svc["exe"])
+            if alive:
+                return True, detail
         time.sleep(3)
     return False, detail
 
@@ -523,14 +551,16 @@ def cmd_service(name, action):
             marker = Path(LOG_DIR) / "cloudflared.restart"
             marker.touch()
             print(f"Restart signal sent → {marker}")
+            _wait_gone(svc, timeout=45)   # guardian stop+start — chờ thấy chết trước
             ok, detail = _wait_alive(svc, timeout=90)
             # marker khiến guardian stop+start; detail chỉ mang tính tham khảo
-            print(green("cloudflared restarted") if ok else yellow(f"chưa thấy instance: {detail}"))
+            print(green(f"cloudflared restarted ({detail})") if ok else yellow(f"chưa thấy instance: {detail}"))
             return
         alive, detail = _svc_current(svc)
         if alive:
             killed = _kill_service(svc)
             print(f"Killed: {', '.join(map(str, killed)) or '—'}")
+            _wait_gone(svc, timeout=20)
         if guardian_alive and not dev_mode:
             print("Guardian còn sống → chờ nó respawn...")
         elif not _spawn_direct(svc):
@@ -571,6 +601,10 @@ def cmd_service(name, action):
             print("Vẫn kill bây giờ (guardian sẽ dựng lại)...")
         killed = _kill_service(svc)
         print(f"Killed: {', '.join(map(str, killed)) or '—'}")
+        if _wait_gone(svc, timeout=15):
+            print(green(f"{name} đã chết hẳn (port/instance trống)"))
+        else:
+            print(red(f"{name} vẫn còn sống sau 15s — kill chưa dứt điểm"))
 
     elif action == "status":
         status = get_service_status(svc)

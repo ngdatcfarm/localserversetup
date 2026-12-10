@@ -82,6 +82,19 @@ def test_guardian_py_ops_debt_fixed():
     assert "_grace_start" not in src
 
 
+def test_control_no_post_kill_race():
+    """12/2026: _wait_alive poll NGAY sau kill thấy socket còn LISTEN của PID
+    vừa giết → báo HEALTHY giả, app thật chết hẳn sau đó. Phải _wait_gone
+    trước, và app-service chỉ được tính sống khi /health trả 200."""
+    src = _src()
+    assert "def _wait_gone(" in src
+    # restart 2 nhánh (kill + marker) đều phải chờ thấy chết trước
+    assert src.count("_wait_gone(svc") >= 2
+    assert "/health 200" in src
+    # inhibit phải chỉ ĐÚNG file guardian.py đọc (LOG_DIR) — root là decoy
+    assert 'os.path.join(LOG_DIR, "guardian.inhibit")' in src
+
+
 def test_guardian_py_pipe_free_checks():
     """guardian.py: 5 hàm check phải psutil, taskkill path giữ nguyên."""
     src = (REPO / "scripts" / "guardian.py").read_text(encoding="utf-8")
