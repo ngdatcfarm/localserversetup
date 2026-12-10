@@ -56,6 +56,32 @@ def test_encoding_guard_and_no_8003():
     assert "8003" not in src
 
 
+def test_guardian_py_ops_debt_fixed():
+    """ops_debt 10/12 (seed sổ #/plans): restart_service phải ĐI QUA
+    start_service (env + pre-flight đủ cả 2 đường), tunnel không bị restart
+    liên đới khi app chết, GRACE_PERIOD dead config bị gỡ."""
+    src = (REPO / "scripts" / "guardian.py").read_text(encoding="utf-8")
+    # ① một đường spawn duy nhất — restart delegate, không Popen riêng
+    assert "Delegate spawn cho start_service" in src
+    assert "if not start_service(svc):" in src
+    assert 'child_env["CFARM_MQTT_CLIENT_ID"]' in src
+    assert src.count('child_env["CFARM_MQTT_CLIENT_ID"]') == 1
+    # spawn thật chỉ còn 2: start_service + self-respawn của chính guardian
+    assert src.count("subprocess.Popen(") == 2
+    # kill không chết hẳn thì abort, không spawn chồng
+    assert "aborting restart" in src
+    # restart cũng phải qua DB gate (giống boot-recovery)
+    assert "skipping restart spawn" in src
+    # ② chống tunnel bị restart liên đới: external fail + app chưa healthy
+    #    → nhượng cho nhánh app, không tính tunnel fail
+    assert "attributed to app (collateral)" in src
+    assert "không tính tunnel fail" in src
+    # ③ GRACE_PERIOD hết đời: không env, không def, không field, không reset
+    assert 'os.environ.get("GRACE_PERIOD")' not in src
+    assert "def check_grace_period" not in src
+    assert "_grace_start" not in src
+
+
 def test_guardian_py_pipe_free_checks():
     """guardian.py: 5 hàm check phải psutil, taskkill path giữ nguyên."""
     src = (REPO / "scripts" / "guardian.py").read_text(encoding="utf-8")

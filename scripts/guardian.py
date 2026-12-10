@@ -14,7 +14,9 @@ Features:
 - Dependency gate: defers app start while the database port is unreachable,
   so a Docker/WSL hang doesn't burn the restart budget on doomed spawns
 - Development mode with inhibit file
-- Grace period before auto-restart (allows manual restart)
+- Manual-restart window = gate 3 miss liên tiếp (~90s ở HEALTH_INTERVAL=30).
+  (GRACE_PERIOD cũ là dead config — nhánh failure_count==1 không bao giờ chạy
+  sau gate này; đã gỡ 2026-12-10.)
 - Log rotation
 - Self-supervision via PID file
 - Hung process detection (port listening but unresponsive)
@@ -103,7 +105,6 @@ TUNNEL_PUBLIC_URL = os.environ.get("TUNNEL_PUBLIC_URL", "https://quanly.doihong.
 METRICS_URL = os.environ.get("METRICS_URL", "http://localhost:2000/api/status")
 
 HEALTH_INTERVAL = int(os.environ.get("HEALTH_INTERVAL", "30"))  # seconds
-GRACE_PERIOD = int(os.environ.get("GRACE_PERIOD", "60"))  # seconds to wait before restart (allow manual restart)
 MAX_RESTARTS_PER_WINDOW = int(os.environ.get("MAX_RESTARTS", "5"))  # max restarts per time window
 RESTART_WINDOW_SECONDS = int(os.environ.get("RESTART_WINDOW", "600"))  # 10 minutes window
 MAX_GRACEFUL_WAIT = int(os.environ.get("MAX_GRACEFUL_WAIT", "5"))  # seconds to wait for graceful shutdown
@@ -254,9 +255,6 @@ class Service:
     # its 60-attempt DB retry loop, then keeps running with no DB and dies on
     # the first query. See is_db_reachable().
     requires_db: bool = False
-    # Grace-period timestamp set on the first failure of a new failure
-    # cycle. None when no grace period is active.
-    _grace_start: Optional[float] = None
     # B5: service-level lock. The main loop is single-threaded today, so
     # this lock is defensive — it makes should_restart() / record_restart()
     # atomic under future multi-threaded supervisors (e.g. if the loop is
@@ -292,7 +290,6 @@ class Service:
         self.failure_count = 0
         self.hung_count = 0  # Reset hung counter on successful restart
         self.consecutive_misses = 0  # B2: reset on successful restart
-        self._grace_start = None  # End any active grace period
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Service Definitions
@@ -425,15 +422,32 @@ def check_service_health(svc: Service) -> tuple[bool, str]:
         # Skip tunnel check if token not configured
         if not TUNNEL_TOKEN:
             return True, "OK (no token configured)"
-        # Tunnel needs both internal and external checks
-        external_ok, ext_msg = check_tunnel_external()
-        if not external_ok:
-            return False, f"Tunnel down: {ext_msg}"
-
-        # Also check cloudflared process
+        # Process check TRƯỚC — cloudflared chết là lỗi thật, mọi fail external
+        # đều bắt nguồn từ nó, không phải liên đới.
         proc_ok, proc_msg = check_process("cloudflared")
         if not proc_ok:
             return False, f"Cloudflared process: {proc_msg}"
+
+        external_ok, ext_msg = check_tunnel_external()
+        if not external_ok:
+            # Chống liên đới (ops_debt 2026-12-10): 502/530/522 thường do APP
+            # local chết/treo chứ không phải tunnel — edge Cloudflare trả lỗi
+            # vì origin không trả lời. Restart cloudflared khỏe mạnh chỉ làm
+            # rơi 4 kết nối QUIC + cắt session ingest đang chạy. Nhượng lại
+            # cho nhánh app xử lý; tunnel chỉ fail khi app đang HEALTHY mà
+            # external vẫn chết.
+            app_unhealthy = False
+            for a in SERVICES:
+                if a.check_type in ("http", "https") and a.port:
+                    a_ok, _ = check_http(a.port, a.health_url, timeout=2.0)
+                    if not a_ok:
+                        app_unhealthy = True
+                        break
+            if app_unhealthy:
+                log.info(f"Tunnel external fail ({ext_msg}) nhưng app local chưa "
+                         f"healthy — không tính tunnel fail (collateral)")
+                return True, f"External fail '{ext_msg}' attributed to app (collateral)"
+            return False, f"Tunnel down: {ext_msg}"
 
         # Metrics check (informational only)
         metrics_ok, metrics_msg = check_cloudflared_metrics()
@@ -691,8 +705,28 @@ def restart_service(svc: Service) -> bool:
                 if not success:
                     log.error(f"  Force kill failed for {svc.name}")
 
-    # Clean up proc reference
+    # XÁC NHẬN con của mình thật sự chết trước khi spawn cái mới.
+    # Foreign-instance kill trong start_service chỉ nhắm ppid != os.getpid()
+    # (để không tự giết mình vừa spawn), nên nếu còn sót child sống thì nó
+    # bị bỏ qua → đúp instance. Abort restart thay vì spawn chồng.
+    if svc.proc is not None and svc.proc.poll() is None:
+        try:
+            svc.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    if svc.proc is not None and svc.proc.poll() is None:
+        log.error(f"  {svc.name}: still alive after kill phase — aborting restart "
+                  f"(refusing to spawn a duplicate)")
+        return False
     svc.proc = None
+
+    # Dependency gate (giống nhánh boot-recovery): DB không tới được thì
+    # spawn chỉ đốt ngân sách — main.py chặn 5 phút trong vòng retry DB rồi
+    # chết. Đặt TRƯỚC should_restart() để deferral không tốn budget.
+    if svc.requires_db and not is_db_reachable():
+        log.warning(f"  {svc.name}: {DB_HOST}:{DB_PORT} unreachable — "
+                    f"skipping restart spawn (deferring, budget untouched)")
+        return False
 
     # Rate-limit check. Redundant for the main-loop path (which checks
     # should_restart() before calling restart_service), but required for
@@ -704,42 +738,18 @@ def restart_service(svc: Service) -> bool:
         log.error(f"  Restart limit reached for {svc.name}, skipping restart")
         return False
 
-    # Start new process if command is defined
-    if svc.command:
-        try:
-            # Close old log file handles to prevent leaks on repeated restarts
-            for attr in ('_stdout_file', '_stderr_file'):
-                old = getattr(svc, attr, None)
-                if old:
-                    try:
-                        old.close()
-                    except Exception:
-                        pass
-            # Redirect stdout/stderr to log files (with rotation to prevent disk fill)
-            stdout_file = _open_rotated_log(os.path.join(LOG_DIR, f"{svc.name}.stdout.log"))
-            stderr_file = _open_rotated_log(os.path.join(LOG_DIR, f"{svc.name}.stderr.log"))
-            # CREATE_NO_WINDOW prevents the child from spawning a console
-            # window (critical for cloudflared.exe — it's a console app).
-            flags = 0
-            if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
-                flags |= subprocess.CREATE_NEW_PROCESS_GROUP
-            if hasattr(subprocess, "CREATE_NO_WINDOW"):
-                flags |= subprocess.CREATE_NO_WINDOW
-            svc.proc = subprocess.Popen(
-                svc.command,
-                cwd=svc.cwd or APP_DIR,
-                stdout=stdout_file,
-                stderr=stderr_file,
-                creationflags=flags,
-            )
-            svc.startup_time = time.time()  # Record when service was started
-            svc._stdout_file = stdout_file
-            svc._stderr_file = stderr_file
-            log.info(f"  Started {svc.name} with PID {svc.proc.pid}, waiting {STARTUP_DELAY}s before health check")
-        except Exception as e:
-            log.error(f"  Failed to start {svc.name}: {e}")
-            return False
-
+    # Delegate spawn cho start_service (ops_debt 2026-12-10): restart_service
+    # từng có Popen RIÊNG thiếu cả 3 lớp pre-flight của start_service — env
+    # injection (CFARM_MQTT_CLIENT_ID: layer dedup của broker KHÔNG hoạt
+    # động trên instance sinh ra từ đường restart), port-holder check,
+    # app-lock probe, foreign-instance kill. Một đường spawn duy nhất = hết
+    # lệch giữa start và restart (bẫy "sửa một đường quên đường kia").
+    if not svc.command:
+        svc.record_restart()
+        return True
+    if not start_service(svc):
+        log.error(f"  Failed to start {svc.name}")
+        return False
     svc.record_restart()
     return True
 
@@ -772,10 +782,9 @@ def start_service(svc: Service) -> bool:
     if svc.is_running():
         return True
 
-    # Reset stale grace/failure state from previous lifetime
+    # Reset stale failure state from previous lifetime
     svc.failure_count = 0
     svc.hung_count = 0
-    svc._grace_start = None
     # consecutive_boot_recoveries is deliberately NOT reset here. It used to
     # be, which made the CRASH_LOOP guard in the main loop unreachable: the
     # counter was incremented to 1, then wiped by this function before the
@@ -1044,41 +1053,13 @@ def is_guardian_running() -> bool:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Grace Period Logic
+# (check_grace_period + GRACE_PERIOD ĐÃ GỠ 2026-12-10 — ops_debt)
+# Cơ chế grace chết từ lâu: main loop gate 3 miss liên tiếp trước khi tới
+# đây, nên failure_count không bao giờ == 1 (nhánh khởi động grace unreachable),
+# và mốc thời gian grace không bao giờ được set → function luôn return False.
+# Cửa sổ "manual restart" thật = chính gate 3-miss (~90s). Chỉ còn guard thật
+# sự cần thiết: dev mode — giờ inline tại chỗ gọi (main loop).
 # ══════════════════════════════════════════════════════════════════════════════
-
-def check_grace_period(service: Service, failed_check: str) -> bool:
-    """
-    Check if we should wait in grace period before restarting.
-    Returns True if we should WAIT (don't restart yet).
-    Returns False if grace period expired and restart should proceed.
-    """
-    if is_development_mode():
-        log.info(f"  Development mode active, not restarting {service.name}")
-        return True
-
-    # First failure - start grace period
-    if service.failure_count == 1:
-        service._grace_start = time.time()
-        log.info(f"  Grace period started ({GRACE_PERIOD}s) for {service.name}")
-        log.info(f"  Reason: {failed_check}")
-        return True
-
-    # Subsequent failures during grace period
-    if service._grace_start is not None:
-        elapsed = time.time() - service._grace_start
-        remaining = GRACE_PERIOD - elapsed
-        if remaining > 0:
-            log.info(f"  Waiting in grace period ({remaining:.0f}s remaining) for {service.name}")
-            return True
-        else:
-            # Grace period expired
-            log.info(f"  Grace period expired for {service.name}, will restart")
-            service._grace_start = None
-            return False
-
-    return False
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Crash Logging & Self-Respawn
@@ -1275,7 +1256,6 @@ def main():
     token_short = TUNNEL_TOKEN[:20] + "..." if TUNNEL_TOKEN else "(not set)"
     log.info(f"Cloudflare Tunnel Token: {token_short}")
     log.info(f"Health interval: {HEALTH_INTERVAL}s")
-    log.info(f"Grace period: {GRACE_PERIOD}s")
     log.info(f"Startup delay: {STARTUP_DELAY}s")
     log.info(f"Max restarts per {RESTART_WINDOW_SECONDS}s window: {MAX_RESTARTS_PER_WINDOW}")
     log.info(f"Development mode file: {INHIBIT_FILE}")
@@ -1335,7 +1315,7 @@ def main():
 
         for svc in SERVICES:
             # Boot/crash recovery: if process is dead, start it immediately
-            # (don't wait 60s grace period - that was only for transient failures)
+            # (không chờ gì thêm — transient failures đã có gate 3-miss phía sau)
             if not svc.is_running():
                 if is_development_mode():
                     log.info(f"  Development mode active, not starting {svc.name}")
@@ -1480,7 +1460,6 @@ def main():
                 svc.down_since = None          # downtime clock only while dead
                 svc.downtime_alerted = False
                 svc.failure_count = 0
-                svc._grace_start = None  # Reset grace period
                 svc.hung_count = 0  # Reset hung detection on successful health check
                 svc.consecutive_misses = 0  # B2: reset miss counter on success
                 svc.consecutive_boot_recoveries = 0  # Service is healthy now
@@ -1521,9 +1500,12 @@ def main():
                     )
                     continue
 
-                # Check grace period before deciding to restart
-                if check_grace_period(svc, msg):
-                    continue  # Skip restart, wait in grace period
+                # Dev mode: không restart gì cả. (Trước đây nằm trong
+                # check_grace_period — hàm đó là dead config, đã gỡ 12/2026,
+                # guard thật duy nhất còn tác dụng được inline tại đây.)
+                if is_development_mode():
+                    log.info(f"  Development mode active, not restarting {svc.name}")
+                    continue
 
                 # Check restart limit
                 if not svc.should_restart():
