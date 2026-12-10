@@ -74,7 +74,7 @@ No build step. Vanilla ES modules loaded via native `import()`.
 
 ### Infrastructure
 
-- **`scripts/guardian.py`** — Process supervisor managing 3 services: `app_8002` (FastAPI), `app_8003` (branding), `cloudflared` (Cloudflare tunnel). 4-layer auto-restart stack (shell:startup shortcut → watchdog → Task Scheduler → in-process self-respawn).
+- **`scripts/guardian.py`** — Process supervisor managing 2 services: `app_8002` (FastAPI) and `cloudflared` (Cloudflare tunnel). The branding app `app_8003` was disabled 2026-09-26 and removed from monitoring on 2026-12-10. 4-layer auto-restart stack (shell:startup shortcut → watchdog → Task Scheduler → in-process self-respawn).
 - **`scripts/guardian_watchdog.py`** — Polls guardian PID every 5s, restarts if dead (max 20/hour).
 - **`scripts/wrapper_fastapi.py`** — Wraps uvicorn for guardian management (stdout/stderr logging, PID tracking).
 - **`config/cameras.yaml`** — Main runtime config: server, MQTT, database, cameras, PTZ presets, VAPID keys, recording/snapshot paths.

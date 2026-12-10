@@ -3,8 +3,8 @@ CFarm Guardian - Unified Process Supervisor v4
 ==============================================
 Monitors and restarts all critical services:
   1. App on port 8002 (management)
-  2. App on port 8002 (branding)
-  3. Cloudflared tunnel
+  2. Cloudflared tunnel
+(Branding app_8003 — ngừng từ 2026-09-26, gỡ khỏi kế hoạch monitor 2026-12-10.)
 
 Features:
 - Configurable from environment variables
@@ -358,19 +358,23 @@ def check_http(port: int, url: str = None, timeout: float = 3.0) -> tuple[bool, 
 
 
 def check_process(name: str) -> tuple[bool, str]:
-    """Check if process is running by name. Returns (success, message)."""
+    """Check if process is running by name. Returns (success, message).
+
+    psutil thay powershell-subprocess (10/12): subprocess.run(capture_output=True)
+    từng DEADLOCK main loop — CPython TimeoutExpired gọi lại communicate() KHÔNG
+    timeout, và con cháu (conhost) giữ pipe handle đã kế thừa → read() không bao
+    giờ EOF. Bằng chứng 2026-12-10: guardian.log câm 13h, py-spy dump kẹt ở
+    Popen._communicate (check_process) → app_8002 chết theo Docker không được
+    respawn. Pipe-free nên hết hẳn kelas treo này."""
     try:
-        result = subprocess.run(
-            ["powershell", "-Command", f"Get-Process -Name '{name}' -ErrorAction SilentlyContinue | Measure-Object | Select-Object -ExpandProperty Count"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=NO_WINDOW,
-        )
-        if result.returncode == 0:
-            count = int(result.stdout.strip())
-            if count > 0:
-                return True, f"Running ({count} instances)"
-            return False, "Not running"
-        return False, "Check failed"
+        # Get-Process -Name khớp cả có/không đuôi .exe — psutil trả tên đầy đủ
+        low = name.lower()
+        target = low if low.endswith('.exe') else low + '.exe'
+        count = sum(1 for p in psutil.process_iter(['name'])
+                    if (n := (p.info['name'] or '').lower()) in (low, target))
+        if count > 0:
+            return True, f"Running ({count} instances)"
+        return False, "Not running"
     except Exception as e:
         return False, str(e)
 
@@ -448,22 +452,14 @@ def check_service_health(svc: Service) -> tuple[bool, str]:
 
 
 def check_port_listening(port: int) -> tuple[bool, str]:
-    """Check if a port is listening and responsive via netstat."""
+    """Check if a port is listening. psutil.net_connections — pipe-free,
+    xem lý do ở check_process (deadlock powershell 2026-12-10)."""
     try:
-        result = subprocess.run(
-            ["powershell", "-Command",
-             f"Get-NetTCPConnection -LocalPort {port} -ErrorAction SilentlyContinue | "
-             f"Where-Object {{ $_.State -eq 'Listen' }} | Measure-Object | "
-             f"Select-Object -ExpandProperty Count"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=NO_WINDOW,
-        )
-        if result.returncode == 0:
-            count = int(result.stdout.strip())
-            if count > 0:
-                return True, f"Listening ({count} listeners)"
-            return False, "Not listening"
-        return False, "Check failed"
+        count = sum(1 for c in psutil.net_connections('tcp')
+                    if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port)
+        if count > 0:
+            return True, f"Listening ({count} listeners)"
+        return False, "Not listening"
     except Exception as e:
         return False, str(e)
 
@@ -498,38 +494,21 @@ def is_db_reachable() -> bool:
 
 
 def check_closewait_connections(port: int) -> int:
-    """Get count of CloseWait connections for a port."""
+    """Get count of CloseWait connections for a port (psutil, pipe-free)."""
     try:
-        result = subprocess.run(
-            ["powershell", "-Command",
-             f"Get-NetTCPConnection -LocalPort {port} -ErrorAction SilentlyContinue | "
-             f"Where-Object {{ $_.State -eq 'CloseWait' }} | "
-             f"Measure-Object | Select-Object -ExpandProperty Count"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=NO_WINDOW,
-        )
-        if result.returncode == 0:
-            return int(result.stdout.strip())
-        return 0
+        return sum(1 for c in psutil.net_connections('tcp')
+                   if c.status == psutil.CONN_CLOSE_WAIT
+                   and c.laddr and c.laddr.port == port)
     except Exception:
         return 0
 
 
 def get_process_by_port(port: int) -> Optional[int]:
-    """Get PID of process listening on a port."""
+    """Get PID of process listening on a port (psutil, pipe-free)."""
     try:
-        result = subprocess.run(
-            ["powershell", "-Command",
-             f"Get-NetTCPConnection -LocalPort {port} -ErrorAction SilentlyContinue | "
-             f"Where-Object {{ $_.State -eq 'Listen' }} | "
-             f"Select-Object -First 1 -ExpandProperty OwningProcess"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=NO_WINDOW,
-        )
-        if result.returncode == 0:
-            pid_str = result.stdout.strip()
-            if pid_str.isdigit():
-                return int(pid_str)
+        for c in psutil.net_connections('tcp'):
+            if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port:
+                return c.pid
         return None
     except Exception:
         return None
@@ -538,12 +517,10 @@ def get_process_by_port(port: int) -> Optional[int]:
 def force_kill_by_pid(pid: int) -> bool:
     """Force kill a process by PID."""
     try:
-        result = subprocess.run(
-            ["powershell", "-Command", f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=NO_WINDOW,
-        )
-        return result.returncode == 0
+        psutil.Process(pid).kill()
+        return True
+    except psutil.NoSuchProcess:
+        return True   # đã chết trước khi kill — mục tiêu đạt được
     except Exception as e:
         log.error(f"Force kill PID {pid} failed: {e}")
         return False
@@ -811,6 +788,22 @@ def start_service(svc: Service) -> bool:
         log.info(f"{svc.name} skipped: CLOUDFLARE_TUNNEL_TOKEN not set")
         return True  # Treat as success to avoid restart loops
 
+    # FOREIGN-INSTANCE KILL (10/12): is_running() dựa svc.proc — handle của
+    # chính guardian — nên sau khi guardian chết/restart, orphan của lifetime
+    # trước vô hình với nó. App đã có port-holder check ở Layer 2; exe-service
+    # không port (cloudflared) thì KHÔNG có gì chặn đúp instance. Kill mọi
+    # process cùng image trước khi spawn.
+    if svc.exe:
+        img = svc.exe.lower() if svc.exe.lower().endswith(".exe") else svc.exe.lower() + ".exe"
+        for p in psutil.process_iter(['pid', 'name', 'ppid']):
+            try:
+                if (p.info['name'] or '').lower() == img and p.info['ppid'] != os.getpid():
+                    log.warning(f"{svc.name}: killing foreign instance PID {p.info['pid']} "
+                                f"before start (guardian-restart orphan)")
+                    p.kill()
+            except psutil.Error:
+                pass
+
     # Pre-flight: port-holder + app-lock for HTTP(S) services.
     pre_flight_ok = True
     if svc.check_type in ("http", "https") and svc.port:
@@ -1035,13 +1028,8 @@ def is_guardian_running() -> bool:
     try:
         with open(PID_FILE, "r") as f:
             old_pid = int(f.read().strip())
-        # Check if process exists
-        result = subprocess.run(
-            ["powershell", "-Command", f"Get-Process -Id {old_pid} -ErrorAction SilentlyContinue"],
-            capture_output=True, timeout=5,
-            creationflags=NO_WINDOW,
-        )
-        if str(old_pid) in result.stdout.decode(errors="ignore"):
+        # Check if process exists (psutil — pipe-free, xem check_process)
+        if psutil.pid_exists(old_pid):
             log.warning(f"Another guardian instance already running (PID {old_pid})")
             return True
     except Exception:

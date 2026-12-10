@@ -44,7 +44,6 @@ CLOUDFLARED_PATH = os.environ.get("CLOUDFLARED_PATH", os.path.join(APP_DIR, "clo
 TUNNEL_TOKEN = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", "")
 
 LOCAL_HEALTH_8002 = os.environ.get("HEALTH_8002", "http://localhost:8002/health")
-LOCAL_HEALTH_8003 = os.environ.get("HEALTH_8003", "http://localhost:8003/")
 TUNNEL_PUBLIC_URL = os.environ.get("TUNNEL_PUBLIC_URL", "https://doihong.io.vn")
 METRICS_URL = os.environ.get("METRICS_URL", "http://localhost:2000/api/status")
 
@@ -59,7 +58,6 @@ CONFIG_FILE = os.path.join(LOG_DIR, "guardian.conf")
 
 SERVICES = [
     {"name": "app_8002", "exe": None, "port": 8002, "type": "http"},
-    {"name": "app_8003", "exe": None, "port": 8003, "type": "http"},
     {"name": "cloudflared", "exe": "cloudflared.exe", "port": None, "type": "tunnel"},
 ]
 
@@ -179,8 +177,7 @@ def get_service_status(svc):
     status = {"name": name, "running": False, "health": False, "details": ""}
 
     if stype == "http" and port:
-        path = "/" if port == 8003 else "/health"
-        running, msg = check_http(port, path)
+        running, msg = check_http(port, "/health")
         status["running"] = running
         status["health"] = running
         status["details"] = msg
@@ -415,8 +412,6 @@ def cmd_service(name, action):
         if name == "app_8002":
             # Use PowerShell to restart app
             print("Please restart app_8002 manually or via service manager")
-        elif name == "app_8003":
-            print("Please restart app_8003 manually or via service manager")
         elif name == "cloudflared":
             print("Restarting cloudflared requires guardian...")
             if is_guardian_running():
