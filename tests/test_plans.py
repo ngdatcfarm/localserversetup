@@ -178,3 +178,20 @@ def test_page_module_conventions():
     assert "alert(" not in js
     # bẫy template literal: không được có backtick lồng trong directive
     assert js.count("`") % 2 == 0
+
+
+def test_task_notes_guidance():
+    """137: mỗi VIỆC mang hướng dẫn 'làm thế nào' (migration seed 2 việc
+    chiếu sáng) — API model + hiển thị mindmap tooltip & modal."""
+    sql = (REPO / "scripts" / "137_plans_task_notes.sql").read_text(encoding="utf-8")
+    assert "ALTER TABLE plan_tasks ADD COLUMN notes TEXT" in sql
+    assert "Flash FW 1.0.3 (resend 60s) cho esp-7999" in sql
+    assert "Điều tra reconnect churn" in sql
+    assert "notes IS NULL" in sql               # idempotent
+    # cùng kelas lỗi CJK leak của 134/136
+    assert not any('一' <= c <= '鿿' for c in sql)
+    py = (REPO / "src" / "server" / "routes" / "plans.py").read_text(encoding="utf-8")
+    assert "hw_step, notes)" in py              # INSERT có notes
+    js = (REPO / "static" / "js" / "pages" / "plans.js").read_text(encoding="utf-8")
+    assert "n.task.notes" in js                 # tooltip SVG <title>
+    assert "t.notes" in js                      # dòng hướng dẫn trong modal

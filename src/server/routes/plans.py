@@ -55,6 +55,7 @@ class TaskCreate(BaseModel):
     due_date: Optional[date] = None
     hw_work: bool = False
     hw_step: Optional[Literal["mua_vl", "thi_cong", "flash", "lap", "nghiem_thu"]] = None
+    notes: Optional[str] = None
 
 
 class TaskUpdate(BaseModel):
@@ -64,6 +65,7 @@ class TaskUpdate(BaseModel):
     skip_reason: Optional[str] = None
     hw_work: Optional[bool] = None
     hw_step: Optional[Literal["mua_vl", "thi_cong", "flash", "lap", "nghiem_thu"]] = None
+    notes: Optional[str] = None
 
 
 class RolloutUpdate(BaseModel):
@@ -242,10 +244,10 @@ async def create_task(body: TaskCreate):
         if not exists:
             raise HTTPException(404, "Dự án không tồn tại")
     row = await db.fetchrow(
-        """INSERT INTO plan_tasks (project_id, title, due_date, hw_work, hw_step)
-           VALUES ($1,$2,$3,$4,$5) RETURNING *""",
+        """INSERT INTO plan_tasks (project_id, title, due_date, hw_work, hw_step, notes)
+           VALUES ($1,$2,$3,$4,$5,$6) RETURNING *""",
         body.project_id, body.title, body.due_date,
-        body.hw_work, body.hw_step if body.hw_work else None)
+        body.hw_work, body.hw_step if body.hw_work else None, body.notes)
     return {"ok": True, "task": dict(row)}
 
 

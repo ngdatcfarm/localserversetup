@@ -360,6 +360,8 @@ export default {
                 <g v-for="n in tree.nodes" :key="n.id" class="plan-node"
                    :transform="'translate(' + n.x + ',' + (n.y - 16) + ')'"
                    style="cursor:pointer" @click.stop="nodeClick(n)">
+                    <title v-if="n.kind === 'task' && n.task.notes">{{ n.task.notes }}</title>
+                    <title v-else-if="n.kind === 'project' && n.project.next_action">→ {{ n.project.next_action }}</title>
                     <rect :width="n.w" height="32" rx="8"
                           :fill="n.kind === 'root' ? '#ccfbf1' : n.kind === 'lane' ? '#ffffff'
                                   : n.kind === 'project' ? STATE_FILL[projState(n.project)]
@@ -468,6 +470,9 @@ export default {
                                 <button class="btn btn-ghost btn-xs ml-auto text-red-500"
                                         title="Xóa việc" @click="delTask(t)">✕</button>
                             </div>
+                            <!-- hướng dẫn việc (migration 137) -->
+                            <div v-if="t.notes" class="text-xs text-gray-500 mt-1 pl-6"
+                                 style="white-space: pre-wrap">{{ t.notes }}</div>
                             <!-- dây chuyền mốc -->
                             <div v-if="t.hw_work" class="flex items-center gap-1 mt-1.5 flex-wrap">
                                 <span v-for="(s, si) in HW_STEPS" :key="s" class="text-xs px-1.5 py-0.5 rounded"
