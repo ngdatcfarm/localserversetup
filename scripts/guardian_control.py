@@ -15,9 +15,12 @@ Commands:
   dev off            Disable development mode
   dev status         Check if development mode is active
   log [n]            Show last n lines of log (default 20)
-  service <name> restart   Restart specific service
-  service <name> stop      Stop specific service
-  service <name> start     Start specific service
+  service <name> restart   Restart specific service (kill listener thật;
+                           guardian respawn — cloudflared dùng marker)
+  service <name> stop      Stop specific service (cảnh báo nếu guardian sẽ dựng lại)
+  service <name> start     Start specific service (chờ guardian respawn, hoặc
+                           spawn trực tiếp khi guardian chết / dev-mode)
+  service <name> status    Status of one service
   health            Run health checks now
   watch             Monitor status in real-time (Ctrl+C to exit)
 """
@@ -33,6 +36,17 @@ import sys
 import signal
 from pathlib import Path
 from datetime import datetime
+
+import psutil
+
+# Console mặc định cp1258 không in nổi tiếng Việt/arrow → UnicodeEncodeError
+# giữa chừng cmd (10/12: crash ngay dòng "Guardian còn sống"). Ép UTF-8,
+# errors=replace để không bao giờ chết vì encoding nữa.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Paths
@@ -82,34 +96,33 @@ def print_header(text):
     print('='*60)
 
 def is_guardian_running():
-    """Check if guardian is running.
+    """Check if guardian is running (psutil — pipe-free, xem deadlock
+    check_process 10/12: powershell subprocess từng làm treo cả monitor loop).
 
     Verifies the PID in logs/guardian.pid points to an actual live process,
-    not just that the file exists. Returns True only when:
-      - PID file exists
-      - PID is a positive integer
-      - A process with that PID is currently alive
-
-    Bug fixed 2026-09-23: previous implementation called Get-Process then
-    returned True unconditionally. Result: stale PID file (process died
-    but file remained on disk) was always reported as "RUNNING", which
-    misled operators and prevented cmd_start()/cmd_stop() from running.
+    not just that the file exists.
     """
     pid = get_guardian_pid()
     if pid is None or pid <= 0:
         return False
-    try:
-        # Get-Process -ErrorAction SilentlyContinue returns the process
-        # object when alive and nothing when dead. We check stdout for
-        # the PID — if it's there, process is alive.
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             f"(Get-Process -Id {pid} -ErrorAction SilentlyContinue).Id"],
-            capture_output=True, text=True, timeout=5,
-        )
-        return str(pid) in result.stdout
-    except (subprocess.TimeoutExpired, OSError):
+    if not psutil.pid_exists(pid):
         return False
+    try:
+        # pid_exists có thể dính PID reuse — xác minh đúng script.
+        cl = " ".join(psutil.Process(pid).cmdline() or [])
+        return "guardian.py" in cl
+    except psutil.Error:
+        return False
+
+
+def listener_pid(port):
+    """PID của process ĐANG LISTEN trên port (psutil.net_connections).
+    Đây là ground truth — nhiều process có cmdline giống nhau nhưng chỉ một
+    giữ socket (bẫy stale-listener 09/12)."""
+    for c in psutil.net_connections('tcp'):
+        if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port:
+            return c.pid
+    return None
 
 def get_guardian_pid():
     try:
@@ -135,15 +148,14 @@ def check_http(port, path="/health", timeout=3):
         return False, str(e)
 
 def check_process(name):
+    """psutil thay powershell-subprocess (10/12) — cùng lý do deadlock như
+    check_process trong guardian.py. Khớp cả tên có/không đuôi .exe."""
     try:
-        result = subprocess.run(
-            ["powershell", "-Command", f"Get-Process -Name '{name}' -ErrorAction SilentlyContinue | Measure-Object | Select-Object -ExpandProperty Count"],
-            capture_output=True, text=True, timeout=10
-        )
-        if result.returncode == 0:
-            count = int(result.stdout.strip())
-            return count > 0, f"{count} instance(s)"
-        return False, "Check failed"
+        low = name.lower()
+        target = low if low.endswith('.exe') else low + '.exe'
+        count = sum(1 for p in psutil.process_iter(['name'])
+                    if (n := (p.info['name'] or '').lower()) in (low, target))
+        return count > 0, f"{count} instance(s)"
     except Exception as e:
         return False, str(e)
 
@@ -392,6 +404,100 @@ def cmd_log(lines=20):
     except Exception as e:
         print(red(f"Error reading log: {e}"))
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Real service control (10/12) — trước đây start/stop/restart chỉ IN hướng dẫn.
+# Nguyên tắc: guardian còn sống thì NÓ là chủ sở hữu process (svc.proc +
+# port-holder force-kill + app-lock). Control panel không spawn chồng lấn —
+# chỉ kill listener thật và để guardian respawn; spawn trực tiếp chỉ khi
+# guardian chết hoặc dev-mode inhibit (guardian đang đứng nhìn).
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _svc_current(svc):
+    """(alive, detail) — port listener PID cho app, image count cho exe."""
+    if svc["port"]:
+        pid = listener_pid(svc["port"])
+        return (pid is not None, f"PID {pid}" if pid else f"port {svc['port']} trống")
+    return check_process(svc["exe"])
+
+
+def _wait_alive(svc, timeout=90):
+    deadline = time.time() + timeout
+    detail = ""
+    while time.time() < deadline:
+        alive, detail = _svc_current(svc)
+        if alive:
+            return True, detail
+        time.sleep(3)
+    return False, detail
+
+
+def _spawn_direct(svc):
+    """Giống hệt cách guardian.py spawn: uvicorn command, log files,
+    CREATE_NO_WINDOW, CFARM_MQTT_CLIENT_ID per-port."""
+    name = svc["name"]
+    if name == "app_8002":
+        try:
+            with socket.create_connection(("localhost", 5432), timeout=2):
+                pass
+        except OSError:
+            print(red("DB localhost:5432 không tới được — spawn sẽ chết loop. "
+                      "Dựng Docker trước (docker-compose up -d)."))
+            return False
+        cmd = [sys.executable, "-m", "uvicorn", "src.server.main:app",
+               "--host", "0.0.0.0", "--port", "8002"]
+        env = dict(os.environ, CFARM_MQTT_CLIENT_ID="cfarm_app_8002")
+    elif name == "cloudflared":
+        if not TUNNEL_TOKEN:
+            print(red("CLOUDFLARE_TUNNEL_TOKEN trống trong env — không tự spawn "
+                      "cloudflared được; chạy qua guardian/start_guardian.bat."))
+            return False
+        cmd = [CLOUDFLARED_PATH, "tunnel", "run", "--token", TUNNEL_TOKEN]
+        env = dict(os.environ)
+    else:
+        print(red(f"Không biết cách spawn {name}"))
+        return False
+
+    flags = 0
+    for f in ("CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+        if hasattr(subprocess, f):
+            flags |= getattr(subprocess, f)
+    out = open(os.path.join(LOG_DIR, f"{name}.stdout.log"), "ab")
+    err = open(os.path.join(LOG_DIR, f"{name}.stderr.log"), "ab")
+    try:
+        subprocess.Popen(cmd, cwd=APP_DIR, env=env, stdout=out, stderr=err,
+                         creationflags=flags)
+    except OSError as e:
+        print(red(f"Spawn thất bại: {e}"))
+        return False
+    print(f"Spawned {name} (detached, guardian ngoài cuộc — ghi log vào "
+          f"logs/{name}.*.log)")
+    return True
+
+
+def _kill_service(svc):
+    """Kill đúng ground-truth: PID LISTEN trên port (KHÔNG kill theo tên —
+    bẫy stale-listener 09/12); exe-service thì kill theo image."""
+    killed = []
+    if svc["port"]:
+        pid = listener_pid(svc["port"])
+        if pid:
+            try:
+                psutil.Process(pid).kill()
+                killed.append(pid)
+            except psutil.Error as e:
+                print(red(f"Không kill được PID {pid}: {e}"))
+    else:
+        img = svc["exe"].lower()
+        for p in psutil.process_iter(['pid', 'name']):
+            try:
+                if (p.info['name'] or '').lower() == img:
+                    p.kill()
+                    killed.append(p.info['pid'])
+            except psutil.Error:
+                pass
+    return killed
+
+
 def cmd_service(name, action):
     """Control specific service."""
     print_header(f"Service {name}: {action}")
@@ -407,29 +513,64 @@ def cmd_service(name, action):
         print("Available services: " + ", ".join([s["name"] for s in SERVICES]))
         return
 
+    guardian_alive = is_guardian_running()
+    dev_mode = os.path.exists(INHIBIT_FILE)
+
     if action == "restart":
-        print(f"Restarting {name}...")
-        if name == "app_8002":
-            # Use PowerShell to restart app
-            print("Please restart app_8002 manually or via service manager")
-        elif name == "cloudflared":
-            print("Restarting cloudflared requires guardian...")
-            if is_guardian_running():
-                # Marker phải nằm đúng LOG_DIR — guardian đọc LOG_DIR/cloudflared.restart,
-                # touch ở CWD trước đây là escape hatch gãy (không bao giờ được đọc).
-                marker = Path(LOG_DIR) / "cloudflared.restart"
-                marker.touch()
-                print(f"Restart signal sent → {marker}")
-            else:
-                print(red("Guardian not running, cannot restart cloudflared"))
+        if name == "cloudflared" and guardian_alive and not dev_mode:
+            # Marker phải nằm đúng LOG_DIR — guardian đọc LOG_DIR/cloudflared.restart,
+            # touch ở CWD trước đây là escape hatch gãy (không bao giờ được đọc).
+            marker = Path(LOG_DIR) / "cloudflared.restart"
+            marker.touch()
+            print(f"Restart signal sent → {marker}")
+            ok, detail = _wait_alive(svc, timeout=90)
+            # marker khiến guardian stop+start; detail chỉ mang tính tham khảo
+            print(green("cloudflared restarted") if ok else yellow(f"chưa thấy instance: {detail}"))
+            return
+        alive, detail = _svc_current(svc)
+        if alive:
+            killed = _kill_service(svc)
+            print(f"Killed: {', '.join(map(str, killed)) or '—'}")
+        if guardian_alive and not dev_mode:
+            print("Guardian còn sống → chờ nó respawn...")
+        elif not _spawn_direct(svc):
+            return
+        ok, detail = _wait_alive(svc, timeout=90)
+        print(green(f"{name} HEALTHY ({detail})") if ok
+              else red(f"{name} chưa lên sau 90s ({detail}) — xem logs/guardian.log"))
 
     elif action == "start":
-        print(f"Starting {name}...")
-        print("Use service manager or start script")
+        alive, detail = _svc_current(svc)
+        if alive:
+            print(green(f"{name} đang chạy rồi ({detail})"))
+            return
+        if guardian_alive and not dev_mode:
+            print("Guardian còn sống → chờ tick respawn (~30-45s)...")
+            ok, detail = _wait_alive(svc, timeout=90)
+            if not ok:
+                print(yellow(f"Guardian chưa respawn ({detail}) — có thể DB gate: "
+                             f"docker-compose up -d, hoặc 'dev on' rồi start lại"))
+            else:
+                print(green(f"{name} HEALTHY ({detail})"))
+            return
+        if not _spawn_direct(svc):
+            return
+        ok, detail = _wait_alive(svc, timeout=120)
+        print(green(f"{name} đã lên ({detail})") if ok
+              else red(f"{name} chưa healthy sau 120s ({detail}) — xem logs/{name}.stderr.log"))
 
     elif action == "stop":
-        print(f"Stopping {name}...")
-        print("Use service manager or stop script")
+        alive, detail = _svc_current(svc)
+        if not alive:
+            print(yellow(f"{name} không chạy ({detail})"))
+            return
+        if guardian_alive and not dev_mode:
+            print(yellow("Guardian đang sống + WORK mode → nó sẽ respawn "
+                         f"{name} trong ~30s. Muốn stop thật: "
+                         "'python scripts/guardian_control.py dev on' trước."))
+            print("Vẫn kill bây giờ (guardian sẽ dựng lại)...")
+        killed = _kill_service(svc)
+        print(f"Killed: {', '.join(map(str, killed)) or '—'}")
 
     elif action == "status":
         status = get_service_status(svc)
@@ -437,6 +578,9 @@ def cmd_service(name, action):
         print(f"Running: {status['running']}")
         print(f"Health: {status['health']}")
         print(f"Details: {status['details']}")
+
+    else:
+        print(red(f"Hành động lạ: {action} (start|stop|restart|status)"))
 
 def cmd_health():
     """Run health checks now."""

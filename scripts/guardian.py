@@ -367,7 +367,7 @@ def check_process(name: str) -> tuple[bool, str]:
     Popen._communicate (check_process) → app_8002 chết theo Docker không được
     respawn. Pipe-free nên hết hẳn kelas treo này."""
     try:
-        # Get-Process -Name khớp cả có/không đuôi .exe — psutil trả tên đầy đủ
+        # khớp tên process cả có/không đuôi .exe — psutil trả tên đầy đủ
         low = name.lower()
         target = low if low.endswith('.exe') else low + '.exe'
         count = sum(1 for p in psutil.process_iter(['name'])
