@@ -240,6 +240,8 @@ export default {
                         :class="SRC_BADGE[g.price.source] || 'badge-gray'"
                         :title="'Nguồn giá: ' + (SRC_LABEL[g.price.source] || g.price.source)">
                     {{ SRC_LABEL[g.price.source] || g.price.source }}</span>
+                  <span v-if="!g.cycles_n" class="badge badge-gray ml-1"
+                        title="Chưa có dòng ghi trong cửa sổ — gán giá trước cho lần dùng sau">chưa dùng</span>
                 </td>
                 <td>
                   <span v-for="t in g.types" :key="t" class="badge mr-1" :class="TYPE_BADGE[t] || 'badge-gray'">
@@ -260,7 +262,9 @@ export default {
           </table>
         </div>
         <div class="mt-2 text-xs text-gray-400">
+          Bảng gồm <b>toàn bộ danh mục thuốc</b> — thuốc chưa dùng (badge xám) vẫn gán được giá trước.
           Sắp theo tiền giảm dần. Giá suy đ/gói · đ/liều từ unit_spec + quy cách (tab Danh mục) — thiếu thì "—".
+          (Form "Điền giá" dưới Kế toán chỉ phủ sản phẩm kho; giá thuốc nằm ở đây.)
         </div>
       </div>
     </template>

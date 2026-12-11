@@ -772,6 +772,38 @@ def build_med_price_index(meds, specs, product_prices, med_default):
     return out
 
 
+def merge_med_catalog(by_drug_list, meds, price_index):
+    """Pure — gộp CATALOG vào bảng 'Theo loại thuốc': thuốc CHƯA dùng trong
+    cửa sổ vẫn hiện (total=0) để gán giá trước — form "Điền giá" của ledger
+    chỉ với tới sản phẩm kho, còn medications (24 loại, phần lớn chưa bắc
+    product) cần nguồn giá riêng theo đơn vị lẻ. Chống trùng theo med_id rồi
+    tên thường (by_drug có thể đến từ name-fallback)."""
+    seen_med, seen_name = set(), set()
+    for g in by_drug_list:
+        if g.get("med_id") is not None:
+            seen_med.add(g["med_id"])
+        seen_name.add((g.get("drug") or "").strip().lower())
+    out = list(by_drug_list)
+    for m in meds or []:
+        name = (m.get("name") or "").strip()
+        low = name.lower()
+        mid = m.get("id")
+        if mid in seen_med or (low and low in seen_name):
+            continue
+        e = (price_index or {}).get(f"med:{mid}")
+        out.append({
+            "drug": name, "unit": (m.get("unit") or "").strip() or "-",
+            "types": [], "cycles_n": 0, "total": 0.0, "cost": None,
+            "price": ({k: e[k] for k in ("med_id", "base_unit", "per_base",
+                                         "per_package", "package_unit",
+                                         "per_dose", "source")} if e else None),
+            "med_id": mid,
+        })
+        seen_med.add(mid)
+        seen_name.add(low)
+    return sorted(out, key=lambda x: (-(x["cost"] or 0), -x["cycles_n"], x["drug"]))
+
+
 def _med_price_lookup(price_index, med_id, name):
     """Tra med_id trước (chắc danh tính), rồi tên thường — alias đã normalize."""
     if not price_index:
@@ -931,12 +963,12 @@ async def medications(days: int = 14):
                 g["price"] = d["price"]
             if g["med_id"] is None:
                 g["med_id"] = d.get("medication_id")
-    by_drug_list = sorted(
-        ({"drug": g["drug"], "unit": g["unit"], "types": sorted(g["types"]),
+    by_drug_list = merge_med_catalog(
+        [{"drug": g["drug"], "unit": g["unit"], "types": sorted(g["types"]),
           "cycles_n": len(g["cycle_ids"]), "total": round(g["total"], 1),
           "cost": g["cost"], "price": g["price"], "med_id": g["med_id"]}
-         for g in by_drug.values()),
-        key=lambda x: (-(x["cost"] or 0), x["drug"]))
+         for g in by_drug.values()],
+        [dict(r) for r in med_rows], price_index)
 
     return {
         "window": {"days": days, "from": since.isoformat(), "to": today.isoformat()},

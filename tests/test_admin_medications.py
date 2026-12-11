@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.server.routes.admin import (
-    build_med_report, canonical_drug, build_med_price_index,
+    build_med_report, canonical_drug, build_med_price_index, merge_med_catalog,
 )
 
 TODAY = date(2026, 11, 26)
@@ -212,6 +212,38 @@ def test_report_old_call_signature_still_works():
     assert r["cost_total"] is None
     assert r["cost_unpriced"] == {}
     assert r["drugs"][0]["cost"] is None
+
+
+# ── merge_med_catalog (11/12: cả danh mục gán được giá, không chỉ thuốc đã dùng) ──
+
+def test_catalog_merge_adds_unused_with_price():
+    idx = {"med:3": _entry(per_base=80, med_id=3),
+           "med:4": _entry(per_base=None, source=None, med_id=4)}
+    used = [{"drug": "Ambro", "unit": "g", "types": ["antibiotic"], "cycles_n": 2,
+             "total": 900.0, "cost": 1350000, "price": None, "med_id": 1}]
+    meds = [_med(1, "Ambro", price=1500), _med(3, "Men", unit="g", price=80),
+            _med(4, "Dat set", unit="kg", price=None)]
+    out = merge_med_catalog(used, meds, idx)
+    assert [g["drug"] for g in out] == ["Ambro", "Dat set", "Men"]  # cost giảm dần → chưa dùng alpha
+    men = next(g for g in out if g["drug"] == "Men")
+    assert men["cycles_n"] == 0 and men["total"] == 0.0 and men["cost"] is None
+    assert men["med_id"] == 3 and men["price"]["per_base"] == 80
+    ds = next(g for g in out if g["drug"] == "Dat set")
+    assert ds["unit"] == "kg" and ds["price"]["source"] is None  # entry vẫn có, chưa giá
+
+
+def test_catalog_merge_dedupes_by_id_and_name():
+    used = [{"drug": "timi", "unit": "ml", "types": [], "cycles_n": 1,
+             "total": 10.0, "cost": None, "price": None, "med_id": 9}]
+    meds = [_med(9, "Timi", unit="ml"), _med(10, "TIMI", unit="ml")]  # trùng id + trùng tên
+    out = merge_med_catalog(used, meds, {})
+    assert len([g for g in out if g["drug"].lower() == "timi"]) == 1
+
+
+def test_catalog_merge_dup_names_in_catalog_only_once():
+    meds = [_med(7, "Nostress", unit="g"), _med(8, "Nostress", unit="g")]  # catalog trùng tên (id 7,8)
+    out = merge_med_catalog([], meds, {})
+    assert len(out) == 1 and out[0]["med_id"] == 7
 
 
 # ── Anchors: migration 138 + FE ────────────────────────────────
