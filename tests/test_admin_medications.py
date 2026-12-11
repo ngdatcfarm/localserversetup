@@ -257,6 +257,19 @@ def test_catalog_merge_adds_unused_with_price():
     assert ds["unit"] == "kg" and ds["price"]["source"] is None  # entry vẫn có, chưa giá
 
 
+def test_catalog_merge_backfills_med_id_on_name_match():
+    # Sổ ghi custom_name "Nostress" không medication_id — danh mục CÓ thuốc →
+    # merge phải điền med_id (FE mới bật được ✏️, không mù modal)
+    idx = {"med:30": _entry(per_base=400, med_id=30)}
+    used = [{"drug": "Nostress", "unit": "g", "types": [], "cycles_n": 1,
+             "total": 100.0, "cost": None, "price": None, "med_id": None}]
+    meds = [_med(30, "nostress", unit="g", price=400)]
+    out = merge_med_catalog(used, meds, idx)
+    assert len(out) == 1                       # không thêm dòng trùng tên
+    assert out[0]["med_id"] == 30
+    assert out[0]["price"]["per_base"] == 400  # giá suy theo med_id thật
+
+
 def test_catalog_merge_dedupes_by_id_and_name():
     used = [{"drug": "timi", "unit": "ml", "types": [], "cycles_n": 1,
              "total": 10.0, "cost": None, "price": None, "med_id": 9}]

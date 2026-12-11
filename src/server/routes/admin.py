@@ -789,20 +789,32 @@ def merge_med_catalog(by_drug_list, meds, price_index):
             seen_med.add(g["med_id"])
         seen_name.add((g.get("drug") or "").strip().lower())
     out = list(by_drug_list)
+    def _price_subset(e):
+        return ({k: e[k] for k in ("med_id", "base_unit", "per_base",
+                                   "per_package", "package_unit",
+                                   "per_dose", "source")} if e else None)
+
     for m in meds or []:
         name = (m.get("name") or "").strip()
         low = name.lower()
         mid = m.get("id")
-        if mid in seen_med or (low and low in seen_name):
+        if mid in seen_med:
             continue
         e = (price_index or {}).get(f"med:{mid}")
+        if low and low in seen_name:
+            # Sổ ghi tay custom_name (không medication_id) nhưng danh mục CÓ
+            # thuốc này → điền ngược med_id (+ giá suy được) để ✏️ mở modal.
+            for g in out:
+                if g.get("med_id") is None and \
+                        (g.get("drug") or "").strip().lower() == low:
+                    g["med_id"] = mid
+                    if not g.get("price"):
+                        g["price"] = _price_subset(e)
+            continue
         out.append({
             "drug": name, "unit": (m.get("unit") or "").strip() or "-",
             "types": [], "cycles_n": 0, "total": 0.0, "cost": None,
-            "price": ({k: e[k] for k in ("med_id", "base_unit", "per_base",
-                                         "per_package", "package_unit",
-                                         "per_dose", "source")} if e else None),
-            "med_id": mid,
+            "price": _price_subset(e), "med_id": mid,
         })
         seen_med.add(mid)
         seen_name.add(low)
