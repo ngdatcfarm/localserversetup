@@ -320,6 +320,9 @@ def test_frontend_spec_modal_anchors():
     assert "Quy cách đóng gói" in js and "saveSpec" in js
     assert "medication_id: priceMed.value.id" in js       # POST spec thẳng theo thuốc
     assert "API.admin.updateSpec(" in js and "API.admin.createSpec(" in js
+    # giá 2 chiều: gõ đ/gói ↔ đ/lẻ tự suy qua cỡ gói (đừng bắt người ghi nhẩm ÷1000)
+    assert "syncFromPkg" in js and "syncFromBase" in js
+    assert "CẢ GÓI" in js and "1 trong 2 ô" in js
     cat = (repo / "static" / "js" / "pages" / "admin-catalog.js").read_text(encoding="utf-8")
     assert "s.medication_name || s.product_name" in cat   # khối 3 hiển thị thuốc
     assert "specForm.medication_id" in cat

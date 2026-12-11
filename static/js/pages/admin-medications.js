@@ -109,6 +109,7 @@ export default {
         const priceMed = ref(null);     // row catalog {id, name, unit, unit_spec, packaging, price_per_unit}
         const priceHint = ref(null);    // entry giá đang suy (đ/gói · đ/liều hiển thị)
         const priceInput = ref('');
+        const pricePkg = ref('');       // giá CẢ GÓI — ô trợ giúp, suy 2 chiều qua size
         const priceSaving = ref(false);
         const priceMsg = ref('');
 
@@ -121,6 +122,7 @@ export default {
             priceInput.value = row.price_per_unit != null ? String(row.price_per_unit) : '';
             priceMsg.value = '';
             fillSpecForm(row);
+            syncFromBase();
         }
         async function savePrice() {
             if (!priceMed.value) return;
@@ -171,6 +173,20 @@ export default {
                 : { package_unit: 'gói', package_size: '', base_unit: 'g', dose_per_package: '' };
             specMsg.value = '';
         }
+        // Suy 2 chiều giá lẻ ⇄ giá cả gói theo cỡ gói đang khai (không cần lưu spec trước)
+        function specSize() {
+            const s = Number(specForm.value.package_size);
+            return s > 0 ? s : 0;
+        }
+        function syncFromBase() {
+            const per = Number(priceInput.value), size = specSize();
+            pricePkg.value = (per > 0 && size > 0) ? String(Math.round(per * size)) : '';
+        }
+        function syncFromPkg() {
+            const pkg = Number(pricePkg.value), size = specSize();
+            priceInput.value = (pkg > 0 && size > 0)
+                ? String(Math.round(pkg / size * 100) / 100) : '';
+        }
         async function saveSpec() {
             if (!priceMed.value) return;
             const f = specForm.value;
@@ -188,8 +204,10 @@ export default {
             try {
                 if (specId.value) await API.admin.updateSpec(specId.value, body);
                 else await API.admin.createSpec({ ...body, medication_id: priceMed.value.id, active: true });
-                priceMed.value = null;
                 await load();
+                fillSpecForm(priceMed.value);   // modal Ở LẠI — lưu quy cách xong gõ giá luôn
+                specMsg.value = 'Đã lưu quy cách ✓';
+                syncFromBase();
             } catch (e) {
                 specMsg.value = e.message || 'Lưu thất bại';
             } finally {
@@ -201,7 +219,8 @@ export default {
 
         return { data, loading, refreshing, error, days, setDays, load, cycles, byDrug, kpi,
                  open, toggle, fmtQty, fmtMoney, priceLine, view, setView,
-                 priceMed, priceHint, priceInput, priceSaving, priceMsg, openPrice, savePrice,
+                 priceMed, priceHint, priceInput, pricePkg, priceSaving, priceMsg,
+                 openPrice, savePrice, specSize, syncFromBase, syncFromPkg,
                  specForm, specId, specSaving, specMsg, specFallback, saveSpec,
                  SPEC_PKG, SPEC_BASE,
                  TYPE_LABEL, TYPE_BADGE, SRC_LABEL, SRC_BADGE, fmtNum };
@@ -417,20 +436,8 @@ export default {
           Đơn vị catalog: <b>{{ priceMed.unit || '—' }}</b> ·
           quy cách: {{ priceMed.unit_spec || priceMed.packaging || 'chưa khai' }}
         </p>
-        <label class="block text-xs text-gray-600">
-          Giá (đ/[{{ priceMed.unit || 'đvt' }}]) — đơn vị LẺ, không phải đ/gói
-          <input v-model="priceInput" type="number" min="0" step="any" class="cf-input text-sm mt-1"
-                 placeholder="VD: 1500">
-        </label>
-        <p v-if="priceHint" class="text-xs text-gray-500">
-          Đang suy ra:
-          <template v-if="priceHint.per_package">≈{{ fmtMoney(priceHint.per_package) }} đ/{{ priceHint.package_unit || 'gói' }}</template>
-          <template v-if="priceHint.per_dose"> · ≈{{ fmtMoney(priceHint.per_dose) }} đ/liều</template>
-        </p>
-        <p class="text-xs text-gray-400">Nhập 0 = xóa giá. Sửa hôm nay → tính lại toàn cửa sổ (VND là ước tính).</p>
-        <p v-if="priceMsg" class="text-xs" style="color:#b91c1c">⚠️ {{ priceMsg }}</p>
 
-        <div class="pt-2" style="border-top:1px solid #e2e8f0">
+        <div>
           <div class="text-xs font-medium text-gray-500 mb-2">
             📐 Quy cách đóng gói <span v-if="specId" class="badge badge-gray">đang sửa spec #{specId}</span>
           </div>
@@ -445,21 +452,47 @@ export default {
               <option v-for="u in SPEC_PKG" :key="u" :value="u">{{ u }}</option>
             </select>
             <input v-model="specForm.package_size" type="number" min="0" step="any"
-                   class="cf-input text-sm" style="width:6rem" placeholder="100">
+                   class="cf-input text-sm" style="width:6rem" placeholder="100"
+                   @input="syncFromBase">
             <select v-model="specForm.base_unit" class="cf-input text-sm" style="width:5rem">
               <option v-for="u in SPEC_BASE" :key="u" :value="u">{{ u }}</option>
             </select>
             <input v-model="specForm.dose_per_package" type="number" min="0" step="1"
                    class="cf-input text-sm" style="width:5.5rem" placeholder="liều/gói">
             <button @click="saveSpec" :disabled="specSaving" class="btn btn-secondary btn-sm flex-1">
-              {{ specSaving ? 'Đang lưu...' : (specId ? 'Cập nhật quy cách' : '+ Thêm quy cách') }}
+              {{ specSaving ? 'Đang lưu...' : (specId ? 'Cập nhật quy cách' : '+ Lưu quy cách') }}
             </button>
           </div>
           <p class="text-xs text-gray-400 mt-1">
-            1 [gói] = [ cỡ ] [ đơn vị gốc ] · liều/gói (tùy chọn) → suy đ/gói · đ/liều.
+            1 [gói] = [ cỡ ] [ đơn vị gốc ] · liều/gói (tùy chọn). Lưu quy cách xong modal Ở LẠI để gõ giá.
           </p>
           <p v-if="specMsg" class="text-xs" style="color:#b91c1c">⚠️ {{ specMsg }}</p>
         </div>
+
+        <div class="pt-2" style="border-top:1px solid #e2e8f0">
+          <p class="text-xs text-gray-400 mb-1">
+            Gõ <b>1 trong 2 ô</b> — ô còn lại tự suy theo cỡ gói
+            (VD: chai 1000 ml giá 200.000 đ → suy ra 200 đ/ml).
+          </p>
+          <label v-if="specSize()" class="block text-xs text-gray-600">
+            Giá (đ/{{ specForm.package_unit }}) — CẢ GÓI {{ fmtNum(specSize(), 0) }} {{ specForm.base_unit }}
+            <input v-model="pricePkg" type="number" min="0" step="any" class="cf-input text-sm mt-1"
+                   placeholder="VD: 200000" @input="syncFromPkg">
+          </label>
+          <label class="block text-xs text-gray-600">
+            Giá (đ/[{{ priceMed.unit || 'đvt' }}]) — đơn vị LẺ
+            <input v-model="priceInput" type="number" min="0" step="any" class="cf-input text-sm mt-1"
+                   placeholder="VD: 1500" @input="syncFromBase">
+          </label>
+        </div>
+
+        <p v-if="priceHint" class="text-xs text-gray-500">
+          Đang suy ra:
+          <template v-if="priceHint.per_package">≈{{ fmtMoney(priceHint.per_package) }} đ/{{ priceHint.package_unit || 'gói' }}</template>
+          <template v-if="priceHint.per_dose"> · ≈{{ fmtMoney(priceHint.per_dose) }} đ/liều</template>
+        </p>
+        <p class="text-xs text-gray-400">Nhập 0 = xóa giá. Sửa hôm nay → tính lại toàn cửa sổ (VND là ước tính).</p>
+        <p v-if="priceMsg" class="text-xs" style="color:#b91c1c">⚠️ {{ priceMsg }}</p>
       </div>
       <div class="cf-modal-footer">
         <button @click="priceMed = null" class="btn btn-ghost flex-1">Hủy</button>
