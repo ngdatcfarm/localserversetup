@@ -646,8 +646,8 @@ def build_med_report(cycle: dict, rows: list, since, today) -> dict:
 @router.get("/medications")
 async def medications(days: int = 14):
     """Sổ thuốc theo đàn đang nuôi: ngày × thuốc (canonical), tổng theo thuốc×unit,
-    chuỗi ngày kháng sinh. days 3..90 (thuốc dùng theo phác đồ dài hơn cám)."""
-    days = max(3, min(days, 90))
+    chuỗi ngày kháng sinh. days 3..120 (11/12: đàn nuôi quá 90 ngày)."""
+    days = max(3, min(days, 120))
     today = now_hcm().date()
     since = today - timedelta(days=days - 1)
 
