@@ -524,9 +524,46 @@ def build_cycle_report(cycle: dict, feed_map: dict, water_map: dict,
     }
 
 
+def feed_cost_est(rows, product_prices, feedtype_price_kg, feed_default):
+    """Pure — testable. Tiền cám ƯỚC TÍNH (đ) theo đàn, giá suy lúc hiển thị.
+
+    rows:              [{cycle_id, product_id, feed_type_id, kg}] (care_feeds, cửa sổ)
+    product_prices:    resolve_prices output {pid: {price_per_kg, price_source}}
+    feedtype_price_kg: {feed_type_id: đ/kg} (feed_types.price_per_bag ÷ kg_per_bag)
+    feed_default:      float | None (admin_settings.feed_price_per_kg)
+    Ưu tiên: product_id → catalog feed_type → default; không ra số → unpriced_kg.
+    → {cycle_id: {'cost', 'sources': [labels], 'unpriced_kg'}}"""
+    agg: dict = {}
+    for r in rows or []:
+        cid = r.get("cycle_id")
+        kg = float(r.get("kg") or 0)
+        if cid is None or kg <= 0:
+            continue
+        o = agg.setdefault(cid, {"cost": 0.0, "sources": set(), "unpriced_kg": 0.0})
+        pk = src = None
+        pid = r.get("product_id")
+        if pid is not None:
+            pr = (product_prices or {}).get(pid) or {}
+            pk, src = pr.get("price_per_kg"), pr.get("price_source")
+        if pk is None and r.get("feed_type_id") is not None:
+            pk = (feedtype_price_kg or {}).get(r["feed_type_id"])
+            src = "catalog" if pk else None
+        if pk is None and feed_default:
+            pk, src = float(feed_default), "default"
+        if pk:
+            o["cost"] += kg * float(pk)
+            o["sources"].add(src)
+        else:
+            o["unpriced_kg"] += kg
+    return {cid: {"cost": round(o["cost"]), "sources": sorted(o["sources"]),
+                  "unpriced_kg": round(o["unpriced_kg"], 1)}
+            for cid, o in agg.items()}
+
+
 @router.get("/consumption")
 async def consumption(days: int = 14):
-    """Dải đo tiêu thụ theo đàn đang nuôi: g/con/ngày, thụt/nhảy, đứt ghi, phủ nước."""
+    """Dải đo tiêu thụ theo đàn đang nuôi: g/con/ngày, thụt/nhảy, đứt ghi,
+    phủ nước + tiền cám ước tính (feed_cost — ước lúc hiển thị, có nhãn nguồn)."""
     days = max(3, min(days, 120))  # 11/12: đàn nuôi quá 90 ngày → trần 120
     today = now_hcm().date()
     since = today - timedelta(days=days - 1)
@@ -563,6 +600,25 @@ async def consumption(days: int = 14):
                            dm.get(c["id"], {}), sm.get(c["id"], {}), since, today)
         for c in cycles
     ]
+
+    # tiền cám ước tính — sản phẩm bắc → catalog feed_type → giá mặc định
+    feed_rows = await db.fetch(
+        """SELECT cycle_id, product_id, feed_type_id, SUM(quantity) AS kg
+           FROM care_feeds WHERE feed_date >= $1 AND cycle_id IS NOT NULL
+           GROUP BY 1, 2, 3""", since)
+    ft_rows = await db.fetch(
+        """SELECT ft.id, ft.price_per_bag / fb.kg_per_bag AS per_kg
+           FROM feed_types ft
+           JOIN feed_brands fb ON fb.id = ft.feed_brand_id
+           WHERE ft.price_per_bag > 0 AND fb.kg_per_bag > 0""")
+    product_prices, feed_default, _ = await _load_price_context()
+    fc = feed_cost_est(
+        [dict(r) for r in feed_rows], product_prices,
+        {r["id"]: float(r["per_kg"]) for r in ft_rows}, feed_default)
+    for rep in reports:
+        rep["feed_cost"] = fc.get(rep["cycle_id"],
+                                  {"cost": None, "sources": [], "unpriced_kg": 0.0})
+
     return {
         "window": {"days": days, "from": since.isoformat(), "to": today.isoformat()},
         "thresholds": {"drop_ratio": DROP_RATIO, "spike_ratio": SPIKE_RATIO,
@@ -584,9 +640,154 @@ def canonical_drug(row: dict) -> str:
             or row.get("product_name") or "(ẩn danh)").strip()
 
 
-def build_med_report(cycle: dict, rows: list, since, today) -> dict:
+# ── Định giá theo LOẠI thuốc (medications catalog) ─────────────
+#
+# Semantics chốt 11/12: medications.price_per_unit = đ/đơn vị LẺ (theo
+# medications.unit — g/ml/liều…), KHÔNG phải đ/gói. Tiền thuốc là ước tính
+# lúc hiển thị — sửa giá hôm nay tính lại toàn cửa sổ (đúng nguyên tắc
+# "VND chỉ là ước tính gắn nhãn price_source" của ledger).
+
+_MED_AMOUNT_RE = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*(kg|g|gr|ml|l|lít|lit)(?![a-zà-ỹ])", re.IGNORECASE)
+_MED_PKG_WORD_RE = re.compile(
+    r"(túi|tui|gói|goi|chai|lọ|lo|hộp|hop|viên|vien|ống|ong|bao|lọ)", re.IGNORECASE)
+
+
+def _norm_med_unit(unit) -> str:
+    """đvt thuốc → chuẩn: g|gr→g, ml|l|lít→ml; còn lại giữ nguyên lowercase."""
+    u = (unit or "").strip().lower()
+    if u in ("g", "gr"):
+        return "g"
+    if u in ("ml", "l", "lít", "lit"):
+        return "ml"
+    return u
+
+
+def _per_kg_from(base_unit: str, per_kg: float):
+    """đ/kg → đ/đvt lẻ. Chỉ dịch được g|ml (÷1000) và kg (giữ); chai/liều → None."""
+    if base_unit in ("g", "ml"):
+        return per_kg / 1000.0
+    if base_unit == "kg":
+        return per_kg
+    return None
+
+
+def _parse_med_amount(text):
+    """"Túi 100g" → (100.0, 'g', 'túi'); "1L" → (1000.0, 'ml', None).
+    "Hộp 10 chai" (không có lượng g/ml) → None — KHÔNG bịa số."""
+    if not text:
+        return None
+    m = _MED_AMOUNT_RE.search(str(text))
+    if not m:
+        return None
+    qty = float(m.group(1).replace(",", "."))
+    u = m.group(2).lower()
+    w = _MED_PKG_WORD_RE.search(str(text))
+    word = w.group(1).lower() if w else None
+    if u == "kg":
+        return qty * 1000.0, "g", word
+    if u in ("l", "lít", "lit"):
+        return qty * 1000.0, "ml", word
+    if u == "gr":
+        u = "g"
+    return qty, u, word
+
+
+def build_med_price_index(meds, specs, product_prices, med_default):
+    """Pure — testable. Định giá từng LOẠI thuốc → suy đ/lẻ · đ/gói · đ/liều.
+
+    meds:            [{id, name, unit, unit_spec, packaging, price_per_unit, product_id}]
+    specs:           medication_unit_specs rows (theo product_id)
+    product_prices:  resolve_prices output {pid: {price_per_kg, price_source, …}}
+    med_default:     float | None (đ/kg, admin_settings.med_price_default)
+    → {'med:<id>': entry, 'name:<lower>': entry};
+      entry = {med_id, name, base_unit, per_base, per_package, package_unit,
+               per_dose, source}  (giá thiếu → None, FE hiện "chưa giá")
+    Nguồn per_base, ưu tiên: medications.price_per_unit ('thuoc') →
+    product bắc qua price_per_kg (nhãn resolver) → med_default (chỉ g/ml/kg)."""
+    by_product: dict = {}
+    for s in specs or []:
+        pid = s.get("product_id")
+        if pid is not None:
+            by_product.setdefault(pid, []).append(s)
+
+    out: dict = {}
+    for m in meds or []:
+        mid = m.get("id")
+        if mid is None:
+            continue
+        base_unit = _norm_med_unit(m.get("unit"))
+        per_base, source = None, None
+        ppu = m.get("price_per_unit")
+        if ppu is not None and _to_float(ppu):
+            raw = (m.get("unit") or "").strip().lower()
+            per_base = float(ppu) / 1000.0 if raw in ("l", "lít", "lit") else float(ppu)
+            source = "thuoc"
+        pid = m.get("product_id")
+        pr = (product_prices or {}).get(pid) if pid is not None else None
+        if per_base is None and pr and pr.get("price_per_kg"):
+            per_base = _per_kg_from(base_unit, float(pr["price_per_kg"]))
+            if per_base is not None:
+                source = pr.get("price_source")
+        if per_base is None and med_default:
+            per_base = _per_kg_from(base_unit, float(med_default))
+            if per_base is not None:
+                source = "default"
+
+        spec = None
+        for s in by_product.get(pid, []):
+            if _norm_med_unit(s.get("base_unit")) == base_unit:
+                spec = s
+                break
+
+        # đ/gói: lượng cơ sở — spec.package_size trước, rồi parse text
+        amount, package_unit = None, None
+        if spec and spec.get("package_size") and _to_float(spec["package_size"]):
+            if _norm_med_unit(spec.get("base_unit")) == base_unit:
+                amount = float(spec["package_size"])
+                package_unit = spec.get("package_unit")
+        if amount is None:
+            for text in (m.get("unit_spec"), m.get("packaging")):
+                parsed = _parse_med_amount(text)
+                if parsed and parsed[1] == base_unit:
+                    amount = parsed[0]
+                    package_unit = parsed[2] or package_unit
+                    break
+        per_package = round(per_base * amount, 4) if (per_base and amount) else None
+
+        # đ/liều: chỉ khi spec tự khớp (dose_unit == base_unit của chính nó)
+        per_dose = None
+        if per_package and spec and spec.get("dose_per_package") \
+                and _to_float(spec["dose_per_package"]) \
+                and _norm_med_unit(spec.get("dose_unit")) == _norm_med_unit(spec.get("base_unit")):
+            per_dose = round(per_package / float(spec["dose_per_package"]), 4)
+
+        entry = {"med_id": mid, "name": m.get("name"), "base_unit": base_unit,
+                 "per_base": per_base, "per_package": per_package,
+                 "package_unit": package_unit, "per_dose": per_dose, "source": source}
+        out[f"med:{mid}"] = entry
+        name_key = "name:" + (m.get("name") or "").strip().lower()
+        if name_key != "name:":
+            out.setdefault(name_key, entry)
+    return out
+
+
+def _med_price_lookup(price_index, med_id, name):
+    """Tra med_id trước (chắc danh tính), rồi tên thường — alias đã normalize."""
+    if not price_index:
+        return None
+    if med_id is not None:
+        e = price_index.get(f"med:{med_id}")
+        if e:
+            return e
+    return price_index.get("name:" + (name or "").strip().lower())
+
+
+def build_med_report(cycle: dict, rows: list, since, today, price_index=None) -> dict:
     """Pure — testable. rows: dicts {med_date, med_type, quantity, unit, method,
-    shift, medication_name, custom_name, product_name}, đã lọc theo cửa sổ."""
+    shift, medication_name, custom_name, product_name, medication_id}, đã lọc theo
+    cửa sổ. price_index (build_med_price_index) → mỗi drug += price/cost,
+    report += cost_total + cost_unpriced (ước tính lúc hiển thị)."""
     drugs: dict = {}          # (drug, unit) -> aggregated
     days_map: dict = {}       # iso date -> list of entry dicts
     for r in rows:
@@ -597,7 +798,10 @@ def build_med_report(cycle: dict, rows: list, since, today) -> dict:
         agg = drugs.setdefault(key, {
             "drug": name, "unit": unit, "med_types": set(),
             "total": 0.0, "days": set(), "methods": set(), "last_date": None,
+            "medication_id": None, "norm_unit": _norm_med_unit(unit),
         })
+        if agg["medication_id"] is None:
+            agg["medication_id"] = r.get("medication_id")
         agg["total"] += float(r["quantity"] or 0)
         agg["med_types"].add(r["med_type"])
         agg["days"].add(d)
@@ -616,6 +820,29 @@ def build_med_report(cycle: dict, rows: list, since, today) -> dict:
     antibiotic_dates = sorted({
         ds for ds, es in days_map.items() if any(e["type"] == "antibiotic" for e in es)
     })
+    cost_total, cost_priced = 0.0, False
+    cost_unpriced: dict = {}
+    for v in drugs.values():
+        v["price"] = None
+        v["cost"] = None
+        if price_index is None:
+            continue
+        entry = _med_price_lookup(price_index, v["medication_id"], v["drug"])
+        if entry:
+            v["price"] = {k: entry[k] for k in
+                          ("med_id", "base_unit", "per_base", "per_package",
+                           "package_unit", "per_dose", "source")}
+            if v["norm_unit"] in ("g", "ml", "kg") and entry["base_unit"] == v["norm_unit"] \
+                    and entry["per_base"]:
+                v["cost"] = round(v["total"] * entry["per_base"])
+            elif v["norm_unit"] == "liều" and entry["per_dose"]:
+                v["cost"] = round(v["total"] * entry["per_dose"])
+        if v["cost"] is None and v["total"]:
+            cost_unpriced[v["unit"]] = round(cost_unpriced.get(v["unit"], 0.0) + v["total"], 1)
+        else:
+            cost_total += v["cost"] or 0.0
+            cost_priced = cost_priced or bool(v["cost"])
+
     drug_list = sorted(
         ({**v, "med_types": sorted(v["med_types"]), "days": len(v["days"]),
           "days_used": sorted(x.isoformat() for x in v["days"]),
@@ -630,6 +857,8 @@ def build_med_report(cycle: dict, rows: list, since, today) -> dict:
         "barn_id": cycle["barn_id"],
         "entries": len(rows),
         "days_used": len(days_map),
+        "cost_total": round(cost_total) if (price_index is not None and cost_priced) else None,
+        "cost_unpriced": cost_unpriced,
         "antibiotic_days": len(antibiotic_dates),
         "antibiotic_dates": antibiotic_dates,
         # đang KS = có dòng antibiotic trong 3 ngày gần nhất của cửa sổ
@@ -646,7 +875,9 @@ def build_med_report(cycle: dict, rows: list, since, today) -> dict:
 @router.get("/medications")
 async def medications(days: int = 14):
     """Sổ thuốc theo đàn đang nuôi: ngày × thuốc (canonical), tổng theo thuốc×unit,
-    chuỗi ngày kháng sinh. days 3..120 (11/12: đàn nuôi quá 90 ngày)."""
+    chuỗi ngày kháng sinh + tiền thuốc ƯỚC TÍNH (giá theo loại, suy từ catalog
+    medications / product bắc / med_price_default — sửa hôm nay tính lại cửa sổ).
+    days 3..120 (11/12: đàn nuôi quá 90 ngày)."""
     days = max(3, min(days, 120))
     today = now_hcm().date()
     since = today - timedelta(days=days - 1)
@@ -657,21 +888,65 @@ async def medications(days: int = 14):
            ORDER BY id""")
     rows = await db.fetch(
         """SELECT m.cycle_id, m.med_date, m.med_type, m.quantity, m.unit,
-                  m.method, m.shift, m.medication_name, m.custom_name, p.name AS product_name
+                  m.method, m.shift, m.medication_name, m.custom_name,
+                  m.medication_id, p.name AS product_name
            FROM care_medications m
            LEFT JOIN products p ON p.id = m.product_id
            WHERE m.med_date >= $1 AND m.cycle_id IS NOT NULL
            ORDER BY m.cycle_id, m.med_date, m.id""", since)
+    med_rows = await db.fetch(
+        """SELECT id, name, unit, unit_spec, packaging, price_per_unit, product_id
+           FROM medications WHERE status = 'active'""")
+    spec_rows = await db.fetch(
+        """SELECT product_id, package_unit, package_size, base_unit,
+                  dose_per_package, dose_unit
+           FROM medication_unit_specs WHERE COALESCE(active, TRUE)""")
+    prices, _, med_default = await _load_price_context()
+    price_index = build_med_price_index(
+        [dict(r) for r in med_rows], [dict(r) for r in spec_rows], prices, med_default)
 
-    by_cycle: dict = {}
+    by_cyc: dict = {}
     for r in rows:
-        by_cycle.setdefault(r["cycle_id"], []).append(dict(r))
+        by_cyc.setdefault(r["cycle_id"], []).append(dict(r))
 
-    reports = [build_med_report(dict(c), by_cycle.get(c["id"], []), since, today)
+    reports = [build_med_report(dict(c), by_cyc.get(c["id"], []), since, today,
+                                price_index=price_index)
                for c in cycles]
+
+    # gom cross-đàn theo (thuốc × unit) — bảng "Theo loại thuốc"
+    by_drug: dict = {}
+    for rep in reports:
+        for d in rep["drugs"]:
+            g = by_drug.setdefault((d["drug"], d["unit"]), {
+                "drug": d["drug"], "unit": d["unit"], "types": set(),
+                "cycle_ids": set(), "total": 0.0, "cost": None,
+                "price": d.get("price"), "med_id": None,
+            })
+            g["types"].update(d["med_types"])
+            g["cycle_ids"].add(rep["cycle_id"])
+            g["total"] += d["total"]
+            if d.get("cost"):
+                g["cost"] = round((g["cost"] or 0) + d["cost"])
+            if g["price"] is None and d.get("price"):
+                g["price"] = d["price"]
+            if g["med_id"] is None:
+                g["med_id"] = d.get("medication_id")
+    by_drug_list = sorted(
+        ({"drug": g["drug"], "unit": g["unit"], "types": sorted(g["types"]),
+          "cycles_n": len(g["cycle_ids"]), "total": round(g["total"], 1),
+          "cost": g["cost"], "price": g["price"], "med_id": g["med_id"]}
+         for g in by_drug.values()),
+        key=lambda x: (-(x["cost"] or 0), x["drug"]))
+
     return {
         "window": {"days": days, "from": since.isoformat(), "to": today.isoformat()},
         "cycles": reports,
+        "by_drug": by_drug_list,
+        "medications": [dict(r) for r in med_rows],
+        "price_note": "Tiền thuốc là ước tính lúc hiển thị — sửa giá hôm nay, mọi đàn "
+                      "trong cửa sổ tính lại. Đơn giá gắn theo LOẠI thuốc (đ/đơn vị lẻ "
+                      "g·ml·chai…); quy cách/liều lấy từ unit_spec + tab Danh mục, "
+                      "thiếu thì hiện — (không bịa số).",
     }
 
 

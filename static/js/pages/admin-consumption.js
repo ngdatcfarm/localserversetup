@@ -59,13 +59,30 @@ export default {
 
         const kpi = computed(() => {
             const cs = cycles.value;
+            const cost = cs.reduce((s, c) => s + ((c.feed_cost && c.feed_cost.cost) || 0), 0);
             return {
                 total: cs.length,
                 withDrop: cs.filter(c => c.flags.includes('feed_drop_days')).length,
                 withGaps: cs.filter(c => c.flags.includes('feed_gaps')).length,
                 noFeed: cs.filter(c => c.flags.includes('no_feed_records')).length,
+                cost,
+                hasCost: cs.some(c => c.feed_cost && c.feed_cost.cost !== null),
             };
         });
+
+        // 💰 cám ước tính — VND chỉ là ước tính gắn nhãn nguồn (rule của ledger)
+        const COST_SRC = { manual: 'form', txn: 'import', catalog: 'catalog', default: 'mặc định' };
+        function feedCostTitle(c) {
+            const fc = c.feed_cost;
+            if (!fc) return '';
+            const parts = [];
+            if (fc.sources && fc.sources.length) {
+                parts.push('Nguồn giá: ' + fc.sources.map(s => COST_SRC[s] || s).join(', '));
+            }
+            if (fc.unpriced_kg) parts.push(fc.unpriced_kg + ' kg chưa giá');
+            if (fc.cost === null) parts.push('chưa suy được giá');
+            return parts.join(' · ');
+        }
 
         function flagLabel(f) { return FLAG_INFO[f] ? FLAG_INFO[f].label : f; }
         function flagBadge(f) { return FLAG_INFO[f] ? FLAG_INFO[f].badge : 'badge-gray'; }
@@ -108,7 +125,7 @@ export default {
 
         return { data, loading, refreshing, error, days, setDays, load, cycles, kpi,
                  flagLabel, flagBadge, sortedFlags, chartGeom, barRect, barX, barColor, barTitle,
-                 hasWater, fmtNum };
+                 hasWater, feedCostTitle, fmtNum };
     },
     template: `
 <div class="page">
@@ -140,7 +157,7 @@ export default {
 
   <!-- First load: skeleton -->
   <div v-if="loading" class="kpi-grid mb-6">
-    <div v-for="i in 4" :key="i" class="cf-stat-card animate-pulse">
+    <div v-for="i in 5" :key="i" class="cf-stat-card animate-pulse">
       <div class="h-3 bg-gray-200 rounded w-20 mb-2"></div>
       <div class="h-6 bg-gray-200 rounded w-12"></div>
     </div>
@@ -170,6 +187,12 @@ export default {
           <span class="cf-stat-val" :class="kpi.noFeed ? 'val-amber' : ''">{{ kpi.noFeed }}</span>
         </div>
       </div>
+      <div class="cf-stat-card" title="Tiền cám ước tính lúc hiển thị — giá sản phẩm → catalog cám → mặc định (rule của ledger)">
+        <span class="cf-stat-label">Tiền cám ước tính *</span>
+        <div class="cf-stat-val-row">
+          <span class="cf-stat-val" :class="kpi.hasCost ? 'val-emerald' : ''">{{ kpi.hasCost ? '≈' + fmtNum(kpi.cost) + ' đ' : '—' }}</span>
+        </div>
+      </div>
     </div>
 
     <div v-if="!cycles.length" class="empty-state">
@@ -195,6 +218,10 @@ export default {
         <span>TB <b style="color:#0f172a">{{ c.avg_g_per_bird === null ? '—' : fmtNum(c.avg_g_per_bird, 1) }}</b> g/con/ngày</span>
         <span>Ghi {{ c.recorded_days }}/{{ c.series.length }} ngày</span>
         <span>Nước: <b :style="hasWater(c) ? 'color:#0f172a' : 'color:#94a3b8'">{{ hasWater(c) ? c.water_days + ' ngày' : 'chưa có' }}</b></span>
+        <span v-if="c.feed_cost && c.feed_cost.cost !== null" style="color:#047857"
+              :title="feedCostTitle(c)">💰 cám ~{{ fmtNum(c.feed_cost.cost) }} đ</span>
+        <span v-else-if="c.feed_cost" style="color:#94a3b8"
+              :title="feedCostTitle(c)">💰 cám chưa giá</span>
       </div>
 
       <!-- g/con/ngày theo ngày; gạch rỗng = ngày không ghi -->

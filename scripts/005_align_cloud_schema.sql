@@ -392,6 +392,7 @@ CREATE TABLE IF NOT EXISTS medications (
     unit VARCHAR(20),
     category VARCHAR(50),
     manufacturer VARCHAR(200),
+    packaging VARCHAR(100),
     price_per_unit DECIMAL(15,2),
     recommended_dose TEXT,
     note TEXT,

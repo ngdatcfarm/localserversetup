@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.server.routes.admin import build_cycle_report, DROP_RATIO, SPIKE_RATIO
+from src.server.routes.admin import build_cycle_report, DROP_RATIO, SPIKE_RATIO, feed_cost_est
 
 START = date(2026, 10, 1)
 TODAY = START + timedelta(days=13)  # cửa sổ 14 ngày
@@ -136,3 +136,47 @@ def test_day_window_cap_120():
     assert "[14, 30, 60, 90, 120]" in led
     med = (repo / "static" / "js" / "pages" / "admin-medications.js").read_text(encoding="utf-8")
     assert "[7, 14, 30, 60, 120]" in med
+
+
+# ── feed_cost_est (11/12: tiền cám ước tính theo đàn) ──────────────
+
+def _frow(cid, pid=None, ftid=None, kg=10.0):
+    return {"cycle_id": cid, "product_id": pid, "feed_type_id": ftid, "kg": kg}
+
+
+def test_feed_cost_product_priority():
+    rows = [_frow(1, pid=5, ftid=2, kg=10)]
+    prices = {5: {"price_per_kg": 12000, "price_source": "manual"}}
+    ft = {2: 15000.0}   # giá catalog PHẢI thua manual
+    out = feed_cost_est(rows, prices, ft, 11000)
+    assert out[1]["cost"] == 120000
+    assert out[1]["sources"] == ["manual"]
+    assert out[1]["unpriced_kg"] == 0
+
+
+def test_feed_cost_catalog_then_default_fallback():
+    rows = [_frow(1, pid=99, ftid=2, kg=4),    # pid 99 không giá → catalog
+            _frow(1, pid=None, ftid=None, kg=6)]  # không gì cả → default
+    out = feed_cost_est(rows, {}, {2: 13000.0}, 11000)
+    assert out[1]["cost"] == round(4 * 13000 + 6 * 11000)
+    assert out[1]["sources"] == ["catalog", "default"]
+
+
+def test_feed_cost_unpriced_bucket():
+    rows = [_frow(1, pid=None, ftid=None, kg=8), _frow(2, pid=7, kg=2)]
+    out = feed_cost_est(rows, {}, {}, None)
+    assert out[1]["cost"] == 0
+    assert out[1]["unpriced_kg"] == 8
+    assert out[2]["unpriced_kg"] == 2
+
+
+def test_feed_cost_skips_null_cycle_and_zero():
+    # cycle NULL và kg<=0 không tạo dòng — đừng chia ước tính cho khoảng trống
+    assert feed_cost_est([_frow(None, kg=5), _frow(1, kg=0)], {}, {}, 100) == {}
+
+
+def test_frontend_feed_cost_anchor():
+    repo = Path(__file__).resolve().parents[1]
+    js = (repo / "static" / "js" / "pages" / "admin-consumption.js").read_text(encoding="utf-8")
+    assert "Tiền cám ước tính" in js and "feedCostTitle" in js
+    assert "feed_cost" in js

@@ -11,7 +11,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.server.routes.admin import build_med_report, canonical_drug
+from src.server.routes.admin import (
+    build_med_report, canonical_drug, build_med_price_index,
+)
 
 TODAY = date(2026, 11, 26)
 SINCE = TODAY - timedelta(days=13)
@@ -97,3 +99,144 @@ def test_null_unit_bucket():
     rows = [_row(SINCE, custom="Khong unit", unit=None)]
     r = build_med_report(_cycle(), rows, SINCE, TODAY)
     assert r["drugs"][0]["unit"] == "-"
+
+
+# ── build_med_price_index (11/12: giá theo LOẠI thuốc) ─────────────
+
+def _med(mid, name, unit="g", price=None, product_id=None, unit_spec=None, packaging=None):
+    return {"id": mid, "name": name, "unit": unit, "price_per_unit": price,
+            "product_id": product_id, "unit_spec": unit_spec, "packaging": packaging}
+
+
+def _spec(pid, package_unit="chai", package_size=100, base_unit="ml",
+          dose_per_package=10, dose_unit="ml"):
+    return {"product_id": pid, "package_unit": package_unit,
+            "package_size": package_size, "base_unit": base_unit,
+            "dose_per_package": dose_per_package, "dose_unit": dose_unit}
+
+
+def test_price_direct_is_thuoc_source():
+    idx = build_med_price_index([_med(1, "Doxy", price=1500)], {}, {}, None)
+    e = idx["med:1"]
+    assert e["source"] == "thuoc" and e["per_base"] == 1500
+    assert idx["name:doxy"] is e
+
+
+def test_price_via_product_bridge():
+    prices = {7: {"price_per_kg": 100000, "price_source": "txn"}}
+    e = build_med_price_index([_med(2, "Men", unit="g", product_id=7)],
+                              [], prices, None)["med:2"]
+    assert e["per_base"] == 100.0          # 100.000 đ/kg → 100 đ/g
+    assert e["source"] == "txn"
+
+
+def test_med_default_only_for_g_ml_units():
+    meds = [_med(3, "Chai thuoc", unit="chai"), _med(4, "Bot g", unit="g")]
+    idx = build_med_price_index(meds, [], {}, 120000)
+    assert idx["med:3"]["per_base"] is None      # chai không dịch từ kg → không bịa
+    assert idx["med:3"]["source"] is None
+    assert idx["med:4"]["per_base"] == 120.0     # ÷1000
+    assert idx["med:4"]["source"] == "default"
+
+
+def test_per_package_from_unit_spec_text():
+    meds = [_med(5, "Thuoc túi", unit="g", price=200, unit_spec="Túi 100g")]
+    e = build_med_price_index(meds, [], {}, None)["med:5"]
+    assert e["per_package"] == 20000
+    assert e["package_unit"] == "túi"
+    # "Hộp 10 chai" — không suy được lượng lẻ → None, không bịa
+    meds2 = [_med(6, "Thuoc hop", unit="ml", price=500, unit_spec="Hộp 10 chai")]
+    assert build_med_price_index(meds2, [], {}, None)["med:6"]["per_package"] is None
+
+
+def test_per_dose_requires_dose_unit_match():
+    med = _med(7, "Vac-xin", unit="ml", price=50, product_id=9)
+    prices = {}
+    # dose_unit khớp base_unit → per_dose = per_package ÷ dose_per_package
+    specs_ok = [_spec(9, package_size=100, base_unit="ml", dose_per_package=10, dose_unit="ml")]
+    e = build_med_price_index([med], specs_ok, prices, None)["med:7"]
+    assert e["per_package"] == 5000 and e["per_dose"] == 500
+    # lệch (giọt ≠ ml) → None
+    specs_bad = [_spec(9, package_size=100, base_unit="ml", dose_per_package=10, dose_unit="giọt")]
+    e2 = build_med_price_index([med], specs_bad, prices, None)["med:7"]
+    assert e2["per_dose"] is None
+
+
+def test_garbage_unit_spec_does_not_crash():
+    meds = [_med(8, "Lang tung", unit="g", price=100, unit_spec="không ra số @@##")]
+    e = build_med_price_index(meds, [], {}, None)["med:8"]
+    assert e["per_base"] == 100 and e["per_package"] is None
+
+
+# ── build_med_report × price_index ─────────────────────────────
+
+def _entry(per_base=None, per_dose=None, base_unit="g", per_package=None,
+           package_unit=None, source="thuoc", med_id=1):
+    return {"med_id": med_id, "base_unit": base_unit, "per_base": per_base,
+            "per_package": per_package, "package_unit": package_unit,
+            "per_dose": per_dose, "source": source}
+
+
+def test_report_costs_g_ml_dose_and_unpriced():
+    idx = {
+        "med:10": _entry(per_base=200, med_id=10),                      # unit g
+        "med:11": _entry(per_base=50, base_unit="ml", per_dose=500, med_id=11),
+    }
+    rows = [
+        {**_row(SINCE, custom="Doxy", qty=100, unit="g"), "medication_id": 10},
+        {**_row(SINCE, custom="Men", qty=30, unit="ml"), "medication_id": 11},
+        {**_row(SINCE, custom="Men", qty=4, unit="liều"), "medication_id": 11},
+        {**_row(SINCE, custom="Lang tung", qty=7, unit="chai"), "medication_id": None},
+    ]
+    r = build_med_report(_cycle(), rows, SINCE, TODAY, price_index=idx)
+    by = {(d["drug"], d["unit"]): d for d in r["drugs"]}
+    assert by[("Doxy", "g")]["cost"] == 20000            # 100 × 200
+    assert by[("Men", "ml")]["cost"] == 1500             # 30 × 50
+    assert by[("Men", "liều")]["cost"] == 2000           # 4 × per_dose 500
+    assert by[("Lang tung", "chai")]["cost"] is None     # chai không suy được
+    assert r["cost_total"] == 20000 + 1500 + 2000
+    assert r["cost_unpriced"] == {"chai": 7.0}
+
+
+def test_report_price_lookup_by_name_fallback():
+    idx = {"name:timi": _entry(per_base=10, base_unit="ml", med_id=99)}
+    rows = [_row(SINCE, custom="Timi", qty=200, unit="ml")]   # không medication_id
+    r = build_med_report(_cycle(), rows, SINCE, TODAY, price_index=idx)
+    assert r["drugs"][0]["cost"] == 2000
+    assert r["drugs"][0]["price"]["med_id"] == 99
+
+
+def test_report_old_call_signature_still_works():
+    rows = [_row(SINCE, custom="Doxy", qty=100, unit="g")]
+    r = build_med_report(_cycle(), rows, SINCE, TODAY)     # không price_index
+    assert r["cost_total"] is None
+    assert r["cost_unpriced"] == {}
+    assert r["drugs"][0]["cost"] is None
+
+
+# ── Anchors: migration 138 + FE ────────────────────────────────
+
+def test_migration_138_packaging():
+    repo = Path(__file__).resolve().parents[1]
+    sql = (repo / "scripts" / "138_med_catalog_price.sql").read_text(encoding="utf-8")
+    assert "ALTER TABLE medications ADD COLUMN packaging VARCHAR(100)" in sql
+    assert "information_schema.columns" in sql        # idempotent
+    # cùng kelas lỗi CJK leak của 134/136 — migration không được lọt chữ Hán
+    assert not any('一' <= c <= '鿿' for c in sql)
+    # DDL gốc cũng phải có packaging (dựng DB mới không tái phát 500)
+    ddl = (repo / "scripts" / "005_align_cloud_schema.sql").read_text(encoding="utf-8")
+    assert "packaging VARCHAR(100)" in ddl
+    # medication_service ghi cột packaging — chống lệch schema/service tái phát
+    svc = (repo / "src" / "farm" / "medication_service.py").read_text(encoding="utf-8")
+    assert "packaging" in svc
+
+
+def test_frontend_price_view_anchors():
+    repo = Path(__file__).resolve().parents[1]
+    js = (repo / "static" / "js" / "pages" / "admin-medications.js").read_text(encoding="utf-8")
+    assert "Theo loại thuốc" in js and "Theo đàn" in js
+    assert "cfarm_admin_med_view" in js               # persist chế độ xem
+    assert "cf-modal-overlay" in js                   # modal giá đúng style guide
+    assert "confirm(" not in js and "alert(" not in js
+    assert "API.medications.update(" in js            # lưu giá qua catalog PUT
+    assert js.count("`") % 2 == 0                     # không lồng backtick bừa
