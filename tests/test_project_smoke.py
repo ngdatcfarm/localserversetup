@@ -461,3 +461,18 @@ def test_create_from_freetext_empty_name(monkeypatch):
     assert result["ok"] is False
     assert "bắt buộc" in result["message"]
     assert called["n"] == 0  # DB never touched
+
+
+def test_sensors_page_reads_per_device_not_per_barn():
+    """11/12: bảng Môi trường sao chép một bộ số cho cả 3 thiết bị cùng chuồng
+    vì getDeviceReadings lọc theo barn_id — phải khớp device_id, KPI chỉ tính
+    thiết bị online (metricSrc), và tab 'all' không dùng barns-temperature nữa."""
+    from pathlib import Path
+    js = (Path(__file__).resolve().parents[1] / "static" / "js" / "pages"
+          / "sensors.js").read_text(encoding="utf-8")
+    assert "r.device_id === device.id" in js
+    assert "r.barn_id === device.barn_id" not in js
+    assert "metricSrc" in js and "is_online" in js
+    assert "API.get('/api/sensors/barns-temperature')" not in js  # bỏ gộp 1 đại diện/chuồng
+    assert "ADC reading" not in js                # nhãn tĩnh vô nghĩa đã bỏ
+    assert not any('一' <= c <= '鿿' for c in js)  # CJK guard

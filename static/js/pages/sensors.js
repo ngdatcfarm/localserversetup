@@ -140,37 +140,53 @@ export default{
 
         const metrics = computed(() => {
             const avg = (rows) => rows.length ? rows.reduce((s, r) => s + r.value, 0) / rows.length : null;
-            const temps = filteredReadings.value.filter(r => r.sensor_type === 'temperature');
-            const humids = filteredReadings.value.filter(r => r.sensor_type === 'humidity');
-            const mq135 = filteredReadings.value.filter(r => r.sensor_type === 'mq135_raw');
-            const mq137 = filteredReadings.value.filter(r => r.sensor_type === 'mq137_raw');
+            const temps = metricSrc('temperature');
+            const humids = metricSrc('humidity');
+            const mq135 = metricSrc('mq135_raw');
+            const mq137 = metricSrc('mq137_raw');
+            const tv = avg(temps.rows), hv = avg(humids.rows);
+            const g135 = avg(mq135.rows), g137 = avg(mq137.rows);
             return [
-                { type: 'temp', label: 'Nhiệt độ', icon: '🌡️', value: avg(temps), unit: '°C',
-                  statusLabel: avg(temps) > 35 ? 'Nóng gây gát' : avg(temps) < 16 ? 'Quá lạnh' : 'Bình thường',
-                  statusClass: avg(temps) > 35 ? 'badge-red' : avg(temps) < 16 ? 'badge-yellow' : 'badge-green',
+                { type: 'temp', label: 'Nhiệt độ', icon: '🌡️', value: tv, note: temps.note, unit: '°C',
+                  statusLabel: tv > 35 ? 'Nóng gây gát' : tv < 16 ? 'Quá lạnh' : 'Bình thường',
+                  statusClass: tv > 35 ? 'badge-red' : tv < 16 ? 'badge-yellow' : 'badge-green',
                   color: '#ef4444' },
-                { type: 'humid', label: 'Độ ẩm', icon: '💧', value: avg(humids), unit: '%',
-                  statusLabel: avg(humids) > 85 ? 'Quá ẩm' : avg(humids) < 40 ? 'Hán khô' : 'An sinh tốt',
-                  statusClass: (avg(humids) > 85 || avg(humids) < 40) ? 'badge-yellow' : 'badge-green',
+                { type: 'humid', label: 'Độ ẩm', icon: '💧', value: hv, note: humids.note, unit: '%',
+                  statusLabel: hv > 85 ? 'Quá ẩm' : hv < 40 ? 'Hán khô' : 'An sinh tốt',
+                  statusClass: (hv > 85 || hv < 40) ? 'badge-yellow' : 'badge-green',
                   color: '#3b82f6' },
-                { type: 'mq135', label: 'MQ135 Amoniac', icon: '🧪', value: avg(mq135), unit: 'ADC',
-                  statusLabel: avg(mq135) > 1500 ? 'Nguy kịch' : avg(mq135) > 1000 ? 'Cảnh báo' : 'An toàn',
-                  statusClass: avg(mq135) > 1500 ? 'badge-red' : avg(mq135) > 1000 ? 'badge-yellow' : 'badge-green',
+                { type: 'mq135', label: 'MQ135 Amoniac', icon: '🧪', value: g135, note: mq135.note, unit: 'ADC',
+                  statusLabel: g135 > 1500 ? 'Nguy kịch' : g135 > 1000 ? 'Cảnh báo' : 'An toàn',
+                  statusClass: g135 > 1500 ? 'badge-red' : g135 > 1000 ? 'badge-yellow' : 'badge-green',
                   color: '#f59e0b' },
-                { type: 'mq137', label: 'MQ137 Hydro Sunfua', icon: '💨', value: avg(mq137), unit: 'ADC',
-                  statusLabel: avg(mq137) > 400 ? 'Quá định mức' : 'An toàn',
-                  statusClass: avg(mq137) > 400 ? 'badge-red' : 'badge-green',
+                { type: 'mq137', label: 'MQ137 Hydro Sunfua', icon: '💨', value: g137, note: mq137.note, unit: 'ADC',
+                  statusLabel: g137 > 400 ? 'Quá định mức' : 'An toàn',
+                  statusClass: g137 > 400 ? 'badge-red' : 'badge-green',
                   color: '#a855f7' },
             ];
         });
 
         // ── Helpers ────────────────────────────────────
         function getDeviceReadings(device) {
+            // Theo THIẾT BỊ, không theo chuồng — nhiều cảm biến cùng một chuồng
+            // mỗi con có số riêng; lọc barn_id làm cả bảng sao chép một hàng.
             const readings = {};
             filteredReadings.value
-                .filter(r => r.barn_id === device.barn_id)
+                .filter(r => r.device_id === device.id)
                 .forEach(r => { readings[r.sensor_type] = r; });
             return readings;
+        }
+
+        // Ghi đọc dùng cho card KPI: chỉ lấy từ thiết bị ONLINE; không con nào
+        // online thì mới dùng số gần nhất của thiết bị offline (cờ cũ).
+        function metricSrc(sensorType) {
+            const all = filteredReadings.value.filter(r => r.sensor_type === sensorType);
+            const onlineIds = new Set(
+                filteredDevices.value.filter(d => d.is_online).map(d => d.id));
+            const fresh = all.filter(r => onlineIds.has(r.device_id));
+            return fresh.length
+                ? { rows: fresh, note: fresh.length + ' sensor online' }
+                : { rows: all, note: all.length ? '⚠ thiết bị offline — số gần nhất' : 'chưa có dữ liệu' };
         }
 
         function isRecent(time) {
@@ -230,28 +246,12 @@ export default{
 
         async function loadReadings() {
             try {
+                // Luôn theo THIẾT BỊ (sensor_latest có sẵn device_id) — tab
+                // 'all' từng dùng barns-temperature (1 đại diện/chuồng) khiến
+                // bảng sao chép số của con khác sang mình.
                 const tab = effectiveTab.value;
-                if (tab === 'all') {
-                    const data = await API.get('/api/sensors/barns-temperature');
-                    const transformed = [];
-                    if (Array.isArray(data)) {
-                        data.forEach(barn => {
-                            if (barn.temperature != null) transformed.push({
-                                device_id: barn.device_id, device_name: barn.device_name || barn.barn_name,
-                                barn_id: barn.barn_id, sensor_type: 'temperature',
-                                value: barn.temperature, unit: '°C', time: barn.time,
-                            });
-                            if (barn.humidity != null) transformed.push({
-                                device_id: barn.device_id, device_name: barn.device_name || barn.barn_name,
-                                barn_id: barn.barn_id, sensor_type: 'humidity',
-                                value: barn.humidity, unit: '%', time: barn.time,
-                            });
-                        });
-                    }
-                    latestReadings.value = transformed;
-                } else {
-                    latestReadings.value = await API.sensors.latest(`?barn_id=${tab}`);
-                }
+                latestReadings.value = await API.sensors.latest(
+                    tab === 'all' ? '' : `?barn_id=${tab}`);
             } catch (e) {
                 latestReadings.value = [];
             }
@@ -471,7 +471,7 @@ export default{
                         {{ fmtVal(m.value, 1) }}
                         <span class="text-lg font-normal">{{ m.unit }}</span>
                     </div>
-                    <div class="text-xs text-muted mt-1">ADC reading</div>
+                    <div class="text-xs text-muted mt-1">{{ m.note }}</div>
                 </div>
             </div>
 
