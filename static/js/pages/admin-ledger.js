@@ -111,7 +111,7 @@ export default {
 <div>
   <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
     <div class="flex gap-1">
-      <button v-for="d in [14, 30, 60, 90]" :key="d" @click="setDays(d)"
+      <button v-for="d in [14, 30, 60, 90, 120]" :key="d" @click="setDays(d)"
               class="btn btn-sm" :class="days === d ? 'btn-primary' : 'btn-secondary'">{{ d }} ngày</button>
     </div>
     <button @click="load" class="btn btn-ghost btn-sm" :disabled="refreshing" title="Làm mới">

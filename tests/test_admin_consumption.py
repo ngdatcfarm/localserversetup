@@ -119,3 +119,17 @@ def test_water_days_counted():
     r = build_cycle_report(_cycle(), feeds, waters, {}, {}, START, TODAY)
     assert r["water_days"] == 2
     assert "no_water_data" not in r["flags"]
+
+
+def test_day_window_cap_120():
+    """11/12: đàn nuôi quá 90 ngày → trần cửa sổ /consumption (60) và
+    /warehouse-overview (90) nâng lên 120, nút FE tương ứng."""
+    repo = Path(__file__).resolve().parents[1]
+    src = (repo / "src" / "server" / "routes" / "admin.py").read_text(encoding="utf-8")
+    assert "days = max(3, min(days, 120))" in src          # consumption
+    assert "days = max(1, min(days, 120))" in src          # warehouse-overview
+    assert "days = max(3, min(days, 60))" not in src       # hết trần cũ 60
+    fe = (repo / "static" / "js" / "pages" / "admin-consumption.js").read_text(encoding="utf-8")
+    assert "[7, 14, 30, 60, 120]" in fe
+    led = (repo / "static" / "js" / "pages" / "admin-ledger.js").read_text(encoding="utf-8")
+    assert "[14, 30, 60, 90, 120]" in led

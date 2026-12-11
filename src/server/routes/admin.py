@@ -254,7 +254,7 @@ async def warehouse_overview(days: int = 7):
     - Lớp barn: care_feeds.barn_id (luôn có) ↔ warehouses.barn_id — phát hiện
       "ghi cho ăn mà kho không nhúc nhích" ở cấp kho, không cần product map.
     """
-    days = max(1, min(days, 90))
+    days = max(1, min(days, 120))  # 11/12: đàn nuôi quá 90 ngày → trần 120 (khớp /analysis)
     today = now_hcm().date()
     since = today - timedelta(days=days - 1)
 
@@ -527,7 +527,7 @@ def build_cycle_report(cycle: dict, feed_map: dict, water_map: dict,
 @router.get("/consumption")
 async def consumption(days: int = 14):
     """Dải đo tiêu thụ theo đàn đang nuôi: g/con/ngày, thụt/nhảy, đứt ghi, phủ nước."""
-    days = max(3, min(days, 60))
+    days = max(3, min(days, 120))  # 11/12: đàn nuôi quá 90 ngày → trần 120
     today = now_hcm().date()
     since = today - timedelta(days=days - 1)
 

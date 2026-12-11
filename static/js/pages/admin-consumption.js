@@ -116,7 +116,7 @@ export default {
     <h2 class="page-title">📉 Admin · Tiêu thụ</h2>
     <div class="flex items-center gap-2">
       <div class="flex gap-1">
-        <button v-for="d in [7, 14, 30]" :key="d" @click="setDays(d)"
+        <button v-for="d in [7, 14, 30, 60, 120]" :key="d" @click="setDays(d)"
                 class="btn btn-sm" :class="days === d ? 'btn-primary' : 'btn-secondary'">{{ d }} ngày</button>
       </div>
       <button @click="load" class="btn btn-ghost btn-sm" :disabled="refreshing" title="Làm mới">
