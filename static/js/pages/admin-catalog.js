@@ -71,22 +71,26 @@ export default {
         }
 
         // ── Khối 3: quy cách đơn vị (medication_unit_specs) ──
+        // 139: spec gắn THẲNG vào loại thuốc (medication_id) — thuốc chưa nối
+        // kho vẫn khai quy cách được; chọn 1 trong 2 target
         const specForm = ref({
-            product_id: '', package_unit: 'chai', package_size: '',
+            product_id: '', medication_id: '', package_unit: 'chai', package_size: '',
             base_unit: 'ml', dose_per_package: '', notes: '',
         });
         const specSaving = ref(false);
 
         async function createSpec() {
             const f = specForm.value;
-            const pid = Number(f.product_id);
+            const pid = Number(f.product_id) || null;
+            const mid = Number(f.medication_id) || null;
             const size = Number(f.package_size);
-            if (!pid) { showToast('⚠️ Chọn sản phẩm', 'error'); return; }
+            if (!pid && !mid) { showToast('⚠️ Chọn sản phẩm HOẶC thuốc', 'error'); return; }
+            if (pid && mid) { showToast('⚠️ Chỉ chọn 1 trong 2: sản phẩm hoặc thuốc', 'error'); return; }
             if (!(size > 0)) { showToast('⚠️ Cỡ đóng gói phải > 0', 'error'); return; }
             specSaving.value = true;
             try {
                 await API.admin.createSpec({
-                    product_id: pid,
+                    product_id: pid, medication_id: mid,
                     package_unit: f.package_unit,
                     package_size: size,
                     base_unit: f.base_unit,
@@ -95,7 +99,8 @@ export default {
                     active: true,
                 });
                 showToast('Đã thêm quy cách ' + f.package_unit);
-                specForm.value = { ...specForm.value, product_id: '', package_size: '', dose_per_package: '', notes: '' };
+                specForm.value = { ...specForm.value, product_id: '', medication_id: '',
+                                   package_size: '', dose_per_package: '', notes: '' };
                 await load();
             } catch (e) {
                 showToast('⚠️ ' + e.message, 'error');
@@ -424,18 +429,23 @@ export default {
       <h3 class="font-semibold text-primary mb-1">📐 Đơn vị thuốc</h3>
       <p class="text-xs text-gray-500 mb-3">
         Quy cách đóng gói (1 chai = 100 ml, 1 gói = 50 g…) — dùng để quy đổi đơn giá
-        và liều. Đơn vị phải thuộc allowlist, mỗi sản phẩm × quy cách là duy nhất.
+        và liều. Gắn theo <b>sản phẩm kho</b> hoặc thẳng theo <b>loại thuốc</b> (thuốc
+        chưa nối kho vẫn khai được — gán nhanh trong tab Thuốc). Đơn vị thuộc allowlist,
+        mỗi target × quy cách là duy nhất.
       </p>
 
       <div class="overflow-x-auto mb-4">
         <table class="cf-inv-stock-table">
           <thead><tr>
-            <th>Sản phẩm</th><th>Quy cách</th><th class="text-right">Cỡ gói</th>
+            <th>Sản phẩm / Thuốc</th><th>Quy cách</th><th class="text-right">Cỡ gói</th>
             <th class="text-right">Liều/gói</th><th>Ghi chú</th><th></th>
           </tr></thead>
           <tbody>
             <tr v-for="s in data.unit_specs" :key="s.id" :class="s.active ? '' : 'opacity-50'">
-              <td class="font-medium">{{ s.product_name }}</td>
+              <td class="font-medium">{{ s.medication_name || s.product_name }}
+                <span v-if="s.medication_id" class="badge badge-blue ml-1"
+                      title="Quy cách gắn thẳng vào danh mục thuốc — không cần nối kho">thuốc</span>
+              </td>
               <td><span class="badge badge-blue">{{ s.package_unit }}</span></td>
               <td class="text-right" style="white-space:nowrap">{{ fmtNum(s.package_size, s.package_size >= 100 ? 0 : 1) }} {{ s.base_unit }}</td>
               <td class="text-right">
@@ -457,10 +467,17 @@ export default {
         <div class="text-xs font-medium text-gray-500 mb-2">Thêm quy cách</div>
         <div class="flex flex-wrap items-end gap-2">
           <div>
-            <label class="cf-label">Sản phẩm</label>
+            <label class="cf-label">Sản phẩm kho</label>
             <select v-model="specForm.product_id" class="cf-input text-sm" style="min-width:11rem">
               <option value="">— chọn —</option>
               <option v-for="p in medProducts" :key="p.id" :value="p.id">{{ p.name }}</option>
+            </select>
+          </div>
+          <div>
+            <label class="cf-label">…hoặc thuốc (danh mục)</label>
+            <select v-model="specForm.medication_id" class="cf-input text-sm" style="min-width:11rem">
+              <option value="">— chọn —</option>
+              <option v-for="m in data.medications" :key="m.id" :value="m.id">{{ m.name }}</option>
             </select>
           </div>
           <div>

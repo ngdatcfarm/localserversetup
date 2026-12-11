@@ -697,7 +697,9 @@ def build_med_price_index(meds, specs, product_prices, med_default):
     """Pure — testable. Định giá từng LOẠI thuốc → suy đ/lẻ · đ/gói · đ/liều.
 
     meds:            [{id, name, unit, unit_spec, packaging, price_per_unit, product_id}]
-    specs:           medication_unit_specs rows (theo product_id)
+    specs:           medication_unit_specs rows — gắn thẳng theo medication_id
+                     (ưu tiên) hoặc bắc qua product_id (139: thuốc chưa nối kho
+                     vẫn khai được quy cách)
     product_prices:  resolve_prices output {pid: {price_per_kg, price_source, …}}
     med_default:     float | None (đ/kg, admin_settings.med_price_default)
     → {'med:<id>': entry, 'name:<lower>': entry};
@@ -706,10 +708,12 @@ def build_med_price_index(meds, specs, product_prices, med_default):
     Nguồn per_base, ưu tiên: medications.price_per_unit ('thuoc') →
     product bắc qua price_per_kg (nhãn resolver) → med_default (chỉ g/ml/kg)."""
     by_product: dict = {}
+    by_med: dict = {}
     for s in specs or []:
-        pid = s.get("product_id")
-        if pid is not None:
-            by_product.setdefault(pid, []).append(s)
+        if s.get("medication_id") is not None:
+            by_med.setdefault(s["medication_id"], []).append(s)
+        elif s.get("product_id") is not None:
+            by_product.setdefault(s["product_id"], []).append(s)
 
     out: dict = {}
     for m in meds or []:
@@ -734,8 +738,9 @@ def build_med_price_index(meds, specs, product_prices, med_default):
             if per_base is not None:
                 source = "default"
 
+        # spec gắn thẳng thuốc thắng spec qua product (139)
         spec = None
-        for s in by_product.get(pid, []):
+        for s in by_med.get(mid, []) + by_product.get(pid, []):
             if _norm_med_unit(s.get("base_unit")) == base_unit:
                 spec = s
                 break
@@ -930,8 +935,8 @@ async def medications(days: int = 14):
         """SELECT id, name, unit, unit_spec, packaging, price_per_unit, product_id
            FROM medications WHERE status = 'active'""")
     spec_rows = await db.fetch(
-        """SELECT product_id, package_unit, package_size, base_unit,
-                  dose_per_package, dose_unit
+        """SELECT id, medication_id, product_id, package_unit, package_size,
+                  base_unit, dose_per_package, dose_unit
            FROM medication_unit_specs WHERE COALESCE(active, TRUE)""")
     prices, _, med_default = await _load_price_context()
     price_index = build_med_price_index(
@@ -975,6 +980,7 @@ async def medications(days: int = 14):
         "cycles": reports,
         "by_drug": by_drug_list,
         "medications": [dict(r) for r in med_rows],
+        "unit_specs": [dict(r) for r in spec_rows],
         "price_note": "Tiền thuốc là ước tính lúc hiển thị — sửa giá hôm nay, mọi đàn "
                       "trong cửa sổ tính lại. Đơn giá gắn theo LOẠI thuốc (đ/đơn vị lẻ "
                       "g·ml·chai…); quy cách/liều lấy từ unit_spec + tab Danh mục, "
@@ -1686,7 +1692,10 @@ class MappingIn(BaseModel):
 
 
 class UnitSpecIn(BaseModel):
-    product_id: int = Field(..., gt=0)
+    # 139: spec gắn THẲNG vào thuốc (medication_id) — 20/24 loại chưa bắc
+    # sản phẩm kho vẫn khai quy cách được; đúng MỘT trong hai target
+    product_id: Optional[int] = Field(None, gt=0)
+    medication_id: Optional[int] = Field(None, gt=0)
     package_unit: str = Field(..., min_length=1, max_length=50)
     package_size: float = Field(..., gt=0)
     base_unit: str = Field(..., min_length=1, max_length=20)
@@ -1774,11 +1783,14 @@ async def get_catalog():
                       AND c.med_date <= $2::date) AS usage_90d
            FROM medications m WHERE m.status = 'active' ORDER BY m.name""", since90, today)
     specs = await db.fetch(
-        """SELECT s.id, s.product_id, p.name AS product_name, s.package_unit,
+        """SELECT s.id, s.product_id, p.name AS product_name,
+                  s.medication_id, m.name AS medication_name, s.package_unit,
                   s.package_size, s.base_unit, s.dose_per_package, s.dose_unit,
                   s.notes, s.active
-           FROM medication_unit_specs s JOIN products p ON p.id = s.product_id
-           ORDER BY p.name, s.package_unit""")
+           FROM medication_unit_specs s
+           LEFT JOIN products p ON p.id = s.product_id
+           LEFT JOIN medications m ON m.id = s.medication_id
+           ORDER BY COALESCE(m.name, p.name), s.package_unit""")
     warehouses = await db.fetch(
         """SELECT w.id, w.code, w.name, w.warehouse_type, w.barn_id, w.is_central, w.active
            FROM warehouses w WHERE w.active = TRUE
@@ -1847,21 +1859,30 @@ async def put_mapping(req: MappingIn):
 
 @router.post("/unit-specs")
 async def create_unit_spec(req: UnitSpecIn):
+    if (req.product_id is None) == (req.medication_id is None):
+        raise HTTPException(400, "Cần đúng một target: product_id HOẶC medication_id")
     pu, bu = _validate_spec_fields(req.package_unit, req.base_unit)
-    prod = await db.fetchrow("SELECT id, name FROM products WHERE id = $1", req.product_id)
-    if not prod:
-        raise HTTPException(404, f"Không tìm thấy sản phẩm #{req.product_id}")
+    if req.medication_id is not None:
+        owner = await db.fetchrow("SELECT id, name FROM medications WHERE id = $1",
+                                  req.medication_id)
+        if not owner:
+            raise HTTPException(404, f"Không tìm thấy thuốc #{req.medication_id}")
+    else:
+        owner = await db.fetchrow("SELECT id, name FROM products WHERE id = $1",
+                                  req.product_id)
+        if not owner:
+            raise HTTPException(404, f"Không tìm thấy sản phẩm #{req.product_id}")
     try:
         row = await db.fetchrow(
             """INSERT INTO medication_unit_specs
-            (product_id, package_unit, package_size, base_unit, dose_per_package,
-             dose_unit, notes, active)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *""",
-            req.product_id, pu, req.package_size, bu, req.dose_per_package,
-            req.dose_unit, req.notes, req.active)
+            (product_id, medication_id, package_unit, package_size, base_unit,
+             dose_per_package, dose_unit, notes, active)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *""",
+            req.product_id, req.medication_id, pu, req.package_size, bu,
+            req.dose_per_package, req.dose_unit, req.notes, req.active)
     except Exception as e:
         if "unique" in str(e).lower():
-            raise HTTPException(409, f"'{prod['name']}' đã có quy cách '{pu}'")
+            raise HTTPException(409, f"'{owner['name']}' đã có quy cách '{pu}'")
         raise
     return {"ok": True, "spec": dict(row)}
 

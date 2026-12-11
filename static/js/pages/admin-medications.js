@@ -49,7 +49,7 @@ export default {
                 data.value = await API.admin.medications(days.value);
             } catch (e) {
                 error.value = e.message;
-                if (data.value === null) data.value = { cycles: [], by_drug: [], medications: [] };
+                if (data.value === null) data.value = { cycles: [], by_drug: [], medications: [], unit_specs: [] };
             } finally {
                 refreshing.value = false;
                 loading.value = false;
@@ -120,6 +120,7 @@ export default {
             priceHint.value = g.price || null;
             priceInput.value = row.price_per_unit != null ? String(row.price_per_unit) : '';
             priceMsg.value = '';
+            fillSpecForm(row);
         }
         async function savePrice() {
             if (!priceMed.value) return;
@@ -140,11 +141,69 @@ export default {
             }
         }
 
+        // ── Quy cách gắn THẲNG theo thuốc (139) — chưa nối kho vẫn khai được ──
+        const SPEC_PKG = ['chai', 'lọ', 'túi', 'viên', 'ống', 'gói', 'bao'];
+        const SPEC_BASE = ['ml', 'g', 'kg', 'lít', 'liều'];
+        const specForm = ref({ package_unit: 'gói', package_size: '', base_unit: 'g',
+                               dose_per_package: '' });
+        const specId = ref(null);          // có id → PUT sửa, không → POST tạo theo medication_id
+        const specSaving = ref(false);
+        const specMsg = ref('');
+        const specFallback = ref(null);    // spec qua product bắc (chỉ đọc, sửa ở Danh mục)
+
+        function medSpecOf(med) {
+            const specs = (data.value && data.value.unit_specs) || [];
+            const direct = specs.find(s => s.medication_id === med.id);
+            const viaProduct = !direct && med.product_id
+                ? specs.find(s => s.product_id === med.product_id) : null;
+            return { direct: direct || null, viaProduct: viaProduct || null };
+        }
+        function fillSpecForm(med) {
+            const { direct, viaProduct } = medSpecOf(med);
+            specId.value = direct ? direct.id : null;
+            specFallback.value = !direct ? viaProduct : null;
+            const src = direct || viaProduct;
+            specForm.value = src
+                ? { package_unit: src.package_unit || 'gói',
+                    package_size: src.package_size != null ? String(src.package_size) : '',
+                    base_unit: src.base_unit || 'g',
+                    dose_per_package: src.dose_per_package != null ? String(src.dose_per_package) : '' }
+                : { package_unit: 'gói', package_size: '', base_unit: 'g', dose_per_package: '' };
+            specMsg.value = '';
+        }
+        async function saveSpec() {
+            if (!priceMed.value) return;
+            const f = specForm.value;
+            const size = Number(f.package_size);
+            if (!(size > 0)) { specMsg.value = 'Cỡ gói phải > 0'; return; }
+            specSaving.value = true;
+            specMsg.value = '';
+            const dose = f.dose_per_package === '' ? null : Number(f.dose_per_package);
+            const body = {
+                package_unit: f.package_unit, package_size: size, base_unit: f.base_unit,
+                dose_per_package: dose,
+                // backend chỉ suy đ/liều khi dose_unit khớp base_unit
+                dose_unit: dose ? f.base_unit : null,
+            };
+            try {
+                if (specId.value) await API.admin.updateSpec(specId.value, body);
+                else await API.admin.createSpec({ ...body, medication_id: priceMed.value.id, active: true });
+                priceMed.value = null;
+                await load();
+            } catch (e) {
+                specMsg.value = e.message || 'Lưu thất bại';
+            } finally {
+                specSaving.value = false;
+            }
+        }
+
         onMounted(load);
 
         return { data, loading, refreshing, error, days, setDays, load, cycles, byDrug, kpi,
                  open, toggle, fmtQty, fmtMoney, priceLine, view, setView,
                  priceMed, priceHint, priceInput, priceSaving, priceMsg, openPrice, savePrice,
+                 specForm, specId, specSaving, specMsg, specFallback, saveSpec,
+                 SPEC_PKG, SPEC_BASE,
                  TYPE_LABEL, TYPE_BADGE, SRC_LABEL, SRC_BADGE, fmtNum };
     },
     template: `
@@ -263,7 +322,8 @@ export default {
         </div>
         <div class="mt-2 text-xs text-gray-400">
           Bảng gồm <b>toàn bộ danh mục thuốc</b> — thuốc chưa dùng (badge xám) vẫn gán được giá trước.
-          Sắp theo tiền giảm dần. Giá suy đ/gói · đ/liều từ unit_spec + quy cách (tab Danh mục) — thiếu thì "—".
+          Sắp theo tiền giảm dần. Giá suy đ/gói · đ/liều từ quy cách khai ngay trong modal ✏️
+          (hoặc unit_spec / tab Danh mục) — thiếu thì "—".
           (Form "Điền giá" dưới Kế toán chỉ phủ sản phẩm kho; giá thuốc nằm ở đây.)
         </div>
       </div>
@@ -366,10 +426,40 @@ export default {
           Đang suy ra:
           <template v-if="priceHint.per_package">≈{{ fmtMoney(priceHint.per_package) }} đ/{{ priceHint.package_unit || 'gói' }}</template>
           <template v-if="priceHint.per_dose"> · ≈{{ fmtMoney(priceHint.per_dose) }} đ/liều</template>
-          — khai quy cách/liều ở tab <b>Danh mục</b>.
         </p>
         <p class="text-xs text-gray-400">Nhập 0 = xóa giá. Sửa hôm nay → tính lại toàn cửa sổ (VND là ước tính).</p>
         <p v-if="priceMsg" class="text-xs" style="color:#b91c1c">⚠️ {{ priceMsg }}</p>
+
+        <div class="pt-2" style="border-top:1px solid #e2e8f0">
+          <div class="text-xs font-medium text-gray-500 mb-2">
+            📐 Quy cách đóng gói <span v-if="specId" class="badge badge-gray">đang sửa spec #{specId}</span>
+          </div>
+          <p v-if="specFallback" class="text-xs mb-2" style="color:#b45309">
+            Đang dùng spec của sản phẩm bắc: 1 {{ specFallback.package_unit }} =
+            {{ fmtNum(specFallback.package_size, 1) }} {{ specFallback.base_unit }}
+            <template v-if="specFallback.dose_per_package"> · {{ specFallback.dose_per_package }} liều</template>
+            — sửa/xóa ở tab Danh mục, hoặc khai spec riêng theo thuốc bên dưới (ưu tiên cao hơn).
+          </p>
+          <div class="flex flex-wrap items-end gap-2">
+            <select v-model="specForm.package_unit" class="cf-input text-sm" style="width:5.5rem">
+              <option v-for="u in SPEC_PKG" :key="u" :value="u">{{ u }}</option>
+            </select>
+            <input v-model="specForm.package_size" type="number" min="0" step="any"
+                   class="cf-input text-sm" style="width:6rem" placeholder="100">
+            <select v-model="specForm.base_unit" class="cf-input text-sm" style="width:5rem">
+              <option v-for="u in SPEC_BASE" :key="u" :value="u">{{ u }}</option>
+            </select>
+            <input v-model="specForm.dose_per_package" type="number" min="0" step="1"
+                   class="cf-input text-sm" style="width:5.5rem" placeholder="liều/gói">
+            <button @click="saveSpec" :disabled="specSaving" class="btn btn-secondary btn-sm flex-1">
+              {{ specSaving ? 'Đang lưu...' : (specId ? 'Cập nhật quy cách' : '+ Thêm quy cách') }}
+            </button>
+          </div>
+          <p class="text-xs text-gray-400 mt-1">
+            1 [gói] = [ cỡ ] [ đơn vị gốc ] · liều/gói (tùy chọn) → suy đ/gói · đ/liều.
+          </p>
+          <p v-if="specMsg" class="text-xs" style="color:#b91c1c">⚠️ {{ specMsg }}</p>
+        </div>
       </div>
       <div class="cf-modal-footer">
         <button @click="priceMed = null" class="btn btn-ghost flex-1">Hủy</button>

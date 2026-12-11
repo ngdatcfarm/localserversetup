@@ -214,6 +214,31 @@ def test_report_old_call_signature_still_works():
     assert r["drugs"][0]["cost"] is None
 
 
+# ── spec gắn THẲNG theo thuốc (139 — thuốc chưa nối kho vẫn có đ/gói · đ/liều) ──
+
+def test_med_linked_spec_without_product_bridge():
+    med = _med(20, "Ambro", unit="g", price=200)          # product_id=None — chưa nối
+    specs = [{"medication_id": 20, "product_id": None, "package_unit": "gói",
+              "package_size": 100, "base_unit": "g",
+              "dose_per_package": 10, "dose_unit": "g"}]
+    e = build_med_price_index([med], specs, {}, None)["med:20"]
+    assert e["per_package"] == 20000                       # 200 đ/g × 100 g
+    assert e["per_dose"] == 2000                           # ÷ 10 liều
+    assert e["package_unit"] == "gói"
+
+
+def test_med_linked_spec_beats_product_spec():
+    med = _med(21, "Doxy", unit="g", price=100, product_id=5)
+    specs = [
+        {"medication_id": None, "product_id": 5, "package_unit": "gói",
+         "package_size": 500, "base_unit": "g", "dose_per_package": None, "dose_unit": None},
+        {"medication_id": 21, "product_id": None, "package_unit": "gói",
+         "package_size": 50, "base_unit": "g", "dose_per_package": None, "dose_unit": None},
+    ]
+    e = build_med_price_index([med], specs, {}, None)["med:21"]
+    assert e["per_package"] == 5000                        # thắng: spec gắn thuốc (50g)
+
+
 # ── merge_med_catalog (11/12: cả danh mục gán được giá, không chỉ thuốc đã dùng) ──
 
 def test_catalog_merge_adds_unused_with_price():
@@ -261,6 +286,30 @@ def test_migration_138_packaging():
     # medication_service ghi cột packaging — chống lệch schema/service tái phát
     svc = (repo / "src" / "farm" / "medication_service.py").read_text(encoding="utf-8")
     assert "packaging" in svc
+
+
+def test_migration_139_spec_medication_link():
+    repo = Path(__file__).resolve().parents[1]
+    sql = (repo / "scripts" / "139_spec_medication_link.sql").read_text(encoding="utf-8")
+    assert "ADD COLUMN medication_id INTEGER REFERENCES medications(id)" in sql
+    assert "information_schema.columns" in sql            # idempotent
+    assert "WHERE medication_id IS NOT NULL" in sql       # unique partial (med × pkg)
+    assert "ILIKE '%test%'" in sql                        # dọn rác Test Thuoc
+    assert not any('一' <= c <= '鿿' for c in sql)         # CJK guard
+    py = (repo / "src" / "server" / "routes" / "admin.py").read_text(encoding="utf-8")
+    assert "medication_id: Optional[int] = Field(None, gt=0)" in py   # UnitSpecIn nới target
+    assert "Cần đúng một target" in py
+
+
+def test_frontend_spec_modal_anchors():
+    repo = Path(__file__).resolve().parents[1]
+    js = (repo / "static" / "js" / "pages" / "admin-medications.js").read_text(encoding="utf-8")
+    assert "Quy cách đóng gói" in js and "saveSpec" in js
+    assert "medication_id: priceMed.value.id" in js       # POST spec thẳng theo thuốc
+    assert "API.admin.updateSpec(" in js and "API.admin.createSpec(" in js
+    cat = (repo / "static" / "js" / "pages" / "admin-catalog.js").read_text(encoding="utf-8")
+    assert "s.medication_name || s.product_name" in cat   # khối 3 hiển thị thuốc
+    assert "specForm.medication_id" in cat
 
 
 def test_frontend_price_view_anchors():
