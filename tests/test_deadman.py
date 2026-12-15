@@ -111,13 +111,29 @@ def test_activate_boost_continuous_gets_4h_backstop():
     assert c._boost[49]["ack_at"] is not None
 
 
-def test_activate_boost_rejects_over_4h():
+def test_activate_boost_rejects_over_12h():
+    # BOOST_MAX_DURATION_S nới 4h → 12h (2026-12-15) — boundary mới 43200s.
     c = _mk_controllers()
     try:
-        asyncio.run(c.activate_boost(49, duration_s=14401, power_pct=90))
+        asyncio.run(c.activate_boost(49, duration_s=43201, power_pct=90))
         assert False, "expected ValueError"
     except ValueError:
         pass
+
+
+def test_activate_boost_cancel_path_ignores_power_pct():
+    """Regression: cancelBoost() FE gọi boost(0, 0) — service phải trả về
+    boost_active=False chứ KHÔNG raise "power_pct must be 1..100".
+    Bug cũ: validate power_pct TRƯỚC duration_s==0 branch → cancel 500."""
+    c = _mk_controllers()
+    # Activate trước để có state cần cancel.
+    asyncio.run(c.activate_boost(49, duration_s=60, power_pct=95))
+    assert 49 in c._boost
+    # Cancel: duration_s=0, power_pct=0 → phải ok.
+    state = asyncio.run(c.activate_boost(49, duration_s=0, power_pct=0))
+    assert state["boost_active"] is False
+    assert state["seconds_remaining"] == 0
+    assert 49 not in c._boost
 
 
 def test_activate_boost_supersedes_standby():

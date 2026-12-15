@@ -197,7 +197,8 @@ class FallbackDeltaSet(BaseModel):
 
 class BoostRequest(BaseModel):
     """Preheat boost request (S4, 2026-12-06 — envelope widened from ≤60s
-    to ≤4h, plus a continuous mode with a deadman).
+    to ≤4h; 2026-12-15 widened further to ≤12h cho sấy trấu dài ngày.
+    Continuous mode vẫn giữ backstop 4h + deadman).
 
     duration_s==0 cancels an active boost immediately (power_pct is
     ignored in that case).
@@ -209,12 +210,12 @@ class BoostRequest(BaseModel):
     (brooder_zone_override_state).
 
     ESP32 firmware's built-in 60s no-/power failsafe
-    (FAILSAFE_POWER_PCT=40) is the worst-case backstop if the server
+    (FAILSAFE_POWER_PCT=80) is the worst-case backstop if the server
     crashes mid-boost.
     """
     duration_s: int = Field(
-        60, ge=0, le=14400,
-        description="Boost duration in seconds (≤4h). 0 = cancel immediately.",
+        60, ge=0, le=43200,
+        description="Boost duration in seconds (≤12h). 0 = cancel immediately.",
     )
     power_pct: int = Field(
         95, ge=0, le=100,

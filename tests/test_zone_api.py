@@ -268,14 +268,18 @@ def test_fallback_delta_set_range():
         FallbackDeltaSet(fallback_delta_c=6.0)
 
 
-# ─── BoostRequest (S4, 2026-12-06 — widened envelope) ───────────
-def test_boost_request_allows_4h_and_continuous():
+# ─── BoostRequest (S4, 2026-12-06; 2026-12-15 widened 4h → 12h) ──
+def test_boost_request_allows_12h_and_continuous():
     from src.server.routes.brooder import BoostRequest
-    b = BoostRequest(duration_s=14400, power_pct=95)
+    # Old 4h cap is now inside envelope — still valid.
+    BoostRequest(duration_s=14400, power_pct=95)
+    # New 12h cap must validate.
+    b = BoostRequest(duration_s=43200, power_pct=95)
     assert b.continuous is False
-    BoostRequest(duration_s=14400, power_pct=95, continuous=True)
+    BoostRequest(duration_s=43200, power_pct=95, continuous=True)
+    # 12h + 1s must reject.
     with pytest.raises(ValidationError):
-        BoostRequest(duration_s=14401)
+        BoostRequest(duration_s=43201)
     # The old ≤60s cap is gone — 3600 must validate now.
     BoostRequest(duration_s=3600)
 

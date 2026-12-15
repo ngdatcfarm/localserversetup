@@ -754,12 +754,15 @@ const API = {
                 });
             },
             // One-shot preheat boost (sấy trấu before chick arrival).
-            // duration_s=0 cancels; power_pct in [1..100].
-            boost(id, durationS, powerPct) {
-                return API.post('/api/brooder/zones/' + id + '/boost', {
+            // duration_s=0 cancels; power_pct in [1..100]; ≤12h (43200s).
+            // continuous=true → backstop 4h + deadman 45′/90′ ack.
+            boost(id, durationS, powerPct, continuous) {
+                const body = {
                     duration_s: Number(durationS),
                     power_pct: Number(powerPct),
-                });
+                };
+                if (continuous) body.continuous = true;
+                return API.post('/api/brooder/zones/' + id + '/boost', body);
             },
             boostStatus(id) {
                 return API.get('/api/brooder/zones/' + id + '/boost');

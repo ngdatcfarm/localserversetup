@@ -1,15 +1,21 @@
 /**
  * =========================================================
  * CFarm ESP32 Brooder Actuator Firmware
- * Version: 2.1.0 - Pure Actuator + NTP Time Awareness
+ * Version: 2.1.0 - Pure Actuator
  *
- * Thay đổi v2.1.0 (so với v2.0.1):
- *   - Tích hợp NTP (SNTP) để ESP32 luôn biết giờ chính xác,
- *     độc lập với Server. Đảm bảo Failsafe Window (18:30-07:00)
- *     được thực thi đúng ngay cả khi Server chết hoặc ESP32 reboot.
- *   - Nâng FAILSAFE_POWER_PCT từ 50% lên 75% dựa trên thực nghiệm
- *     chuồng 400m², gà day 1-3, khối tích nhiệt lớn.
- *   - Giữ nguyên triết lý Pure Actuator: KHÔNG SHT40, KHÔNG PID local.
+ * Triết lý:
+ *   - Pure actuator: KHÔNG SHT40, KHÔNG PID local, KHÔNG cache NVS, KHÔNG NTP.
+ *   - Server là single source of truth cho zone_temp, setpoint, profile, lệnh.
+ *   - Failsafe = safety net tối thiểu khi mất /power > 60s.
+ *   - Lớp an toàn cơ khí DUY NHẤT: bimetal 38°C ngắt L (bắt buộc phải đấu).
+ *
+ * Failsafe (mùa đông MNBM, cập nhật 2026-12-15):
+ *   - Chạy sưởi nền 24/7 khi mất server — KHÔNG còn gate khung giờ.
+ *   - Lý do bỏ gate: trước đây chỉ 18:30-07:00, nhưng server chết giữa
+ *     trưa rét sẽ bỏ đói nhiệt cho đàn gà ngày tuổi. NTP/clock seed
+ *     cũng không còn cần thiết.
+ *   - FAILSAFE_POWER_PCT nâng 75% → 80% (~2400W/zone, 2 chảo).
+ *   - Rủi ro quá nhiệt ban ngày: bimetal 38°C là chốt chặn cuối.
  *
  * Wire protocol (matches CFarm brooder v2.x server contract):
  *   - Server -> /power     : {cmd_id?, ch1?, ch2?, power?, ts?}
@@ -18,25 +24,15 @@
  *   - Firmware -> /heartbeat (30s) : {device_code, device_type, firmware, status, wifi_rssi, free_heap, ip, uptime_s}
  *   - Firmware -> /status (retained) : {status, device_code}
  *   - Firmware -> /lwt (retained)    : {status: "offline", device_code}
+ *   Lưu ý: field `ts` trong /power được firmware BỎ QUA (server vẫn gửi
+ *   cho logging; ESP32 không dùng để seed clock nữa).
  *
  * Luồng hoạt động:
  *   1. Chấp hành lệnh: Nhận % từ server qua /power -> xuất DAC -> gửi /cmd_ack.
- *   2. Báo cáo chuỗi thời gian (2s): Đẩy % thực tế đang chạy lên /telemetry.
- *   3. Báo cáo sức khỏe (30s): Báo trạng thái online, RSSI, heap lên /heartbeat.
- *   4. Cơ chế Failsafe: Mất mạng/server > 60s -> tự ghim 75% mỗi chảo chống rét.
- *      CHỈ chạy trong khung 18:30-07:00 giờ Việt Nam.
- *      Ngoài khung giờ: tắt hẳn 0% để tránh quá nhiệt ban ngày.
- *   5. Lớp an toàn cơ khí: Rơ-le nhiệt bimetal 38°C ngắt L line bảo vệ quá nhiệt (phần cứng).
- *
- * v2.1.0 design contract:
- *   - Pure actuator: KHÔNG đọc SHT40, KHÔNG tính PID local, KHÔNG cache NVS.
- *   - Server là single source of truth cho zone_temp, setpoint, profile, lệnh.
- *   - Failsafe chỉ là safety net tối thiểu (mất /power > 60s -> 75% mỗi chảo).
- *   - NTP đảm bảo ESP32 biết giờ để đóng/mở Failsafe Window chính xác.
- *   - cmd_id là optional correlation hint; firmware acks khi cmd_id != 0
- *     nhưng KHÔNG dùng để gate control.
- *   - Trade-off: nếu server die hàng giờ, gà vẫn được giữ ấm ở mức 75%
- *     trong khung giờ đêm. Bimetal 38°C bảo vệ quá nhiệt.
+ *   2. Báo cáo telemetry (2s): đẩy % thực tế lên /telemetry (PID server + biểu đồ).
+ *   3. Báo cáo heartbeat (30s): online, RSSI, heap, IP.
+ *   4. Failsafe: mất mạng/server > 60s -> ghim 80% mỗi chảo, chạy 24/7.
+ *      Server sống lại -> trả quyền điều khiển ngay, về 0%.
  * =========================================================
  */
 
@@ -44,7 +40,6 @@
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <esp_task_wdt.h>
-#include <time.h>  // NTP / SNTP
 
 // ==================== CẤU HÌNH NGƯỜI DÙNG ====================
 
@@ -72,15 +67,6 @@ const char* DEVICE_CODE = "esp32-2588";
 #define POWER_ENABLE_PIN     27    // Ngắt nguồn V->I (chống rò 4mA tại mức 0). Đặt -1 nếu không dùng.
 #define STATUS_LED           2     // LED báo trạng thái bo mạch
 
-// ==================== CẤU HÌNH NTP (ĐỒNG HỒ MẠNG) ====================
-// Đảm bảo ESP32 luôn biết giờ chính xác, độc lập với Server.
-// Nếu Server chết hoặc ESP32 reboot, NTP vẫn cung cấp giờ đúng
-// để Failsafe Window (18:30-07:00) được thực thi chính xác.
-
-const char* NTP_SERVER       = "pool.ntp.org";
-const long  GMT_OFFSET_SEC   = 7 * 3600;  // UTC+7 (Việt Nam)
-const int   DAYLIGHT_OFFSET  = 0;          // Việt Nam không dùng DST
-
 // ==================== CHU KỲ & THÔNG SỐ AN TOÀN ====================
 
 const unsigned long SERVER_TIMEOUT_MS     = 60000;   // 60 giây không thấy /power -> Kích hoạt Failsafe
@@ -88,16 +74,12 @@ const unsigned long SERVER_TIMEOUT_MS     = 60000;   // 60 giây không thấy /
 // Mức sưởi nền an toàn khi mất server.
 // ĐƯỜNG TÍNH: hằng số này là TRÊN MỖI KÊNH DAC (0-100% = 1500W/kênh).
 // Zone có 2 chảo → tổng = 2 × giá trị này.
-//   75% → 1125W/kênh = 2250W tổng
+//   80% → 1200W/kênh = 2400W tổng
 // Lịch sử: 20% → 40% (2026-09-27) → 50% (2026-09-30) → 75% (2026-11-15)
-// 75% được chọn dựa trên thực nghiệm chuồng 400m², gà day 1-3,
-// khối tích nhiệt lớn, cần bù nhiệt mạnh vào ban đêm.
-const int           FAILSAFE_POWER_PCT    = 75;
-
-// Khung giờ được phép chạy sưởi nền khi mất server — GIỜ VIỆT NAM (UTC+7, không DST).
-// Trong khung: bật FAILSAFE_POWER_PCT liên tục. Ngoài khung: tắt hẳn 0%.
-const uint16_t      FAILSAFE_WIN_START_MIN = 18 * 60 + 30;   // 18:30
-const uint16_t      FAILSAFE_WIN_END_MIN   = 7 * 60;         // 07:00
+//          → 80% (2026-12-15, rét đậm MNBM, gà ngày tuổi).
+// CHẠY 24/7 khi mất server (không còn gate khung giờ — xem docstring).
+// Bimetal 38°C là chốt chặn quá nhiệt DUY NHẤT — kiểm tra trước khi flash.
+const int           FAILSAFE_POWER_PCT    = 80;
 
 const unsigned long TELEMETRY_INTERVAL_MS = 2000;    // 2s để PID server phản ứng mượt
 const unsigned long HEARTBEAT_INTERVAL_MS = 30000;   // Báo nhịp tim sống & phần cứng mỗi 30s
@@ -129,11 +111,6 @@ unsigned long lastMqttRetryMs  = 0;
 bool isFailsafeActive = false;
 bool failsafeHeatApplied = false;    // trạng thái sưởi nền đang BẬT
 
-// Clock seed từ Server (fallback khi NTP không khả dụng)
-bool         haveClockSeed = false;
-uint16_t     clockSeedMin  = 0;      // phút trong ngày giờ VN tại thời điểm hạt giống
-unsigned long clockSeedMs  = 0;
-
 // ==================== XUẤT CÔNG SUẤT DAC ====================
 
 void setChannelPower(int ch, int pct) {
@@ -158,51 +135,6 @@ void setChannelPower(int ch, int pct) {
     bool anyActive = (powerCh1Pct > 0) || (powerCh2Pct > 0);
     digitalWrite(POWER_ENABLE_PIN, anyActive ? HIGH : LOW);
 #endif
-}
-
-// ==================== ĐỒNG HỒ & KHUNG GIỜ SƯỞI NỀN ====================
-
-// Cập nhật hạt giống đồng hồ từ trường `ts` của payload /power.
-// `ts` là ISO-8601 UTC, ví dụ "2026-09-30T10:15:30.123456+00:00".
-// Chỉ lấy giờ (ký tự 11-12) rồi cộng 7 — độ chính xác phút không quan trọng.
-void seedClockFromIso(const char* ts) {
-    if (!ts || strlen(ts) < 13) return;
-    if (ts[10] != 'T' && ts[10] != ' ') return;      // bảo đảm đúng vị trí giờ
-    int utcH = (ts[11] - '0') * 10 + (ts[12] - '0');
-    if (utcH < 0 || utcH > 23) return;
-    clockSeedMin = (uint16_t)(((utcH + 7) % 24) * 60);   // UTC+7, VN không có DST
-    clockSeedMs  = millis();
-    haveClockSeed = true;
-}
-
-// Lấy phút trong ngày theo giờ Việt Nam.
-// Ưu tiên 1: NTP (chính xác, độc lập Server).
-// Ưu tiên 2: Clock seed từ Server (fallback khi mất Internet).
-// Ưu tiên 3: Trả về -1 (không biết giờ) -> coi như ban đêm (an toàn cho gà).
-int currentVnMinuteOfDay() {
-    // Ưu tiên 1: NTP
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo)) {
-        return (timeinfo.tm_hour * 60) + timeinfo.tm_min;
-    }
-
-    // Ưu tiên 2: Clock seed từ Server
-    if (haveClockSeed) {
-        unsigned long elapsedMin = (millis() - clockSeedMs) / 60000UL;
-        return (int)((clockSeedMin + elapsedMin) % 1440);
-    }
-
-    // Ưu tiên 3: Không biết giờ -> mặc định là ban đêm (an toàn)
-    return -1;
-}
-
-// Có được phép chạy sưởi nền lúc này không.
-// Không lấy được giờ -> coi như ban đêm (bật sưởi nền). Chọn hướng an toàn cho gà.
-bool inFailsafeWindow() {
-    int m = currentVnMinuteOfDay();
-    if (m < 0) return true;  // Không biết giờ -> mặc định ban đêm (an toàn)
-    // Khung giờ vượt qua nửa đêm: 18:30 -> 07:00
-    return (m >= (int)FAILSAFE_WIN_START_MIN) || (m < (int)FAILSAFE_WIN_END_MIN);
 }
 
 // ==================== GIAO TIẾP MQTT ====================
@@ -292,11 +224,6 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
         if (ch1 >= 0 && ch1 <= 100 && ch2 >= 0 && ch2 <= 100) {
             setChannelPower(1, ch1);
             setChannelPower(2, ch2);
-
-            // Hạt giống đồng hồ từ `ts` — fallback khi NTP không khả dụng.
-            if (doc["ts"].is<const char*>()) {
-                seedClockFromIso(doc["ts"].as<const char*>());
-            }
 
             lastServerCmdMs  = millis();
             isFailsafeActive = false;
@@ -390,10 +317,6 @@ void setup() {
     Serial.printf("CFarm Brooder Actuator v%s: %s\n", FIRMWARE_VERSION, device_code.c_str());
     Serial.printf("=================================\n");
 
-    // Khởi tạo NTP để ESP32 luôn biết giờ chính xác
-    configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET, NTP_SERVER);
-    Serial.println("NTP: Da cau hinh dong bo thoi gian (UTC+7)");
-
     mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
     mqttClient.setCallback(mqttCallback);
     // 2.1.0: heartbeat ~180B hôm nay, nhưng mặc định PubSubClient 256B —
@@ -440,9 +363,9 @@ void loop() {
     unsigned long now = millis();
 
     // 2. SƯỞI NỀN KHI MẤT SERVER (FAILSAFE)
-    // Mất Wi-Fi, rớt MQTT HOẶC quá 60s không có lệnh -> tự quyết định.
-    // CHỈ chạy trong khung 18:30-07:00 giờ VN; ngoài khung thì tắt hẳn.
-    // Chạy liên tục 75% mỗi kênh (không cycling) dựa trên thực nghiệm.
+    // Mất Wi-Fi, rớt MQTT HOẶC quá 60s không có lệnh -> tự ghim
+    // FAILSAFE_POWER_PCT (80%) mỗi kênh, chạy 24/7 (xem docstring).
+    // Server sống lại -> trả quyền điều khiển ngay, về 0%.
     bool isServerAlive = (WiFi.status() == WL_CONNECTED)
                          && mqttClient.connected()
                          && (lastServerCmdMs > 0)
@@ -458,27 +381,18 @@ void loop() {
         Serial.println("<<< SERVER ONLINE >>> Huy bo Failsafe");
     }
 
-    // Đánh giá LIÊN TỤC: NTP/clock seed vẫn chạy sau khi server chết,
-    // nên server chết lúc 17:00 thì heater vẫn tự bật đúng 18:30
-    // và tự tắt đúng 07:00.
-    bool wantFailsafeHeat = isFailsafeActive && inFailsafeWindow();
-
-    if (wantFailsafeHeat) {
-        // Trong khung giờ đêm: Bật 75% liên tục mỗi kênh
+    if (isFailsafeActive) {
+        // Mất server: bật sưởi nền liên tục mỗi kênh (24/7, không gate giờ).
         if (!failsafeHeatApplied || powerCh1Pct != FAILSAFE_POWER_PCT || powerCh2Pct != FAILSAFE_POWER_PCT) {
-            Serial.printf("  --> Failsafe: Bat suoi nen %d%%/kenh (lien tuc)\n", FAILSAFE_POWER_PCT);
+            Serial.printf("  --> Failsafe: Bat suoi nen %d%%/kenh (lien tuc, 24/7)\n", FAILSAFE_POWER_PCT);
             setChannelPower(1, FAILSAFE_POWER_PCT);
             setChannelPower(2, FAILSAFE_POWER_PCT);
             failsafeHeatApplied = true;
         }
     } else {
-        // Ngoài khung giờ (ban ngày) hoặc Server đã sống lại: Tắt sưởi
+        // Server đã sống lại: trả quyền điều khiển.
         if (failsafeHeatApplied) {
-            if (!isServerAlive) {
-                Serial.println("  --> Ngoai khung 18:30-07:00, TAT heater (ban ngay)");
-            } else {
-                Serial.println("  --> Server online, tra quyen dieu khien");
-            }
+            Serial.println("  --> Server online, tra quyen dieu khien");
             setChannelPower(1, 0);
             setChannelPower(2, 0);
             failsafeHeatApplied = false;

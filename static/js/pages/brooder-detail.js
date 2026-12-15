@@ -457,6 +457,85 @@ export default {
         const boostBusy = ref(false);
         let boostTimer = null;
 
+        // Custom-boost modal (2026-12-15 — cho phép ≤12h + continuous).
+        const boostModalOpen = ref(false);
+        const boostModalPower = ref(95);
+        const boostDurationMin = ref(5);
+        const boostContinuous = ref(false);
+
+        // 43200s = 12h — API upper bound. Continuous mode server-side backstop
+        // vẫn 4h, duration_s chỉ là hint khi continuous=true.
+        const BOOST_MAX_S = 43200;
+
+        function fmtBoostDuration(secTotal) {
+            const s = Math.max(0, Math.round(Number(secTotal) || 0));
+            if (s >= 3600) {
+                const h = Math.floor(s / 3600);
+                const m = Math.floor((s % 3600) / 60);
+                return m > 0 ? h + 'h ' + m + 'm' : h + 'h';
+            }
+            if (s >= 60) {
+                const m = Math.floor(s / 60);
+                const r = s % 60;
+                return r > 0 ? m + 'm ' + r + 's' : m + 'm';
+            }
+            return s + 's';
+        }
+
+        function openBoostModal() {
+            boostModalOpen.value = true;
+        }
+
+        async function submitCustomBoost() {
+            if (boostBusy.value) return;
+            const pct = Number(boostModalPower.value) || 0;
+            if (pct < 1 || pct > 100) {
+                showToast('Công suất phải từ 1 đến 100%', 'error');
+                return;
+            }
+            let durationS;
+            if (boostContinuous.value) {
+                durationS = BOOST_MAX_S; // server sẽ dùng backstop 4h khi continuous=true
+            } else {
+                const min = Number(boostDurationMin.value) || 0;
+                const s = Math.round(min * 60);
+                if (s < 1 || s > BOOST_MAX_S) {
+                    showToast(
+                        'Thời lượng phải từ 1 phút đến ' +
+                        (BOOST_MAX_S / 60) + ' phút (≤12h)',
+                        'error',
+                    );
+                    return;
+                }
+                durationS = s;
+            }
+            try {
+                boostBusy.value = true;
+                const r = await API.brooder.zones.boost(
+                    zoneId.value, durationS, pct, boostContinuous.value,
+                );
+                if (r.boost_active) {
+                    boostActive.value = true;
+                    boostPower.value = r.boost_power_pct;
+                    boostSecondsLeft.value = r.seconds_remaining;
+                    showToast(
+                        'Đang gia nhiệt ' + r.boost_power_pct + '% · '
+                        + (boostContinuous.value
+                            ? 'continuous (deadman 4h)'
+                            : fmtBoostDuration(r.seconds_remaining)),
+                        'success',
+                    );
+                    startBoostCountdown();
+                }
+                boostModalOpen.value = false;
+                await refreshLive();
+            } catch (e) {
+                showToast('Lỗi: ' + e.message, 'error');
+            } finally {
+                boostBusy.value = false;
+            }
+        }
+
         async function startBoost(durationS, powerPct) {
             if (boostBusy.value) return;
             try {
@@ -1787,6 +1866,9 @@ export default {
             // PLUS TIME is always on — no handlers to expose.
             startBoost, cancelBoost,
             startStandby, cancelStandby,
+            // Custom boost modal (≤12h + continuous).
+            boostModalOpen, boostModalPower, boostDurationMin, boostContinuous,
+            openBoostModal, submitCustomBoost, fmtBoostDuration,
             // MANIFEST state + handlers (2026-10-01)
             manifestActive, manifestPStar, manifestSource, manifestRate,
             manifestHolding, manifestObserverOwned, manifestMeasuredAt,
@@ -2472,6 +2554,10 @@ export default {
                                     :disabled="boostBusy"
                                     title="Nhẹ hơn — 80% trong 15 giây"
                                     @click="startBoost(15, 80)">80% / 15s</button>
+                            <button class="cf-btn cf-btn-sm bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 disabled:opacity-50"
+                                    :disabled="boostBusy"
+                                    title="Chọn công suất + thời lượng tùy ý (≤12h) — hoặc Continuous mode có deadman nhắc 45′/90′."
+                                    @click="openBoostModal">⏱ Tùy chỉnh…</button>
                             <span class="text-gray-300 mx-1">|</span>
                             <button class="cf-btn cf-btn-sm bg-blue-100 hover:bg-blue-200 text-blue-800 border border-blue-300 disabled:opacity-50"
                                     :disabled="standbyBusy"
@@ -2486,7 +2572,7 @@ export default {
                         </div>
                         <div v-else class="flex flex-wrap items-center gap-2">
                             <span v-if="boostActive" class="cf-badge cf-badge-orange animate-pulse">
-                                ĐANG ÉP {{ boostPower }}% · còn {{ boostSecondsLeft }}s
+                                ĐANG ÉP {{ boostPower }}% · còn {{ fmtBoostDuration(boostSecondsLeft) }}
                             </span>
                             <button v-if="boostActive" class="cf-btn-danger cf-btn-sm"
                                     :disabled="boostBusy" @click="cancelBoost">✕ Huỷ sấy</button>
@@ -2943,6 +3029,59 @@ export default {
                             <button class="cf-btn-primary" :disabled="estopBusy"
                                     @click="confirmEstopRelease">
                                 <span v-if="estopBusy">&#9203;</span> Nhả lock
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Custom boost (≤12h + continuous, 2026-12-15) -->
+                <div v-if="boostModalOpen" class="cf-modal-backdrop" @click.self="boostModalOpen = false">
+                    <div class="cf-modal">
+                        <div class="cf-modal-header">
+                            <div class="cf-modal-title">🔥 Gia nhiệt nhanh — tùy chỉnh</div>
+                        </div>
+                        <div class="cf-modal-body">
+                            <p class="cf-text-muted text-sm mb-3">
+                                Ép toàn bộ heater trong zone lên % cố định, bypass PID.
+                                Tự trả về điều khiển thường khi hết giờ.
+                            </p>
+                            <label class="cf-form-label" for="boost-pct">Công suất (%)</label>
+                            <input id="boost-pct" type="number" class="cf-form-input"
+                                   min="1" max="100" step="5"
+                                   v-model.number="boostModalPower" />
+                            <div class="cf-text-muted text-xs mb-3">1–100 · mặc định 95</div>
+
+                            <label class="cf-form-label" for="boost-min">Thời lượng (phút)</label>
+                            <input id="boost-min" type="number" class="cf-form-input"
+                                   min="1" max="720" step="1"
+                                   v-model.number="boostDurationMin"
+                                   :disabled="boostContinuous" />
+                            <div class="cf-text-muted text-xs mb-3">
+                                Tối đa 720′ (12h) · gợi ý 5–15′ cho sấy trấu
+                            </div>
+
+                            <label class="flex items-start gap-2 mb-3 text-sm cursor-pointer">
+                                <input type="checkbox" v-model="boostContinuous" class="mt-1" />
+                                <span>
+                                    Continuous mode
+                                    <span class="cf-text-muted text-xs block">
+                                        Backstop cứng 4h · nhắc push sau 45′ nếu chưa ack ·
+                                        tự huỷ sau 90′ (deadman, S4 2026-12-06)
+                                    </span>
+                                </span>
+                            </label>
+
+                            <div class="cf-text-muted text-xs">
+                                ⚠ Không chồng được với 🛑 Dừng nóng —
+                                nhả estop trước khi chạy boost dài.
+                            </div>
+                        </div>
+                        <div class="cf-modal-footer">
+                            <button class="cf-btn" @click="boostModalOpen = false"
+                                    :disabled="boostBusy">Huỷ</button>
+                            <button class="cf-btn-primary" :disabled="boostBusy"
+                                    @click="submitCustomBoost">
+                                <span v-if="boostBusy">&#9203;</span> Bắt đầu
                             </button>
                         </div>
                     </div>

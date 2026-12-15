@@ -1244,8 +1244,8 @@ SLEW_PCT_PER_TICK = 5
 # 45′ without ack → push reminder, 90′ without ack → auto-clear + push.
 # The deadman exists because a forgotten continuous boost is exactly the
 # "chết im lặng" pattern: high power, no owner, no alarm.
-BOOST_MAX_DURATION_S = 4 * 3600          # 14400 — API upper bound
-BOOST_CONTINUOUS_BACKSTOP_S = 4 * 3600   # until_at even when "continuous"
+BOOST_MAX_DURATION_S = 12 * 3600         # 43200 — API upper bound (2026-12-15: 4h → 12h)
+BOOST_CONTINUOUS_BACKSTOP_S = 4 * 3600   # until_at even when "continuous" — giữ 4h
 DEADMAN_TICK_S = 30                      # loop period
 DEADMAN_REMIND_S = 45 * 60               # push after this long unacked
 DEADMAN_AUTOOFF_S = 90 * 60              # auto-clear after this long unacked
@@ -5555,8 +5555,8 @@ class HeaterController:
         """
         if duration_s < 0 or duration_s > BOOST_MAX_DURATION_S:
             raise ValueError(f"duration_s must be 0..{BOOST_MAX_DURATION_S}")
-        if power_pct < 1 or power_pct > 100:
-            raise ValueError("power_pct must be 1..100")
+        # Cancel path (duration_s==0) — power_pct bị BỎ QUA. Validate % SAU
+        # branch này, nếu không cancelBoost() FE gửi (0,0) sẽ ăn 500.
         if duration_s == 0:
             self._boost.pop(zone_id, None)
             await self._clear_override(zone_id, "boost")
@@ -5567,6 +5567,8 @@ class HeaterController:
                 "boost_power_pct": None,
                 "seconds_remaining": 0,
             }
+        if power_pct < 1 or power_pct > 100:
+            raise ValueError("power_pct must be 1..100")
         # boost supersedes standby
         if self._standby.pop(zone_id, None) is not None:
             await self._clear_override(zone_id, "standby")
