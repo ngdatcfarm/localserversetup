@@ -662,6 +662,37 @@ export default {
                 standbyBusy.value = false;
             }
         }
+        // ── Trao quyền THERMAL (2026-12-16) ──────────────────────
+        // Một nút dọn MỌI lệnh chủ động (sấy/trấu · chờ gà · test ·
+        // MANIFEST) + bật THERMAL. Không nhả dừng nóng — admin release riêng.
+        const releaseBusy = ref(false);
+        const hasActiveOverride = computed(() =>
+            boostActive.value || standbyActive.value ||
+            testActive.value || manifestActive.value || !thermalEnabled.value);
+        async function releaseToThermal() {
+            if (releaseBusy.value) return;
+            try {
+                releaseBusy.value = true;
+                const r = await API.brooder.zones.releaseToThermal(zoneId.value);
+                const n = (r.cleared || []).length;
+                if (r.emergency_stop_active) {
+                    showToast('Đã hủy lệnh chủ động nhưng zone vẫn DỪNG NÓNG ' +
+                              '— cần admin nhả dừng nóng', 'error');
+                } else if (n > 0) {
+                    showToast('Đã hủy ' + r.cleared.join(' · ') +
+                              ' — trao quyền THERMAL', 'success');
+                } else {
+                    showToast(r.thermal_enabled
+                        ? 'Không có lệnh chủ động nào — THERMAL đang chạy'
+                        : 'Đã bật THERMAL', 'info');
+                }
+                await refreshLive();
+            } catch (e) {
+                showToast('Lỗi: ' + e.message, 'error');
+            } finally {
+                releaseBusy.value = false;
+            }
+        }
         // apply* nhận thẳng payload con từ dashboard (không tự fetch) —
         // badge luôn sync với server mỗi 5s kể cả khi tab khác đổi state.
         function applyStandbyState(r) {
@@ -1866,6 +1897,8 @@ export default {
             // PLUS TIME is always on — no handlers to expose.
             startBoost, cancelBoost,
             startStandby, cancelStandby,
+            // Trao quyền THERMAL (2026-12-16).
+            releaseToThermal, releaseBusy, hasActiveOverride,
             // Custom boost modal (≤12h + continuous).
             boostModalOpen, boostModalPower, boostDurationMin, boostContinuous,
             openBoostModal, submitCustomBoost, fmtBoostDuration,
@@ -2535,6 +2568,19 @@ export default {
                         </span>
                     </div>
                     <div class="text-sm font-medium mb-3">{{ statusSentence }}</div>
+
+                    <!-- Nút trao quyền THERMAL — chỉ hiện khi còn lệnh chủ động
+                         (sấy/chờ/test/MANIFEST) hoặc THERMAL đang tắt. -->
+                    <div v-if="hasActiveOverride" class="flex flex-wrap items-center gap-2 mb-3">
+                        <button class="cf-btn cf-btn-sm bg-green-50 hover:bg-green-100 text-green-800 border border-green-300 disabled:opacity-50"
+                                :disabled="releaseBusy"
+                                title="Hủy MỌI lệnh chủ động (sấy trấu / chờ gà / test / MANIFEST) và trao quyền điều khiển lại cho THERMAL. KHÔNG nhả Dừng nóng — dừng nóng phải admin nhả riêng.">
+                            <span v-if="releaseBusy">&#9203;</span> 🌡 Trao quyền THERMAL
+                        </button>
+                        <span class="cf-text-muted text-xs">
+                            Hủy sấy / chờ gà / test / MANIFEST đang chạy
+                        </span>
+                    </div>
 
                     <!-- Hàng 1: Chế độ tạm thời (boost + standby compact) -->
                     <div class="border-t pt-3 mb-3">

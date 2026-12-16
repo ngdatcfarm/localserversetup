@@ -780,6 +780,13 @@ const API = {
             standbyStatus(id) {
                 return API.get('/api/brooder/zones/' + id + '/standby');
             },
+            // Hủy mọi lệnh chủ động (boost/standby/test/manifest) + bật
+            // THERMAL. Không nhả dừng nóng (admin riêng). Trả về {cleared,
+            // thermal_enabled, emergency_stop_active, note}.
+            releaseToThermal(id) {
+                return API.post(
+                    '/api/brooder/zones/' + id + '/release-to-thermal', {});
+            },
             // S5 aggregate — 1 request thay cho 10-call poll storm của
             // refreshLive. Trả về {zone, members, heaters, boost, standby,
             // emergency_stop, test_mode, manifest, thermal, controller_owner}.

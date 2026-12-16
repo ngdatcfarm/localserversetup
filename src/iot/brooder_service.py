@@ -7036,6 +7036,56 @@ class HeaterController:
                     updated_by or "anonymous")
         return bool(enabled)
 
+    async def release_to_thermal(self, zone_id: int, *,
+                                 activated_by: Optional[str] = None) -> Dict:
+        """Hủy MỌI lệnh chủ động của zone và trao quyền điều khiển lại cho
+        THERMAL (nút "Trao quyền THERMAL", 2026-12-16).
+
+        Dọn theo chiều ưu tiên ≥ THERMAL: boost, standby, test mode,
+        manifest — pop in-memory + _clear_override row DB; sau đó BẬT
+        thermal_enabled nếu zone đang tắt THERMAL. Tick kế tiếp (~5s)
+        ThermalController chiếm lại, slew mượt từ mức đang chạy.
+
+        KHÔNG đụng:
+          • emergency_stop — chốt an toàn do admin nhả RIÊNG (require_admin);
+            clear ngầm sẽ phá gating nên chỉ trả về cảnh báo.
+          • manual_setpoint / fallback_delta — đó là MỤC TIÊU nhiệt, không
+            phải lệnh ép công suất; THERMAL vẫn cần chúng để biết aim tới đâu.
+
+        Best-effort: DB lỗi chỉ log (in-memory override vẫn bị pop → mất ép
+        ngay lập tức). Trả về tóm tắt những gì đã hủy.
+        """
+        estop_active = zone_id in self._estop
+        cleared: List[str] = []
+        if self._boost.pop(zone_id, None) is not None:
+            await self._clear_override(zone_id, "boost")
+            cleared.append("boost")
+        if self._standby.pop(zone_id, None) is not None:
+            await self._clear_override(zone_id, "standby")
+            cleared.append("standby")
+        if self._test.pop(zone_id, None) is not None:
+            await self._clear_override(zone_id, "test_mode")
+            cleared.append("test_mode")
+        if self._manifest.pop(zone_id, None) is not None:
+            cleared.append("manifest")
+        z = zone_controller.zones.get(zone_id)
+        thermal_on = bool(z is not None and z.thermal_enabled)
+        if z is not None and not thermal_on:
+            thermal_on = await self.set_thermal_enabled(
+                zone_id, True, updated_by=activated_by or "release_to_thermal")
+        logger.info("RELEASE-TO-THERMAL zone=%s cleared=%s by=%s%s",
+                    zone_id, cleared, activated_by or "anonymous",
+                    " (ESTOP still latched!)" if estop_active else "")
+        return {
+            "zone_id": zone_id,
+            "cleared": cleared,
+            "thermal_enabled": thermal_on,
+            "emergency_stop_active": estop_active,
+            "note": ("Zone vẫn đang DỪNG NÓNG — THERMAL chưa chiếm lại; "
+                     "nhờ admin nhả dừng nóng riêng.") if estop_active
+                    else "Đã trao quyền — THERMAL chiếm lại ở tick kế tiếp (~5s).",
+        }
+
     async def reload_zone_models(self) -> None:
         if not db.pool:
             return

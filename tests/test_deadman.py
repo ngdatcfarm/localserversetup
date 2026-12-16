@@ -141,3 +141,28 @@ def test_activate_boost_supersedes_standby():
     asyncio.run(c.activate_standby(49, enabled=True, power_pct=10))
     asyncio.run(c.activate_boost(49, duration_s=30, power_pct=95))
     assert 49 in c._boost and 49 not in c._standby
+
+
+# ─── release_to_thermal (Trao quyền THERMAL, 2026-12-16) ────────
+def test_release_to_thermal_clears_all_overrides():
+    c = _mk_controllers()
+    c._boost[49] = _cont(age_s=60)
+    c._standby[49] = {"since": NOW, "power_pct": 10}
+    c._test[49] = {"until": NOW, "power_pct": 50, "started_at": NOW,
+                   "note": None, "activated_by": None}
+    c._manifest[49] = {"enabled": True}
+    out = asyncio.run(c.release_to_thermal(49))
+    assert all(49 not in d for d in (c._boost, c._standby, c._test, c._manifest))
+    assert set(out["cleared"]) == {"boost", "standby", "test_mode", "manifest"}
+    assert out["emergency_stop_active"] is False
+
+
+def test_release_to_thermal_flags_estop_without_clearing():
+    """estop là chốt an toàn admin-only — nút này KHÔNG được phép nhả ngầm."""
+    c = _mk_controllers()
+    c._estop[49] = {"since": NOW, "note": "rò gas", "activated_by": "admin"}
+    c._boost[49] = _cont(age_s=60)
+    out = asyncio.run(c.release_to_thermal(49))
+    assert 49 in c._estop                      # estop vẫn latch
+    assert out["emergency_stop_active"] is True
+    assert out["cleared"] == ["boost"]         # boost vẫn bị dọn

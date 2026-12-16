@@ -2590,6 +2590,30 @@ async def zone_test_mode_status(zone_id: int):
     return heater_controller.get_test_mode_state(zone_id)
 
 
+@router.post("/zones/{zone_id}/release-to-thermal")
+async def zone_release_to_thermal(zone_id: int,
+                                  user: dict = Depends(require_auth)):
+    """🌡 Hủy mọi lệnh chủ động, trao quyền lại cho THERMAL (2026-12-16).
+
+    Dọn cùng lúc: boost (sấy trấu) / standby (chờ gà) / test mode /
+    manifest — rồi BẬT thermal_enabled. Tick kế tiếp (~5s) THERMAL chiếm
+    lại, slew mượt.
+
+    KHÔNG nhả Dừng nóng (emergency_stop) — đó là chốt an toàn phải do admin
+    release riêng (require_admin); nếu zone đang estop, response báo để
+    operator nhả thủ công. Không đụng manual_setpoint (mục tiêu nhiệt,
+    THERMAL vẫn cần)."""
+    await _get_zone_or_404(zone_id)
+    try:
+        return await heater_controller.release_to_thermal(
+            zone_id, activated_by=user.get("username"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder release_to_thermal {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.get("/zones/{zone_id}/env")
 async def zone_env_status(zone_id: int):
     """Environment verdict for the zone (S2) — cache first, DB row as
