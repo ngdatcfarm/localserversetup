@@ -151,12 +151,22 @@ def _rate_c_per_min(series: List[Tuple[datetime, float]]) -> Optional[float]:
 # ─── gating ───────────────────────────────────────────────────────────
 
 async def _zone_setpoint(zone_id: int) -> Optional[float]:
-    """The setpoint the control loop is actually using, if it is explicit."""
+    """The setpoint the control loop is actually using.
+
+    A manual override pins it directly (heater, else zone). But every zone
+    now runs THERMAL — the driver setpoint lives in brooder_zone_env_state
+    .sp_c, and manual_setpoint is NULL. Falling back to sp_c keeps the
+    ambient log's setpoint_c populated; without it the nightly fit sees
+    sp=None and skips EVERY sample, so B (logging all heater zones) would
+    still never learn a feed-forward curve.
+    """
     row = await db.fetchrow(
         """
-        SELECT bh.manual_setpoint, bz.manual_setpoint AS zone_sp
+        SELECT bh.manual_setpoint, bz.manual_setpoint AS zone_sp,
+               es.sp_c
         FROM brooder_heaters bh
         JOIN brooder_zones bz ON bz.id = bh.zone_id
+        LEFT JOIN brooder_zone_env_state es ON es.zone_id = bh.zone_id
         WHERE bh.zone_id = $1
         LIMIT 1
         """,
@@ -166,7 +176,9 @@ async def _zone_setpoint(zone_id: int) -> Optional[float]:
         return None
     if row["manual_setpoint"] is not None:
         return float(row["manual_setpoint"])
-    return None if row["zone_sp"] is None else float(row["zone_sp"])
+    if row["zone_sp"] is not None:
+        return float(row["zone_sp"])
+    return None if row["sp_c"] is None else float(row["sp_c"])
 
 
 async def _override_active(zone_id: int) -> bool:
