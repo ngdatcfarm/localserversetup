@@ -498,23 +498,39 @@ async def log_ambient_samples(t_ambient_c: Optional[float],
     if not db.pool:
         return
     try:
-        rows = await db.fetch(
-            "SELECT zone_id, p_star_pct FROM brooder_zone_anchor "
-            "ORDER BY zone_id"
-        )
-        if not rows:
-            return
-
         from src.iot.brooder_service import heater_controller
         from src.iot.manifest_estimator import resolve_zone_devices
+
+        # B (16/12): sample EVERY zone that has a Heater, not just the ones
+        # holding a brooder_zone_anchor row. The nightly fit iterates
+        # heater zones too, so a zone under active control but without an
+        # anchor (e.g. 234) used to be invisible to the logger — it could
+        # never accumulate the ≥200 steady samples a feed-forward model
+        # needs. p_star stays an OPTIONAL per-zone annotation (anchor if
+        # present, else NULL); the fit never reads p_star, only power/sp/
+        # amb/env, so a NULL p_star costs nothing downstream.
+        zone_ids = sorted({
+            h.zone_id for h in heater_controller.heaters.values()
+            if h.zone_id is not None
+        })
+        if not zone_ids:
+            return
+        try:
+            anchor_rows = await db.fetch(
+                "SELECT zone_id, p_star_pct FROM brooder_zone_anchor"
+            )
+            p_star_by_zone = {int(r["zone_id"]): float(r["p_star_pct"])
+                              for r in anchor_rows}
+        except Exception as e:
+            logger.warning("ambient log: anchor read failed: %s", e)
+            p_star_by_zone = {}
 
         now = datetime.now(timezone.utc)
         window = 5.0   # minutes — one observer tick
 
         # (zone_id, t_barn, setpoint, p_star, err, power)
         samples = []
-        for r in rows:
-            zid = int(r["zone_id"])
+        for zid in zone_ids:
             t_barn = None
             err = None
             try:
@@ -548,7 +564,7 @@ async def log_ambient_samples(t_ambient_c: Optional[float],
             env_cls = (env_by_zone or {}).get(zid)
 
             samples.append((zid, t_barn, setpoint,
-                            float(r["p_star_pct"]), err, power, env_cls))
+                            p_star_by_zone.get(zid), err, power, env_cls))
 
         if not samples:
             return
