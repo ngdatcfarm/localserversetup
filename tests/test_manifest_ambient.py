@@ -225,3 +225,69 @@ def test_both_helpers_return_none_when_manifest_is_off():
     assert heater_controller._manifest_active_for_heater(_Heater()) is None
     assert heater_controller._manifest_anchor_for_heater(_Heater()) is None
     heater_controller.set_ambient(None)
+
+
+# ─── regression 16/12: env_by_zone carries a PLAIN STRING ──────────
+
+def test_log_ambient_samples_reads_env_class_string_directly():
+    """observer_loop passes ``env_by_zone = {zid: env_class-str}`` (it
+    already did ``st.get("env_class")`` at line 604). The old body then
+    called ``st.get("env_class")`` AGAIN on that str → AttributeError,
+    swallowed by the function's own outer try/except, so the ENTIRE
+    ambient write failed silently on every 5-minute tick — the nightly
+    fit silently lost all its env_hot labels. The fix reads the string
+    straight through. Pinned by capturing the env_class column ($9) of
+    the bulk INSERT."""
+    import asyncio
+    from src.iot import manifest_observer as mo
+    from src.iot import manifest_estimator as me
+
+    captured: dict = {}
+
+    class FakeDB:
+        pool = object()          # truthy → past the "if not db.pool" guard
+
+        async def fetch(self, *a, **k):
+            return [{"zone_id": ZONE, "p_star_pct": 40.0}]
+
+        async def execute(self, sql, *args):
+            captured["args"] = args
+
+    async def fake_series(*a, **k):
+        return [(0, 30.0)]       # t_barn present → err gets computed
+
+    async def fake_setpoint(zid):
+        return 33.5
+
+    async def fake_rzd(zid):
+        return ("esp-test", None)
+
+    class _H:
+        zone_id = ZONE
+        last_power_pct = 55.0
+
+    orig = (mo.db, mo._temperature_series, mo._zone_setpoint,
+            me.resolve_zone_devices, heater_controller.heaters)
+    mo.db = FakeDB()
+    mo._temperature_series = fake_series
+    mo._zone_setpoint = fake_setpoint
+    me.resolve_zone_devices = fake_rzd
+    heater_controller.heaters = {1: _H()}
+    try:
+        asyncio.run(mo.log_ambient_samples(
+            t_ambient_c=24.0, offset_pct=0.0,
+            env_by_zone={ZONE: "capacity_gap"},
+        ))
+    finally:
+        (mo.db, mo._temperature_series, mo._zone_setpoint,
+         me.resolve_zone_devices, heater_controller.heaters) = orig
+
+    assert "args" in captured, (
+        "bulk INSERT never reached — the write was skipped or crashed "
+        "inside the function's own try/except (the original bug)"
+    )
+    # env_class is the LAST unnested column ($9) → positional args[8].
+    env_col = captured["args"][8]
+    assert env_col == ["capacity_gap"], (
+        f"env_class string must pass through intact, got {env_col}"
+    )

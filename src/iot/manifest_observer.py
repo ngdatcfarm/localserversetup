@@ -543,11 +543,9 @@ async def log_ambient_samples(t_ambient_c: Optional[float],
             # the nightly fit can exclude sun-hours rows (env_hot) and the
             # data audit can replay "what did we think the weather was"
             # alongside the numbers. None before the first classify pass.
-            env_cls = None
-            if env_by_zone:
-                st = env_by_zone.get(zid)
-                if st:
-                    env_cls = st.get("env_class")
+            # env_by_zone đã là {zid: env_class-str} từ caller
+            # (observer_loop:604) — KHÔNG phải dict state, đừng .get nữa.
+            env_cls = (env_by_zone or {}).get(zid)
 
             samples.append((zid, t_barn, setpoint,
                             float(r["p_star_pct"]), err, power, env_cls))

@@ -471,7 +471,7 @@ def test_heater_fallback_delta_range():
 # ─── S6 (2026-12-07): env verdict có nhãn tiếng Việt ─────────────────
 def test_thermal_state_env_block_has_vietnamese_label():
     """_thermal_state must attach ENV_LABELS_VN label to the env block —
-    the FE badge renders plain language ('ĐẠT CHUẨN'), not the raw
+    the FE badge renders plain language ('BÌNH THƯỜNG'), not the raw
     env_class slug. grep-source pattern (no live controller needed)."""
     import inspect
     from src.server.routes import brooder as brooder_routes

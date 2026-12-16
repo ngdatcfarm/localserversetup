@@ -262,5 +262,8 @@ ENV_LABELS_VN = {
     "capacity_gap": "THIẾU NHIỆT — TRẦN PHẦN CỨNG",
     "control_error": "LỖI ĐIỀU KHIỂN",
     "sensor_stale": "CẢM BIẾN im lặng",
-    "ok": "ĐẠT CHUẨN",
+    # 16/12: 'ok' nghĩa là "không có cớ thời tiết / phần cứng — vòng
+    # điều khiển đang chạy bình thường, I được tích". Không hàm ý đã đạt
+    # setpoint; zone còn lạnh vẫn có thể ra 'ok' (và đó là lúc I học bù).
+    "ok": "BÌNH THƯỜNG",
 }

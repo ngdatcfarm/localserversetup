@@ -4771,6 +4771,9 @@ class HeaterController:
             per_heater_output: Dict[int, int] = {}
             per_heater_input: Dict[int, float] = {}
             per_heater_sp: Dict[int, float] = {}
+            # Fix 16/12: ai thực sự owning output mỗi heater tick này — để
+            # cmd_ack register_send ghi source THẬT thay vì hardcode 'pid'.
+            per_heater_source: Dict[int, str] = {}
 
             for h in zone_heaters:
                 if not h.enabled:
@@ -4795,6 +4798,7 @@ class HeaterController:
                             h.manifest_pid.sync_state_to_dispatched(
                                 0, h.last_pid_input)
                     per_heater_output[h.id] = 0
+                    per_heater_source[h.id] = 'emergency_stop'
                     if h.pid is not None:
                         per_heater_sp[h.id] = h.pid.setpoint
                     if h.last_power_pct_recorded != 0:
@@ -4955,6 +4959,7 @@ class HeaterController:
                         hb_source = 'manifest'
                     else:
                         hb_source = 'plus_time'
+                    per_heater_source[h.id] = hb_source
                     await _maybe_record_pid_heartbeat(
                         h, temp=temp, out_pct=h.last_power_pct,
                         source_label='skip', source=hb_source,
@@ -5095,6 +5100,7 @@ class HeaterController:
                 h.last_power_pct = out_pct
                 h.last_published_at = now
                 per_heater_output[h.id] = out_pct
+                per_heater_source[h.id] = source
                 per_heater_input[h.id] = temp
                 per_heater_sp[h.id] = h.pid.setpoint
 
@@ -5161,13 +5167,20 @@ class HeaterController:
                     "power_pct": int(pct),
                     "pid_input_c": per_heater_input.get(hid),
                 })
+            # Owner cấp zone = source ưu tiên cao nhất có mặt tick này
+            # (estop > boost > standby > test > thermal > manifest > plus_time).
+            _OWNER_PRIORITY = ('emergency_stop', 'boost', 'standby',
+                               'test_mode', 'thermal', 'manifest', 'plus_time')
+            _present = set(per_heater_source.values())
+            tick_source = next((s for s in _OWNER_PRIORITY if s in _present),
+                               'pid')   # 'pid' chỉ khi không branch nào gắn
             payload_out["cmd_id"] = cmd_ack_tracker.register_send(
                 device_code=device_code, channel=0,  # multi-heater: 0 = all channels
                 zone_id=zone_id, heater_id=None,
                 power_pct=int(avg),
                 setpoint_c=avg_sp,
                 pid_input_c=None,
-                source='pid',
+                source=tick_source,
                 heater_rows=tick_rows,
             )
             topic = f"cfarm/brooder-{device_code}/power"
