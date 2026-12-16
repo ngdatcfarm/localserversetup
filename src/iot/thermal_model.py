@@ -218,16 +218,24 @@ def classify_env(now_vn: datetime, *, err_c: Optional[float] = None,
                  t_amb_c: Optional[float] = None, sp_c: Optional[float] = None,
                  p_avg: Optional[float] = None,
                  age_s: Optional[float] = None) -> str:
-    """One-directional verdict — order matters (spec 06/12).
+    """One-directional verdict — order matters (spec 06/12, guard 16/12).
 
     ``err_c`` is signed: setpoint − measured (positive = too cold).
-    Sun-window check runs FIRST so a hot afternoon never reaches the
-    alarm classes even with a large negative err.
+    Sun-window check runs FIRST so a genuinely hot afternoon (err ≤ 0,
+    or only a small deficit within ``TOL_C``) never reaches the alarm
+    classes. The 16/12 guard stops that rule from masking a REAL winter
+    deficit: sun hours + zone still clearly cold (err > TOL_C) → the sun
+    is NOT carrying the load → fall through so the integral keeps
+    learning. (Zone 234 case: 27.8 °C vs 33.5 °C target, 12:54 VN —
+    old rule froze I at +5.2%, "auto" heated nothing.)
     """
     h = now_vn.hour
-    # 1. Sun windows: 9–14h and 19–21h VN — nắng dội, không phải lỗi.
+    # 1. Sun windows: 9–14h and 19–21h VN — nắng dội, nhưng chỉ khi
+    #    zone thực sự đủ/nóng. Lạnh rõ (err > TOL_C) → nắng không gánh
+    #    nổi → không được nhân nhượng, rơi qua để I học bù.
     if _in_hour_window(h, *ENV_HOT_MORNING) or _in_hour_window(h, *ENV_HOT_EVENING):
-        return "env_hot"
+        if err_c is None or err_c <= TOL_C:
+            return "env_hot"
     # 2. Stale telemetry beats any inference from numbers.
     if age_s is not None and age_s > SENSOR_STALE_S:
         return "sensor_stale"

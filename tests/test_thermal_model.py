@@ -140,14 +140,36 @@ def test_fit_rejects_negative_slope():
 
 
 # ─── classify_env — operator one-directional spec ──────────────
-def test_sun_windows_are_never_alarm():
-    # 11:30 VN: pinned power + huge deficit, yet env_hot (nắng dội)
+def test_sun_window_excused_only_when_not_actually_cold():
+    """Guard 16/12: sun-window env_hot only excuses a zone that is
+    genuinely hot/near target (err ≤ TOL_C). A large COLD deficit during
+    sun hours is a real winter heating gap, not weather — so it falls
+    through to the deficit classes (here capacity_gap, since p_avg pins).
+    Freezing I on the old blanket rule was the zone-234 "biết lạnh mà
+    không sưởi" bug."""
+    # 11:30 VN: pinned power + huge COLD deficit → no longer env_hot,
+    # now the honest capacity_gap (I stays frozen but for HW reasons, not
+    # the weather excuse).
     assert classify_env(_vn(11), err_c=4.0, t_amb_c=20.0, sp_c=32.0,
-                        p_avg=100.0) == "env_hot"
-    assert classify_env(_vn(20), err_c=4.0, p_avg=100.0) == "env_hot"
-    # Boundary: window ends are exclusive-ish per [start, end)
+                        p_avg=100.0) == "capacity_gap"
+    assert classify_env(_vn(20), err_c=4.0, p_avg=100.0) == "capacity_gap"
+    # Boundary: window end is exclusive per [start, end).
     assert classify_env(_vn(14), err_c=4.0, p_avg=100.0) == "capacity_gap"
-    assert classify_env(_vn(9), err_c=4.0, p_avg=100.0) == "env_hot"
+    # Small deficit (within TOL_C) during sun hours → still env_hot.
+    assert classify_env(_vn(9), err_c=0.4, p_avg=100.0) == "env_hot"
+    # Genuinely HOT (negative err) during sun hours → env_hot, unchanged.
+    assert classify_env(_vn(11), err_c=-2.0, p_avg=100.0) == "env_hot"
+
+
+def test_sun_window_cold_with_headroom_lets_integral_learn():
+    """Zone 234 live case (12:54 VN, 27.8°C vs 33.5, ~50% power). Sun
+    hours + real cold + power headroom → NOT env_hot, NOT capacity_gap →
+    falls to ok/control path where the integral is free to wind up and
+    actually close the gap."""
+    verdict = classify_env(_vn(12), err_c=5.7, t_amb_c=14.4, sp_c=33.5,
+                           p_avg=58.0)
+    assert verdict not in ("env_hot",)          # I no longer frozen on sun
+    assert verdict != "capacity_gap"            # plenty of power headroom
 
 
 def test_warm_ambient_low_power_is_env_hot():
