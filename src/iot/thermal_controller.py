@@ -30,7 +30,11 @@ ThermalController — S3 unified heating law (2026-12-06).
     construction.
 
 Missing feed-forward inputs (no model yet, no ambient reading) degrade
-to "hold the last output, do not integrate" — never to a blind default.
+to a PROVISIONAL anchor: the last dispatched power becomes the working
+P_ff and the loop trims around it with P+I (2026-12-16 fix — freezing
+instead left an unfitted cold zone stuck at its takeover level). Only a
+truly fresh controller with no prior output returns None and defers a
+tick to the caller's fallback — never a blind default.
 
 Pure module: no DB, no MQTT. The service layer (HeaterController) owns
 model lookup, env-class lookup, and publishing.
@@ -177,16 +181,27 @@ class ThermalController:
             frozen_by = "overheat"       # unreachable, belt-and-braces
 
         if self.p_ff is None:
-            # No model / no ambient → HOLD last output, do not integrate.
-            # (Plan: "model/t_amb missing → giữ u cũ, không integral".)
-            self._last_p_term = p_term
-            self._latched_reason = frozen_by or "no-model"
+            # No fitted model / no ambient reading. Previously this froze
+            # the output at the takeover level (2026-12-16 bug: an
+            # unfitted zone sitting at 10%/heater while 14 °C below
+            # setpoint — "auto" in name only, P term discarded). Now: use
+            # the last DISPATCHED level as a PROVISIONAL feed-forward and
+            # fall through to normal P+I compose. The controller anchors
+            # around wherever the heater actually is and lets kp·e_eff +
+            # I drive temp toward setpoint. Bounded by u_min/u_max,
+            # two-tier slew, and the [i_min,i_max] clamp — so a wrong
+            # anchor cannot run away, and the moment the real p_ff arrives
+            # (line 143) it replaces the provisional value seamlessly.
             if self._current_output is None:
+                # Truly fresh controller — nothing to anchor on at all.
+                # Return None: the service falls back to PLUS TIME for
+                # one tick, then syncs the real level in.
+                self._latched_reason = frozen_by or "no-model"
                 self._last_ts = now
-                return None               # nothing to hold yet
-            self._last_temp = temp_c
-            self._last_ts = now
-            return self._current_output
+                return None
+            self.p_ff = float(self._current_output)
+            self._latched_reason = (frozen_by or "") + " provisional-ff"
+            self._latched_reason = self._latched_reason.strip() or "provisional-ff"
 
         if frozen_by is None:
             dt_s = 0.0

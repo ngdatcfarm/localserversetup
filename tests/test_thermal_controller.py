@@ -44,13 +44,18 @@ def test_ff_is_sticky_once_acquired():
     assert second > first                  # integral still trimming
 
 
-def test_blind_hold_only_when_model_never_arrived():
-    """No FF ever known → hold the dispatched level, do not integrate."""
+def test_unfitted_cold_zone_heats_via_provisional_ff():
+    """No model yet → use the takeover level as provisional P_ff and let
+    P+I drive up (2026-12-16 fix). The old blind-hold froze a cold zone
+    at 42% despite err 1.0; now it must climb toward setpoint."""
     c = ThermalController(setpoint=32.0)
     c.sync_state_to_dispatched(42.0, 31.0)  # takeover with no model
-    held = c(31.0, now=_at(60))
-    assert held == pytest.approx(42.0)
-    assert c.integral_pct == pytest.approx(0.0)
+    first = c(31.0, now=_at(60))            # err 1 → p_term 2.125 → 44.125
+    assert first == pytest.approx(44.125, abs=0.2)   # moved UP, not held
+    assert c.p_ff == pytest.approx(42.0)             # anchored on dispatched
+    for i in range(1, 30):                  # keep grinding while cold
+        c(31.0, now=_at(60 * (i + 1)))
+    assert c.last_output > 44.0             # integral + P keep ratcheting up
 
 
 # ─── composition + slew tiers ──────────────────────────────────
@@ -141,13 +146,13 @@ def test_sync_back_solves_integral():
     assert abs(out - 50.0) <= 10.0
 
 
-def test_sync_without_model_zeroes_integral_and_holds_level():
+def test_sync_without_model_zeroes_integral_then_trims():
     c = ThermalController(setpoint=32.0)           # no p_ff yet
     c.sync_state_to_dispatched(42.0, 31.0)
-    assert c.integral_pct == pytest.approx(0.0)
+    assert c.integral_pct == pytest.approx(0.0)    # cannot decompose → I=0
     assert c.last_output == 42.0
-    out = c(31.0, now=_at(30))                     # still blind → hold 42
-    assert out == pytest.approx(42.0)
+    out = c(31.0, now=_at(30))                     # provisional FF=42 → trims up
+    assert out > 42.0                              # cold → climbs, no longer frozen
 
 
 def test_set_setpoint_keeps_integral():
