@@ -2569,16 +2569,21 @@ export default {
                     </div>
                     <div class="text-sm font-medium mb-3">{{ statusSentence }}</div>
 
-                    <!-- Nút trao quyền THERMAL — chỉ hiện khi còn lệnh chủ động
-                         (sấy/chờ/test/MANIFEST) hoặc THERMAL đang tắt. -->
-                    <div v-if="hasActiveOverride" class="flex flex-wrap items-center gap-2 mb-3">
+                    <!-- Nút trao quyền THERMAL — LUÔN hiện (người dùng muốn
+                         một lối "về THERMAL" nằm sẵn). Disable + đổi hint khi
+                         chẳng còn gì để hủy. -->
+                    <div class="flex flex-wrap items-center gap-2 mb-3">
                         <button class="cf-btn cf-btn-sm bg-green-50 hover:bg-green-100 text-green-800 border border-green-300 disabled:opacity-50"
-                                :disabled="releaseBusy"
-                                title="Hủy MỌI lệnh chủ động (sấy trấu / chờ gà / test / MANIFEST) và trao quyền điều khiển lại cho THERMAL. KHÔNG nhả Dừng nóng — dừng nóng phải admin nhả riêng.">
+                                :disabled="releaseBusy || !hasActiveOverride"
+                                :title="hasActiveOverride
+                                    ? 'Hủy MỌI lệnh chủ động (sấy trấu / chờ gà / test / MANIFEST) và trao quyền điều khiển lại cho THERMAL. KHÔNG nhả Dừng nóng — dừng nóng phải admin nhả riêng.'
+                                    : 'Không có lệnh chủ động nào đang chạy — THERMAL đã là chủ zone.'">
                             <span v-if="releaseBusy">&#9203;</span> 🌡 Trao quyền THERMAL
                         </button>
                         <span class="cf-text-muted text-xs">
-                            Hủy sấy / chờ gà / test / MANIFEST đang chạy
+                            {{ hasActiveOverride
+                                ? 'Hủy sấy / chờ gà / test / MANIFEST đang chạy'
+                                : 'Đang chạy THERMAL — không có lệnh nào để hủy' }}
                         </span>
                     </div>
 
