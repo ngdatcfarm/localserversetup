@@ -346,6 +346,9 @@ def test_all_zone_routes_registered():
         ("POST",  "/zones/{zone_id}/test-mode"),
         ("GET",   "/zones/{zone_id}/test-mode"),
         ("GET",   "/zones/{zone_id}/env"),
+        # 140 (2026-12-16) — cai nhiệt (weaning ramp → 0 hold + resume)
+        ("POST",  "/zones/{zone_id}/wean"),
+        ("GET",   "/zones/{zone_id}/wean"),
         # S3 — unified thermal controller
         ("GET",   "/zones/{zone_id}/thermal"),
         ("POST",  "/zones/{zone_id}/thermal"),
@@ -380,10 +383,15 @@ def test_controller_owner_priority_chain():
     assert _controller_owner(zone_on, None, on("standby_active"),
                              None, on("test_mode_active"),
                              on("manifest_active")) == "STANDBY"
-    # 4. test thắng thermal/manifest
+    # 4. test thắng wean/thermal/manifest
     assert _controller_owner(zone_on, None, None, None,
                              on("test_mode_active"),
-                             on("manifest_active")) == "TEST"
+                             on("manifest_active"),
+                             on("wean_active")) == "TEST"
+    # 4b. wean (140) thắng thermal/manifest nhưng thua test
+    assert _controller_owner(zone_on, None, None, None, None,
+                             on("manifest_active"),
+                             on("wean_active")) == "WEAN"
     # 5. thermal_enabled thắng manifest (không có override)
     assert _controller_owner(zone_on, None, None, None, None,
                              on("manifest_active")) == "THERMAL"

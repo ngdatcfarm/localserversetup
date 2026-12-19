@@ -127,6 +127,44 @@ def test_fit_skips_env_hot_and_no_demand():
     assert full is None
 
 
+def test_fit_skips_capacity_gap_censored_points():
+    """17/12: capacity_gap samples are CENSORED, not steady-physics. The
+    zone sits pinned at 100% while still cold → (large ΔT, 100%) looks
+    perfectly steady to the filter but lies about the curve, dragging b
+    down exactly at the high-demand end. They must be excluded so the fit
+    recovers the true (a, b) from the honest points."""
+    a, b = 26.4, 8.9
+    s = _fit_samples(FIT_MIN_N + 60, a=a, b=b)
+    # Corrupt the coldest-ΔT block: pin power at 100 flat for 10′ (passes
+    # is_steady), cold deficit → the classifier labels it capacity_gap.
+    for i in range(len(s) // 2, len(s) // 2 + 40):
+        s[i]["t_amb_c"] = 20.0          # ΔT = 12 → true demand > 100
+        s[i]["power_pct"] = 100.0
+        s[i]["env"] = "capacity_gap"
+    fit = fit_zone_model(s, min_n=FIT_MIN_N, min_r2=0.3)
+    assert fit is not None
+    assert abs(fit.a_pct - a) < 0.5
+    assert abs(fit.b_pct_per_c - b) < 0.5
+    assert fit.n <= len(s) - 40         # gap rows did not enter the regression
+
+
+def test_fit_genuine_100pct_hold_still_counts():
+    """A night where 100% truly HOLDS setpoint (err ≈ 0) is not a gap —
+    the classifier labels it ok — and that point is the physics answer to
+    'is 100% a legal hold level'. It must stay in the fit even though the
+    actuator is saturated."""
+    s = _fit_samples(FIT_MIN_N + 20)
+    # A block pinned at 100% but ON target: ambient raised so ΔT matches
+    # the true curve at P=100, env stays "ok" (no deficit → no gap).
+    for i in range(len(s) // 2, len(s) // 2 + 30):
+        s[i]["t_amb_c"] = 32.0 - (100.0 - 26.4) / 8.9   # ΔT where curve says 100
+        s[i]["power_pct"] = 100.0
+        s[i]["env"] = "ok"
+    fit = fit_zone_model(s, min_n=FIT_MIN_N, min_r2=0.3)
+    assert fit is not None
+    assert fit.n >= FIT_MIN_N
+
+
 def test_fit_rejects_negative_slope():
     # "More demand → LESS power" is not a heating curve, even when n and
     # R² are perfect: ΔT = 2 + 0.1i grows while power falls → slope < 0.

@@ -98,11 +98,27 @@ def test_integral_freezes_in_env_hot():
     assert c.integral_pct == pytest.approx(0.0)
 
 
-def test_integral_freezes_in_capacity_gap():
+def test_capacity_gap_freezes_only_at_the_real_ceiling():
+    """17/12 semantics: the capacity_gap freeze guards against winding I
+    when hardware cannot deliver — valid only while the composed demand
+    actually sits at u_max. p_ff 90 / u_max 95 / err 0.8 → the freeze
+    engages the moment p_ff+trim+I ≥ 94.5 (I ≈ +3.2), NOT at tick 1."""
+    c = ThermalController(setpoint=32.0, p_ff=90.0, u_max=95.0)
+    for i in range(1, 20):
+        c(31.2, env_class="capacity_gap", now=_at(i * 60))
+    assert 2.5 <= c.integral_pct <= 3.3          # wound, then frozen at rail
+
+
+def test_capacity_gap_keeps_learning_below_the_ceiling():
+    """Mirror case: p_ff 50, u_max 95 — the loop is NOT at the hardware
+    limit, so the integral must keep winding (233's lesson: freezing I
+    early is what plateaued the zone). Bounded by i_max, not by env."""
     c = ThermalController(setpoint=32.0, p_ff=50.0)
-    for i in range(20):
+    for i in range(1, 40):
         c(28.0, env_class="capacity_gap", now=_at(i * 60))
-    assert c.integral_pct == pytest.approx(0.0)
+    assert c.integral_pct == pytest.approx(20.0)  # wound to the rail
+    assert c.p_ff == pytest.approx(50.0)          # model FF: migration disarmed
+    assert c.last_output == pytest.approx(79.6, abs=0.5)  # 50+9.6+20, not 50+0
 
 
 def test_integral_accumulates_when_ok_and_clamps():
@@ -198,6 +214,259 @@ def test_none_overrides_fall_back_to_defaults():
     c = ThermalController(setpoint=32.0, p_ff=50.0, kp=None, ki=None)
     assert c.kp == ThermalController.DEFAULTS["kp"]
     assert c.ki == ThermalController.DEFAULTS["ki"]
+
+
+# ─── Phase 1 (2026-12-16): adaptive-FF integral migration ──────
+def _anchored_cold_controller(sp=32.0, anchor=27.5, temp=18.0):
+    """Zone-233 shape: no model, provisional anchor, deep cold."""
+    c = ThermalController(setpoint=sp)
+    c.sync_state_to_dispatched(anchor, temp)
+    c(temp, now=T0)                       # anchors p_ff = 27.5
+    return c
+
+
+def test_migration_climbs_past_the_plateau_to_u_max():
+    """The exact 233 trap: anchor 27.5 + trim 27.5 + I≤20 plateaued the
+    zone at 47% while 14 °C cold. Migration must carry p_ff to the ceiling."""
+    c = _anchored_cold_controller()
+    for i in range(1, 120):
+        c(18.0, now=_at(i * 60))          # 1 min/tick, err 14
+    assert c.provisional is True          # still no model supplied
+    assert c.ff_migrated is True
+    assert c.integral_pct == pytest.approx(20.0)   # rail refills after shift
+    assert c.last_output == 95.0                    # u_max, not 47
+
+
+def test_migration_tick_preserves_p_ff_plus_I():
+    """Output continuity: on the SHIFT tick the sum p_ff+I is invariant
+    (effort moves between terms). The climb comes from I RE-WINDING toward
+    the rail on the following ticks — that is the designed thrust."""
+    c = ThermalController(setpoint=32.0, p_ff=30.0)
+    c._provisional = True                  # simulate anchored baseline
+    c(18.0, now=T0)                        # seed clock/output
+    c._integral = 20.0                     # pinned at the rail
+    c._rail_ticks = 2.0                    # next pinned tick fires migration
+    before_sum = c.p_ff + c._integral
+    before_out = c.last_output
+    c(18.0, now=_at(60))                   # integrate clamps 20 → shift fires
+    assert c.p_ff == pytest.approx(33.0)   # +3 %/min × 1 min
+    assert c.integral_pct == pytest.approx(17.0)
+    assert c.p_ff + c.integral_pct == pytest.approx(before_sum)
+    assert abs(c.last_output - before_out) <= c.fast_step_pct + 1e-9
+
+
+def test_migration_only_while_provisional():
+    """A model-supplied p_ff always wins and DISARMS migration."""
+    c = ThermalController(setpoint=32.0, p_ff=50.0)
+    c(28.0, now=T0)
+    for i in range(1, 60):
+        c(28.0, p_ff=50.0, now=_at(i * 60))   # model keeps re-asserting
+    assert c.p_ff == pytest.approx(50.0)      # never moved
+    assert c.ff_migrated is False
+    assert c.provisional is False
+
+
+def test_migration_frozen_in_env_hot():
+    """Fighting the weather must not launder itself into the baseline —
+    env_hot freezes migration exactly like the integral."""
+    c = _anchored_cold_controller()
+    for i in range(1, 60):
+        c(18.0, env_class="env_hot", now=_at(i * 60))
+    assert c.p_ff == pytest.approx(27.5)      # anchor untouched
+    assert c.ff_migrated is False
+
+
+def test_capacity_gap_ladder_climbs_while_headroom_exists():
+    """Rewritten rule (17/12): deep cold under a hardware ceiling used to
+    freeze everything at 27.5 % mid-climb. 'Hardware is the limit' means
+    the RIGHT answer is to BE at the limit — the gap ladder walks p_ff to
+    u_max (still 3 %/min, still slew-bounded, latch still on top)."""
+    c = _anchored_cold_controller()
+    for i in range(1, 60):
+        c(18.0, env_class="capacity_gap", now=_at(i * 60))
+    assert c.p_ff == pytest.approx(95.0)          # laddered to the ceiling
+    assert c.ff_migrated is True
+    assert c.last_output == 95.0                  # full hardware authority
+
+
+def test_capacity_gap_freezes_when_really_pinned():
+    """u_max genuinely below demand (ceiling 50, trim alone overshoots
+    it): composed demand sits at the rail from tick 1 → the classic
+    integral freeze still applies — winding I toward heat the hardware
+    cannot make remains pointless, and the ladder is capped at u_max."""
+    c = ThermalController(setpoint=32.0, p_ff=27.5, u_max=50.0)
+    c._provisional = True
+    for i in range(1, 20):
+        out = c(18.0, env_class="capacity_gap", now=_at(i * 60))
+    assert c.integral_pct == pytest.approx(0.0)   # frozen at the true rail
+    assert c.p_ff == pytest.approx(50.0)          # ladder to ceiling, stops
+    assert out == pytest.approx(50.0)
+
+
+def test_migration_retreats_when_hot_and_I_pinned_low():
+    """Mirror case: provisional anchor too HIGH — I saturates negative
+    against a hot error → p_ff must back off (bounded, bumpless sum)."""
+    # 30.4 °C vs sp 30 → err −0.4 (under the +0.5 overheat trigger, so no
+    # latch) but beyond the deadband → I winds down to the low rail.
+    c = ThermalController(setpoint=30.0)
+    c.sync_state_to_dispatched(60.0, 30.4)
+    c(30.4, now=T0)                            # anchor p_ff = 60
+    for i in range(1, 300):
+        c(30.4, now=_at(i * 60))
+    assert c.integral_pct == pytest.approx(-20.0)
+    assert c.ff_migrated is True
+    assert c.p_ff < 60.0                       # baseline retreated
+
+
+def test_migration_rate_limited_per_tick():
+    """Shift ≤ ff_migrate_pct_per_min × dt (clamped by max_dt_s) and ≤
+    2×fast_step — one tick can never vault the anchor."""
+    c = _anchored_cold_controller()
+    prev_pff = c.p_ff
+    jumped = 0
+    for i in range(1, 60):
+        c(18.0, now=_at(i * 60))
+        jumped = max(jumped, c.p_ff - prev_pff)
+        prev_pff = c.p_ff
+    # 60 s ticks → 3 %/tick budget; rail fires every 3 ticks.
+    assert jumped <= 3.0 + 1e-9
+
+
+# ─── A+B (2026-12-17): latch retreat + provisional headroom ─────
+def test_latch_edge_retreats_provisional_ff():
+    """The 234 fix: a latch is proof the baseline exceeds the hold
+    level — retreat one step per RISING EDGE, then hold steady while
+    latched (no double-counting within one cycle)."""
+    c = ThermalController(setpoint=32.0, p_ff=75.0)
+    c._provisional = True
+    out = c(32.6, now=T0)                        # ≥ sp+0.5 → latch
+    assert out == 0.0
+    assert c.p_ff == pytest.approx(65.0)         # −10 % retreat
+    assert c.latch_retreats == 1
+    assert c.ff_migrated is True                 # persist trigger widens
+    c(32.7, now=_at(60))                         # still latched
+    c(32.6, now=_at(120))
+    assert c.latch_retreats == 1                 # edges only, not levels
+
+
+def test_latch_retreat_only_while_provisional():
+    """A fitted model owns the baseline — the controller may not
+    launder a transient latch into the learned curve."""
+    c = ThermalController(setpoint=32.0, p_ff=75.0)   # model: not provisional
+    c(32.6, now=T0)
+    assert c.p_ff == pytest.approx(75.0)
+    assert c.latch_retreats == 0
+
+
+def test_latch_retreat_survives_env_hot():
+    """The exact 234 deadlock: env_hot froze I so pinned_low never armed
+    and the baseline was stranded at 100. Heat the zone ITSELF produced
+    cannot be faked by the sun — retreat keeps authority in every env
+    class (the freeze only guards the UPWARD direction)."""
+    c = ThermalController(setpoint=32.0, p_ff=100.0)
+    c._provisional = True
+    c(32.6, env_class="env_hot", now=T0)
+    assert c.p_ff == pytest.approx(90.0)
+
+
+def test_latch_retreat_floors_at_u_min():
+    c = ThermalController(setpoint=32.0, p_ff=5.0)
+    c._provisional = True
+    c(32.6, now=T0)                              # 5 − 10 → 0
+    assert c.p_ff == pytest.approx(0.0)
+    c(31.0, now=_at(60))                         # released
+    c(32.6, now=_at(120))                        # latched again
+    assert c.p_ff == 0.0                         # never negative
+
+
+def test_headroom_caps_provisional_anchor_and_seed():
+    """B: a takeover at full power must NOT become a full-power
+    baseline — anchoring caps at u_max − ff_headroom_pct (and by the
+    same lazy cap, so does a DB-restored seed of 100)."""
+    c = ThermalController(setpoint=32.0, u_max=100.0)
+    c.sync_state_to_dispatched(100.0, 32.0)      # no model → anchors next
+    c(32.0, now=T0)
+    assert c.p_ff == pytest.approx(80.0)
+    assert c.last_output < 100.0                 # slews back down
+
+
+def test_headroom_still_lets_output_reach_u_max():
+    """Headroom moves authority from the baseline to P+I — a deep-cold
+    zone must still be able to command the full ceiling (233 lesson).
+    """
+    c = _anchored_cold_controller()              # u_max 95 → ff cap 75
+    for i in range(1, 201):
+        c(18.0, now=_at(i * 60))
+    assert c.p_ff == pytest.approx(75.0)         # baseline capped
+    assert c.last_output == 95.0                 # but output still rails
+
+
+def test_headroom_cap_skipped_while_env_frozen():
+    """The 234 evening case (capacity_gap, genuinely 1 °C short at 100
+    under a 14.9 °C barn): I is frozen there, so a capped baseline
+    could not be refilled — capping would STRAND a capacity-short zone
+    below the ceiling it truly needs. The cap is settle-regime only."""
+    c = ThermalController(setpoint=33.2, p_ff=100.0, u_max=100.0)
+    c._provisional = True
+    for i in range(1, 20):
+        out = c(32.2, env_class="capacity_gap", now=_at(i * 60))
+    assert out == pytest.approx(100.0)           # full authority kept
+    # Same for env_hot with a cold zone: the freeze owns the headroom.
+    c2 = ThermalController(setpoint=33.2, p_ff=100.0, u_max=100.0)
+    c2._provisional = True
+    out2 = c2(32.2, env_class="env_hot", now=_at(60))
+    assert out2 == pytest.approx(100.0)
+
+
+def test_capacity_gap_walks_capped_baseline_back_to_u_max():
+    """Direction 1: cap compressed p_ff to 80 while env was ok; the
+    evening turns truly capacity-short (classifier: p_avg ≥ 92, err >
+    0.5) — the provisional baseline must regain FULL authority at the
+    migration ladder's rate, not stay stranded at 80+trim+frozen-I."""
+    c = ThermalController(setpoint=33.2, p_ff=80.0, u_max=100.0)
+    c._provisional = True
+    for i in range(1, 30):                        # 29 min of real deficit
+        out = c(32.2, env_class="capacity_gap", now=_at(i * 60))
+    assert c.p_ff == pytest.approx(100.0)         # 3 %/min ladder to ceiling
+    assert out == pytest.approx(100.0)            # and it actually arrives
+    assert c.ff_migrated is True                  # experience gets persisted
+
+
+def test_latch_retreat_still_brackets_capacity_gap_recovery():
+    """Safety pair: the gap-rule only climbs on PROVEN deficit; the
+    first hot day back means the sun carries the zone — latch edges
+    retreat the recovered baseline again. Continuous learning is the
+    climb/descend pair, not a one-way ratchet to 100."""
+    c = ThermalController(setpoint=33.2, p_ff=80.0, u_max=100.0)
+    c._provisional = True
+    for i in range(1, 13):
+        c(32.2, env_class="capacity_gap", now=_at(i * 60))
+    assert c.p_ff == pytest.approx(100.0)         # gap climbed it back up
+    c(32.0, env_class="env_hot", now=_at(800))    # sun returns — still cold,
+    # env_hot freezes (no climb logic there)
+    c(33.8, now=_at(900))                         # overshoot → latch edge
+    assert c.p_ff == pytest.approx(90.0)          # A retreats one step
+
+
+def test_latch_retreat_finds_equilibrium_234_sim():
+    """Flagship: the closed loop on a first-order barn plant — heat-up
+    at 0.4 °C/min@100%, loss 0.02 °C/min/°C over a 24 °C ambient (the
+    234 night shape, P_hold ≈ 46%). Starting from a cold-morning
+    baseline stranded at 100%, the latch/retreat cycle must CONVERGE:
+    p_ff lands near the balance point and the temperature settles."""
+    c = ThermalController(setpoint=33.2, p_ff=100.0, u_max=100.0,
+                          ff_headroom_pct=0.0)   # isolate A
+    c._provisional = True
+    temp = 30.0
+    retreats_at_360 = None
+    for t in range(1, 601):                      # 10 h at 1 min/tick
+        c(temp, now=_at(t * 60))
+        temp += 0.004 * c.last_output - 0.02 * (temp - 24.0)
+        if t == 360:
+            retreats_at_360 = c.latch_retreats   # 6 h in
+    assert c.p_ff < 60.0                         # left the heat-up ceiling
+    assert abs(temp - 33.2) <= 0.5               # holding at setpoint
+    assert c.latch_retreats == retreats_at_360   # sawtooth dead by hour 6
 
 
 # ─── migration 128: audit sources must be allowed by the CHECK ──

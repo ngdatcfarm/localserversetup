@@ -17,10 +17,20 @@ ThermalController — S3 unified heating law (2026-12-06).
                        toward the whole evening's deficit (the exact
                        windup the 2-month data showed: rails 88–92%),
       - capacity_gap   pinned at the ceiling — extra integral cannot
-                       create heat the hardware does not have,
+                       create heat the hardware does not have (since
+                       17/12 this freeze is CONDITIONAL: it engages
+                       only while the composed demand actually sits at
+                       u_max, because an early freeze stranded the
+                       baseline+I at 96.6 % below the ceiling the
+                       zone genuinely needed),
       - overheat latch ported verbatim from ManifestController
                        (:782–808): trigger sp+0.5, release sp+0.2→0.3 —
-                       cutting is instant, resuming is decisive.
+                       cutting is instant, resuming is decisive. Its
+                       RISING EDGE additionally retreats a provisional
+                       p_ff one step (A, 2026-12-17): a latch is
+                       zone-local proof the baseline sits above the hold
+                       level, and no env freeze may hide that evidence —
+                       the asymmetry is what turned 234 into a relay.
   * Two-tier slew (fast 10% / slow 1.5% per tick, split at fast_err
     0.4 °C) — feather near target, climb hard when far.
   * ``sync_state_to_dispatched`` back-solves ``I`` from the level the
@@ -79,6 +89,26 @@ class ThermalController:
         t_over_c=0.5,
         t_over_release_c=0.3,
         max_dt_s=120.0,
+        # Phase 1 (2026-12-16): adaptive-FF integral migration. While the
+        # FF is PROVISIONAL (self-anchored, no fitted model), a rail-pinned
+        # integral means the anchor is wrong — shift authority from I to
+        # p_ff so the baseline keeps climbing past the ±i_max rail instead
+        # of plateauing (zone 233 died at 47% = 0 + 27.5 + 20).
+        ff_migrate_pct_per_min=3.0,
+        migrate_min_rail_ticks=3,
+        # A+B (2026-12-17): the retreat half. Migration alone is one-way
+        # under sun (env_hot freezes I, so pinned_low never arms) — a cold
+        # morning legitimately ratchets p_ff to the CEILING, which is a
+        # heat-UP demand, never the hold level. The zone then degenerates
+        # into a latch-only relay (234: 100%→0% sawtooth every ~10 min).
+        # ff_retreat_on_latch_pct: each overheat-latch RISING EDGE is
+        # local, sensor-proven evidence the baseline is too high — back
+        # p_ff off one step (immune to the env_hot freeze, only while
+        # provisional). ff_headroom_pct: a provisional baseline parked at
+        # u_max starves P+I of authority, so keep it this far below the
+        # ceiling; the headroom is what kp·e and I spend on transients.
+        ff_retreat_on_latch_pct=10.0,
+        ff_headroom_pct=20.0,
     )
 
     def __init__(self, setpoint: float, p_ff: Optional[float] = None,
@@ -100,8 +130,22 @@ class ThermalController:
         self.t_over_c = float(p["t_over_c"])
         self.t_over_release_c = float(p["t_over_release_c"])
         self.max_dt_s = float(p["max_dt_s"])
+        self.ff_migrate_pct_per_min = float(p["ff_migrate_pct_per_min"])
+        self.migrate_min_rail_ticks = float(p["migrate_min_rail_ticks"])
+        self.ff_retreat_on_latch_pct = float(p["ff_retreat_on_latch_pct"])
+        self.ff_headroom_pct = float(p["ff_headroom_pct"])
 
         self._integral = 0.0
+        # Adaptive-FF state (Phase 1). _provisional: p_ff currently holds a
+        # self-anchored value, NOT a model-provided one — migration only
+        # ever runs in that mode. _rail_ticks: consecutive ticks the
+        # integral has sat pinned against a rail. _ff_migrated: set once any
+        # shift happened — the service uses (provisional && migrated) as
+        # the persist trigger.
+        self._provisional = False
+        self._rail_ticks = 0
+        self._ff_migrated = False
+        self._latch_retreats = 0
         self._current_output: Optional[float] = None
         self._last_temp: Optional[float] = None
         self._last_ts: Optional[datetime] = None
@@ -127,6 +171,25 @@ class ThermalController:
     def last_output(self) -> Optional[float]:
         return self._current_output
 
+    @property
+    def provisional(self) -> bool:
+        """True while p_ff is a self-anchored (non-model) value."""
+        return self._provisional
+
+    @property
+    def ff_migrated(self) -> bool:
+        """True once integral migration has ever shifted p_ff — persist
+        trigger for the service (the adaptive baseline is worth saving).
+        Latch-driven retreats set it too: retreated experience is exactly
+        what must survive a restart."""
+        return self._ff_migrated
+
+    @property
+    def latch_retreats(self) -> int:
+        """How many overheat-latch edges have backed the provisional
+        baseline down — the equilibrium-search counter."""
+        return self._latch_retreats
+
     def decomposition(self) -> dict:
         """Current term split — stored in actuator_log `note` (S3 plan)."""
         return {
@@ -134,6 +197,8 @@ class ThermalController:
             "p_trim": round(self._last_p_term, 2),
             "i": round(self._integral, 2),
             "env_frozen": self._latched_reason,
+            "provisional": self._provisional,
+            "latch_retreats": self._latch_retreats,
         }
 
     # ─── the control law ─────────────────────────────────────────
@@ -145,7 +210,10 @@ class ThermalController:
         solid to compute against yet (no FF and no prior output).
         """
         if p_ff is not None:
+            # A model-supplied FF always wins and DISARMS migration —
+            # nightly 'fit' replaces the provisional baseline seamlessly.
             self.p_ff = float(p_ff)
+            self._provisional = False
         now = now or datetime.now(timezone.utc)
 
         # ── Over-temperature latch — ported verbatim from
@@ -155,6 +223,21 @@ class ThermalController:
         #    first released tick slews from the REAL dispatched level.
         trigger_c = self.setpoint + self.t_over_c
         if temp_c >= trigger_c:
+            # A (2026-12-17): a latch RISING EDGE while provisional is
+            # sensor-proven, zone-local evidence the FF baseline is too
+            # high for now — back it off one step. Deliberately NOT
+            # gated on frozen_by: the env_hot freeze protects the
+            # baseline from WEATHER windup (going UP); heat the zone
+            # itself produced cannot be faked by the sun, so retreat
+            # keeps full authority in every env class. No I compensation:
+            # this tick already dispatches u_min via the latch, and the
+            # lower post-release level IS the designed derate.
+            if (not self._overheat_latched and self._provisional
+                    and self.p_ff is not None):
+                self.p_ff = _clamp(self.p_ff - self.ff_retreat_on_latch_pct,
+                                   self.u_min, self.u_max)
+                self._ff_migrated = True
+                self._latch_retreats += 1
             self._overheat_latched = True
         elif temp_c < trigger_c - self.t_over_release_c:
             self._overheat_latched = False
@@ -172,11 +255,26 @@ class ThermalController:
 
         # ── Integral ───────────────────────────────────────────────
         frozen_by = None
-        if env_class in ("env_hot", "capacity_gap"):
-            # The deficit belongs to the weather / the hardware ceiling,
-            # not to the loop. Integrating it would wind I to the rail
-            # exactly when it can do nothing — the 2-month pathology.
-            frozen_by = env_class
+        if env_class == "env_hot":
+            # The deficit belongs to the weather, not to the loop.
+            # Integrating a sun-shaped hole winds I toward the whole
+            # evening's fake deficit — the 2-month pathology. env_hot
+            # keeps the unconditional freeze: the sun can push temp
+            # over setpoint with ZERO power, so no I movement under
+            # sun is trustworthy in EITHER direction.
+            frozen_by = "env_hot"
+        elif env_class == "capacity_gap":
+            # Direction 2 (2026-12-17): freeze ONLY while the ceiling
+            # is actually pinned. "Extra integral cannot create heat
+            # the hardware does not have" is true at u_max — and only
+            # there. With composed demand below the ceiling the
+            # integral still has real work to do; freezing it early
+            # was half of the 96.6 % trap (I stranded at +12.1 of 20).
+            pinned_now = (self.p_ff is None
+                          or self.p_ff + p_term + self._integral
+                          >= self.u_max - 0.5)
+            if pinned_now:
+                frozen_by = "capacity_gap"
         if frozen_by is None and self._overheat_latched:
             frozen_by = "overheat"       # unreachable, belt-and-braces
 
@@ -200,19 +298,102 @@ class ThermalController:
                 self._last_ts = now
                 return None
             self.p_ff = float(self._current_output)
+            self._provisional = True
             self._latched_reason = (frozen_by or "") + " provisional-ff"
             self._latched_reason = self._latched_reason.strip() or "provisional-ff"
 
+        dt_s = 0.0
+        if self._last_ts is not None:
+            dt_s = (now - self._last_ts).total_seconds()
+        dt_s = _clamp(dt_s, 0.0, self.max_dt_s)
+
         if frozen_by is None:
-            dt_s = 0.0
-            if self._last_ts is not None:
-                dt_s = (now - self._last_ts).total_seconds()
-            dt_s = _clamp(dt_s, 0.0, self.max_dt_s)
             self._integral = _clamp(
                 self._integral + self.ki * err * (dt_s / 60.0),
                 self.i_min, self.i_max,
             )
         self._latched_reason = frozen_by
+
+        # ── Adaptive-FF integral migration (Phase 1, 2026-12-16) ────
+        # Only while the FF is provisional: a rail-pinned integral with a
+        # still-present error means the anchored baseline sits below (or
+        # above) the level that actually holds setpoint. Move the effort
+        # from I into p_ff so the compose can exceed ±i_max reach. The
+        # SUM p_ff + I is preserved on the shift tick (bumpless); the
+        # climb comes from I re-winding toward the rail on later cold
+        # ticks — still bounded by two-tier slew and u_max. env_hot /
+        # capacity_gap freeze migration exactly like the integral: never
+        # blame the weather or the hardware for the baseline.
+        if (self._provisional and frozen_by is None
+                and self.p_ff is not None):
+            eps = 1e-6
+            pinned_high = (self._integral >= self.i_max - eps
+                           and err > self.deadband_c)
+            pinned_low = (self._integral <= self.i_min + eps
+                          and err < -self.deadband_c)
+            if pinned_high or pinned_low:
+                self._rail_ticks += 1
+            else:
+                self._rail_ticks = 0
+            if self._rail_ticks >= self.migrate_min_rail_ticks:
+                shift = min(self.ff_migrate_pct_per_min * dt_s / 60.0,
+                            2 * self.fast_step_pct)
+                if pinned_high:
+                    self.p_ff = _clamp(self.p_ff + shift,
+                                       self.u_min, self.u_max)
+                    self._integral = _clamp(self._integral - shift,
+                                            self.i_min, self.i_max)
+                elif pinned_low:
+                    self.p_ff = _clamp(self.p_ff - shift,
+                                       self.u_min, self.u_max)
+                    self._integral = _clamp(self._integral - shift,
+                                            self.i_min, self.i_max)
+                self._ff_migrated = True
+                self._rail_ticks = 0
+
+        # ── B (2026-12-17): provisional headroom cap ───────────────
+        # A baseline parked AT the ceiling leaves P+I nothing to push
+        # with and makes every cold transient a latch event. Cap it
+        # ff_headroom_pct below u_max — u_max itself stays reachable via
+        # trim+I. Applied AFTER anchoring and migration and to any
+        # service-restored seed (p_ff set pre-tick), so all three entry
+        # paths converge on the same ceiling. Model FF (non-provisional)
+        # is never capped — the fitted curve owns that authority.
+        # GATED on frozen_by is None (live-data lesson, 234 evening):
+        # under a freeze the integral cannot refill the headroom, so
+        # capping there would strand a genuinely capacity-short zone
+        # BELOW the ceiling it actually needs (100 → 84.5 while already
+        # 1 °C under setpoint). The cap is a settle-regime device;
+        # while the environment owns the error, full-power-on-baseline
+        # is the CORRECT state, and retreat (A, never gated) is what
+        # walks it back when proven too high. capacity_gap is excluded
+        # by name because direction 2 lets it run UNfrozen while
+        # headroom exists — letting the cap bite there would instantly
+        # undo the authority the gap rule is rebuilding.
+        if (self._provisional and self.p_ff is not None
+                and frozen_by is None and env_class != "capacity_gap"):
+            ff_cap = max(self.u_min, self.u_max - self.ff_headroom_pct)
+            if self.p_ff > ff_cap:
+                self.p_ff = ff_cap
+
+        # ── Direction 1 (2026-12-17): capacity-gap full-power authority ──
+        # capacity_gap is the classifier SAYING "hardware is the limit
+        # and the zone is still cold" — for a provisional baseline the
+        # proven-correct hold level in that regime IS u_max (a fitted
+        # model would already return ~100 there; the cap must not make
+        # the scaffolding dumber than the physics). Walk the baseline
+        # back up at the migration rate — same 3 %/min ramp, still
+        # slew-limited downstream, still bracketed by retreat (A): if
+        # the sun returns and temp latches at sp+0.5, every edge takes
+        # 10 % back off. Full authority UP only under proven deficit;
+        # never faster than the ladder that climbed there this morning.
+        if (env_class == "capacity_gap" and self._provisional
+                and self.p_ff is not None and self.p_ff < self.u_max
+                and err > self.deadband_c):
+            climb = min(self.ff_migrate_pct_per_min * dt_s / 60.0,
+                        2 * self.fast_step_pct)
+            self.p_ff = min(self.p_ff + climb, self.u_max)
+            self._ff_migrated = True
 
         # ── Compose + clamp ────────────────────────────────────────
         target = _clamp(self.p_ff + p_term + self._integral,
@@ -274,3 +455,5 @@ class ThermalController:
         self._integral = 0.0
         self._overheat_latched = False
         self._latched_reason = None
+        self._rail_ticks = 0
+        self._latch_retreats = 0

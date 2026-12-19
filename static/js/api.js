@@ -789,7 +789,8 @@ const API = {
             },
             // S5 aggregate — 1 request thay cho 10-call poll storm của
             // refreshLive. Trả về {zone, members, heaters, boost, standby,
-            // emergency_stop, test_mode, manifest, thermal, controller_owner}.
+            // emergency_stop, test_mode, wean, manifest, thermal,
+            // controller_owner}.
             dashboard(id) {
                 return API.get('/api/brooder/zones/' + id + '/dashboard');
             },
@@ -823,6 +824,25 @@ const API = {
                     });
                 },
                 cancel(id) { return API.brooder.zones.testMode.start(id, 0, 0); },
+            },
+            // Cai nhiệt (140) — ramp mọi heater về 0% rồi GIỮ; controller
+            // vẫn sync bumpless, restart giữa chừng tiếp tục đúng bậc.
+            wean: {
+                get(id) {
+                    return API.get('/api/brooder/zones/' + id + '/wean');
+                },
+                start(id, ratePctPerMin, note) {
+                    return API.post('/api/brooder/zones/' + id + '/wean', {
+                        action: 'start',
+                        rate_pct_per_min: Number(ratePctPerMin) || 5,
+                        note: note || null,
+                    });
+                },
+                stop(id) {
+                    return API.post('/api/brooder/zones/' + id + '/wean', {
+                        action: 'stop',
+                    });
+                },
             },
             // Emergency stop (S4) — latch toàn zone về 0%. Release = admin.
             estop: {

@@ -171,7 +171,8 @@ def fit_zone_model(samples: Sequence[Dict], min_n: int = FIT_MIN_N,
                    min_r2: float = FIT_MIN_R2,
                    age_band: Optional[str] = None,
                    fit_at: Optional[datetime] = None) -> Optional[ZoneModelFit]:
-    """Regress P ~ (sp − t_amb) over steady, non-env_hot samples.
+    """Regress P ~ (sp − t_amb) over steady samples that are neither
+    sun-fed (env_hot) nor hardware-censored (capacity_gap).
 
     Each sample: ``{ts, power_pct, sp_c, t_amb_c, env}`` (ts ascending).
     Returns None when gates fail (too few steady points or R² too low) —
@@ -180,7 +181,15 @@ def fit_zone_model(samples: Sequence[Dict], min_n: int = FIT_MIN_N,
     xs: List[float] = []
     ys: List[float] = []
     for i, s in enumerate(samples):
-        if s.get("env") == "env_hot":
+        # 17/12: capacity_gap samples are CENSORED, not steady — the zone
+        # sat flat at the ceiling while still cold (true demand > what the
+        # heater can give), so (ΔT, 100%) is a lie about the curve and it
+        # drags b down exactly at the large-ΔT end the model needs most.
+        # env_hot stays excluded as before (sun-powered output). Genuine
+        # "100 % holds setpoint" nights carry err ≈ 0 → not classified as
+        # a gap → still count, which is the physics answer to "is 100 % a
+        # legal hold level?" — yes, when the data says it holds.
+        if s.get("env") in ("env_hot", "capacity_gap"):
             continue
         p = s.get("power_pct")
         sp = s.get("sp_c")

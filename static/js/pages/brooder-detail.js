@@ -183,6 +183,7 @@ export default {
             applyThermalState(d.thermal);
             applyEstopState(d.emergency_stop);
             applyTestModeState(d.test_mode);
+            applyWeanState(d.wean);
             controllerOwner.value = d.controller_owner || 'PLUS_TIME';
         }
 
@@ -662,13 +663,76 @@ export default {
                 standbyBusy.value = false;
             }
         }
+        // ── Cai nhiệt (140, 2026-12-16) ─────────────────────────
+        // Ramp mọi heater của zone về 0% theo %/phút rồi GIỮ 0 tới khi
+        // operator dừng. Controller vẫn sync theo mức thật → resume
+        // bumpless, kinh nghiệm tự học (p_ff + I) không mất. Restart giữa
+        // chừng tiếp tục ĐÚNG bậc (vị trí suy từ đồng hồ wall-clock).
+        const weanActive = ref(false);
+        const weanPct = ref(null);
+        const weanFrom = ref(null);
+        const weanRate = ref(null);
+        const weanHoldingZero = ref(false);
+        const weanBusy = ref(false);
+
+        async function startWean(ratePctPerMin) {
+            if (weanBusy.value) return;
+            try {
+                weanBusy.value = true;
+                const r = await API.brooder.zones.wean.start(
+                    zoneId.value, ratePctPerMin);
+                applyWeanState(r);
+                await refreshLive();
+                if (weanActive.value) {
+                    showToast('Đang cai nhiệt từ '
+                        + (weanFrom.value != null ? weanFrom.value : '—')
+                        + '%, giảm ' + weanRate.value + '%/phút', 'success');
+                }
+            } catch (e) {
+                showToast('Lỗi: ' + e.message, 'error');
+            } finally {
+                weanBusy.value = false;
+            }
+        }
+        async function stopWean() {
+            if (weanBusy.value) return;
+            try {
+                weanBusy.value = true;
+                await API.brooder.zones.wean.stop(zoneId.value);
+                weanActive.value = false;
+                weanPct.value = null;
+                weanHoldingZero.value = false;
+                showToast('Đã dừng cai nhiệt — THERMAL chiếm lại bumpless', 'info');
+                await refreshLive();
+            } catch (e) {
+                showToast('Lỗi: ' + e.message, 'error');
+            } finally {
+                weanBusy.value = false;
+            }
+        }
+        function applyWeanState(r) {
+            if (!r) return;
+            if (r.wean_active) {
+                weanActive.value = true;
+                weanPct.value = r.wean_pct;
+                weanFrom.value = r.from_pct;
+                weanRate.value = r.rate_pct_per_min;
+                weanHoldingZero.value = !!r.holding_zero;
+            } else if (weanActive.value) {
+                weanActive.value = false;
+                weanPct.value = null;
+                weanHoldingZero.value = false;
+            }
+        }
+
         // ── Trao quyền THERMAL (2026-12-16) ──────────────────────
         // Một nút dọn MỌI lệnh chủ động (sấy/trấu · chờ gà · test ·
         // MANIFEST) + bật THERMAL. Không nhả dừng nóng — admin release riêng.
         const releaseBusy = ref(false);
         const hasActiveOverride = computed(() =>
             boostActive.value || standbyActive.value ||
-            testActive.value || manifestActive.value || !thermalEnabled.value);
+            testActive.value || weanActive.value ||
+            manifestActive.value || !thermalEnabled.value);
         async function releaseToThermal() {
             if (releaseBusy.value) return;
             try {
@@ -1016,6 +1080,7 @@ export default {
             BOOST:     { label: '🔥 GIA NHIỆT NHANH', cls: 'cf-badge-orange' },
             STANDBY:   { label: '🐔 CHỜ GÀ', cls: 'cf-badge-blue' },
             TEST:      { label: '🧪 TEST MODE', cls: 'cf-badge-yellow' },
+            WEAN:      { label: '🐥 CAI NHIỆT', cls: 'cf-badge-yellow' },
             THERMAL:   { label: '🌡 THERMAL', cls: 'cf-badge-green' },
             MANIFEST:  { label: 'MANIFEST', cls: 'cf-badge-green' },
             PLUS_TIME: { label: 'PLUS TIME', cls: 'cf-badge-purple-outline' },
@@ -1060,6 +1125,11 @@ export default {
                     act = 'đang ép ' + standbyPower.value + '% (chờ gà)'; break;
                 case 'TEST':
                     act = 'đang ép ' + (testPowerNow.value != null ? testPowerNow.value : '—') + '% (test)'; break;
+                case 'WEAN':
+                    act = weanHoldingZero.value
+                        ? 'đã cai xong — đang giữ 0%'
+                        : 'đang cai nhiệt → '
+                          + (weanPct.value != null ? weanPct.value : '—') + '%'; break;
                 default:
                     act = z.last_power_total_pct != null
                         ? 'đang sưởi ' + fmtNum(z.last_power_total_pct, 0) + '%'
@@ -1897,6 +1967,9 @@ export default {
             // PLUS TIME is always on — no handlers to expose.
             startBoost, cancelBoost,
             startStandby, cancelStandby,
+            // Cai nhiệt (140, 2026-12-16).
+            weanActive, weanPct, weanFrom, weanRate, weanHoldingZero, weanBusy,
+            startWean, stopWean,
             // Trao quyền THERMAL (2026-12-16).
             releaseToThermal, releaseBusy, hasActiveOverride,
             // Custom boost modal (≤12h + continuous).
@@ -2563,7 +2636,7 @@ export default {
                     <div class="card-title mb-1 flex items-center gap-2">
                         <span>Bộ điều khiển</span>
                         <span class="cf-badge" :class="ownerMeta(controllerOwner).cls"
-                              title="Ưu tiên: dừng khẩn cấp > gia nhiệt nhanh > chờ gà > test > THERMAL > MANIFEST > PLUS TIME">
+                              title="Ưu tiên: dừng khẩn cấp > gia nhiệt nhanh > chờ gà > test > cai nhiệt > THERMAL > MANIFEST > PLUS TIME">
                             {{ ownerMeta(controllerOwner).label }}
                         </span>
                     </div>
@@ -2590,7 +2663,7 @@ export default {
                     <!-- Hàng 1: Chế độ tạm thời (boost + standby compact) -->
                     <div class="border-t pt-3 mb-3">
                         <div class="cf-text-muted text-xs uppercase mb-2">Chế độ tạm thời</div>
-                        <div v-if="!boostActive && !standbyActive" class="flex flex-wrap items-center gap-2">
+                        <div v-if="!boostActive && !standbyActive && !weanActive" class="flex flex-wrap items-center gap-2">
                             <button class="cf-btn cf-btn-sm bg-red-100 hover:bg-red-200 text-red-800 border border-red-300 disabled:opacity-50"
                                     :disabled="boostBusy"
                                     title="Ép toàn bộ heater lên 95% trong 60 giây — sấy trấu, nâng nhiệt trước khi thả gà con. Hết giờ tự trả về điều khiển thường."
@@ -2620,6 +2693,15 @@ export default {
                                     :disabled="standbyBusy" @click="startStandby(15)">15%</button>
                             <button class="cf-btn cf-btn-sm bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 disabled:opacity-50"
                                     :disabled="standbyBusy" @click="startStandby(20)">20%</button>
+                            <span class="text-gray-300 mx-1">|</span>
+                            <button class="cf-btn cf-btn-sm bg-amber-100 hover:bg-amber-200 text-amber-800 border border-amber-300 disabled:opacity-50"
+                                    :disabled="weanBusy"
+                                    title="Cai nhiệt: giảm từ từ mọi chảo về 0% (5%/phút ≈ 20 phút từ 100%→0) rồi GIỮ 0 tới khi bạn dừng. THERMAL vẫn học âm thầm nên bật lại không mất kinh nghiệm — dùng khi gần tới ngày thả gà khỏi úm."
+                                    @click="startWean(5)">🐥 Cai nhiệt</button>
+                            <button class="cf-btn cf-btn-sm bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 disabled:opacity-50"
+                                    :disabled="weanBusy"
+                                    title="Cai chậm hơn — 2%/phút (≈50 phút từ 100%→0)"
+                                    @click="startWean(2)">chậm 2%/ph</button>
                         </div>
                         <div v-else class="flex flex-wrap items-center gap-2">
                             <span v-if="boostActive" class="cf-badge cf-badge-orange animate-pulse">
@@ -2632,6 +2714,15 @@ export default {
                             </span>
                             <button v-if="standbyActive" class="cf-btn-primary cf-btn-sm"
                                     :disabled="standbyBusy" @click="cancelStandby">✓ Về bình thường</button>
+                            <span v-if="weanActive && !weanHoldingZero" class="cf-badge cf-badge-yellow animate-pulse">
+                                ĐANG CAI NHIỆT → {{ weanPct != null ? weanPct : '—' }}%
+                                (−{{ weanRate }}%/ph)
+                            </span>
+                            <span v-else-if="weanActive && weanHoldingZero" class="cf-badge cf-badge-gray">
+                                ĐANG GIỮ 0% — cai xong
+                            </span>
+                            <button v-if="weanActive" class="cf-btn-primary cf-btn-sm"
+                                    :disabled="weanBusy" @click="stopWean">✓ Về bình thường</button>
                         </div>
                         <div class="cf-text-muted text-xs mt-2">
                             Ép cả zone theo ý bạn trong lúc chuẩn bị — tự nối lại điều khiển thường khi tắt.

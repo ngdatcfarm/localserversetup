@@ -1530,13 +1530,14 @@ async def get_zone(zone_id: int):
 
 
 def _controller_owner(zone: dict, boost: dict, standby: dict,
-                      estop: dict, test: dict, manifest: dict) -> str:
+                      estop: dict, test: dict, manifest: dict,
+                      wean: Optional[dict] = None) -> str:
     """Who actually dispatches power for this zone RIGHT NOW.
 
-    Mirrors the server-side priority chain (S4/S2/S3):
-    emergency_stop > boost > standby > test_mode > THERMAL > MANIFEST >
-    PLUS TIME (default). PLUS TIME is the residual label — the legacy PID
-    branch always runs unless something above it owns the zone.
+    Mirrors the server-side priority chain (S4/S2/S3/140):
+    emergency_stop > boost > standby > test_mode > WEAN > THERMAL >
+    MANIFEST > PLUS TIME (default). PLUS TIME is the residual label — the
+    legacy PID branch always runs unless something above it owns the zone.
 
     Pure function of the state payloads; the FE renders exactly one badge
     from its return value instead of re-implementing the chain.
@@ -1549,6 +1550,8 @@ def _controller_owner(zone: dict, boost: dict, standby: dict,
         return "STANDBY"
     if test and test.get("test_mode_active"):
         return "TEST"
+    if wean and wean.get("wean_active"):
+        return "WEAN"
     if zone and zone.get("thermal_enabled"):
         return "THERMAL"
     if manifest and manifest.get("manifest_active"):
@@ -1593,6 +1596,7 @@ async def zone_dashboard(zone_id: int):
     standby = heater_controller.get_standby_state(zone_id)
     estop = heater_controller.get_emergency_stop_state(zone_id)
     test_mode = heater_controller.get_test_mode_state(zone_id)
+    wean = heater_controller.get_wean_state(zone_id)
     manifest = await heater_controller.get_manifest_state(zone_id)
     thermal = _thermal_state(zone_id)
 
@@ -1604,10 +1608,11 @@ async def zone_dashboard(zone_id: int):
         "standby": standby,
         "emergency_stop": estop,
         "test_mode": test_mode,
+        "wean": wean,
         "manifest": manifest,
         "thermal": thermal,
         "controller_owner": _controller_owner(
-            row, boost, standby, estop, test_mode, manifest),
+            row, boost, standby, estop, test_mode, manifest, wean),
     }
 
 
@@ -2588,6 +2593,46 @@ async def zone_test_mode(zone_id: int, req: TestModeRequest,
 async def zone_test_mode_status(zone_id: int):
     """Read current test-mode state (badge + countdown for the FE)."""
     return heater_controller.get_test_mode_state(zone_id)
+
+
+class WeanRequest(BaseModel):
+    """🐥 Cai nhiệt (140, 2026-12-16): ramp mọi heater của zone từ mức
+    hiện tại xuống 0% theo %/phút rồi GIỮ 0 cho tới khi operator dừng —
+    controller vẫn sync theo mức thật nên resume bumpless, kinh nghiệm
+    adaptive-FF không mất."""
+    action: str = Field(..., pattern="^(start|stop)$")
+    rate_pct_per_min: float = Field(
+        5.0, ge=0.5, le=30.0,
+        description="Tốc độ giảm, %%/phút. 5%/phút ≈ 20 phút từ 100%%→0.",
+    )
+    note: Optional[str] = Field(None, max_length=200)
+
+
+@router.post("/zones/{zone_id}/wean")
+async def zone_wean(zone_id: int, req: WeanRequest,
+                    user: dict = Depends(require_auth)):
+    """Bắt đầu / dừng cai nhiệt cho cả zone."""
+    await _get_zone_or_404(zone_id)
+    try:
+        state = await heater_controller.activate_wean(
+            zone_id,
+            start=(req.action == "start"),
+            rate_pct_per_min=req.rate_pct_per_min,
+            activated_by=user.get("username"),
+            note=req.note,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"brooder zone_wean {zone_id} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    return state
+
+
+@router.get("/zones/{zone_id}/wean")
+async def zone_wean_status(zone_id: int):
+    """Trạng thái cai nhiệt (badge + mức hiện tại cho FE)."""
+    return heater_controller.get_wean_state(zone_id)
 
 
 @router.post("/zones/{zone_id}/release-to-thermal")

@@ -31,6 +31,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -2904,6 +2905,13 @@ class Heater:
     # two above). Volatile — rebuilt bumpless from last_power_pct.
     thermal_pid: Optional["ThermalController"] = field(default=None, init=False)
     _was_thermal: bool = field(default=False, init=False)
+    # 140 (2026-12-16): adaptive-FF experience carry-over. _thermal_seed is
+    # (p_ff_adaptive, integral_pct) restored from brooder_heater_thermal_state
+    # at startup — consumed once when the thermal controller is first created
+    # (and ONLY when the zone has no trustworthy fitted model — the real
+    # model always wins). _thermal_persist_at throttles the ≤15′ re-save.
+    _thermal_seed: Optional[tuple] = field(default=None, init=False)
+    _thermal_persist_at: Optional[datetime] = field(default=None, init=False)
 
     # Profile cache (Phase 1+2): mirrored from zone (or first member cycle).
     # Per-heater profile override is a future enhancement — for now each
@@ -3145,9 +3153,24 @@ class Heater:
                 or getattr(self.thermal_pid, "_init_tuning_hash", None) != tuning_hash):
             old_hash = (getattr(self.thermal_pid, "_init_tuning_hash", None)
                         if self.thermal_pid else None)
+            # 140: no model this tick → use the persisted adaptive baseline
+            # instead of re-learning from zero after a restart. The seed is
+            # marked provisional so integral migration (Phase 1) can resume;
+            # a model-supplied p_ff always overrides it.
+            seed = self._thermal_seed
+            init_pff = p_ff if p_ff is not None else (
+                seed[0] if seed is not None else None)
             self.thermal_pid = ThermalController(
-                setpoint=self.current_setpoint(), p_ff=p_ff, **tuning)
+                setpoint=self.current_setpoint(), p_ff=init_pff, **tuning)
             self.thermal_pid._init_tuning_hash = tuning_hash
+            if p_ff is None and seed is not None:
+                self.thermal_pid._provisional = True
+                self.thermal_pid._ff_migrated = True
+                self.thermal_pid._integral = float(seed[1])
+                logger.info(
+                    "Heater %s: THERMAL adaptive baseline restored "
+                    "(p_ff=%.1f%% I=%+.1f%%)", self.id, seed[0], seed[1])
+            self._thermal_seed = None
             if self.last_power_pct is not None:
                 # Bumpless entry: back-solve I from the level the heater
                 # is actually running (no-op on the very first tick when
@@ -4313,6 +4336,24 @@ zone_controller = ZoneController()
 # ============================================================
 
 
+# 140 (2026-12-16): weaning ramp + adaptive-FF persistence constants.
+THERMAL_STATE_PERSIST_S = 900.0          # ≤ mỗi 15′ một lần ghi DB
+WEAN_DEFAULT_RATE_PCT_PER_MIN = 5.0      # ~3-4′ từ 100% về 0
+WEAN_MIN_RATE = 0.5
+WEAN_MAX_RATE = 30.0
+
+
+def wean_level_pct(from_pct: float, rate_pct_per_min: float,
+                   elapsed_s: float) -> float:
+    """Pure ramp law (clock injected): linear down to 0, then hold.
+
+    Wall-clock based → the value survives a restart identically (restore
+    re-derives from started_at). Never negative.
+    """
+    remaining = float(from_pct) - float(rate_pct_per_min) * (elapsed_s / 60.0)
+    return remaining if remaining > 0.0 else 0.0
+
+
 class HeaterController:
     """Per-heater PID controller. Heater-first refactor 2026-09-21.
 
@@ -4379,6 +4420,14 @@ class HeaterController:
         # kind='test_mode'. Priority chain: estop > boost > standby >
         # TEST > MANIFEST > PLUS TIME.
         self._test: Dict[int, Dict] = {}
+        # 140 (2026-12-16): CAI NHIỆT — ramp-down override. zone_id →
+        # {from_pct, rate_pct_per_min, started_at, activated_by, note}.
+        # Output level is wall-clock derived (from − rate × elapsed, floor
+        # 0) so a restart resumes the SAME ramp position; held at 0 until
+        # the operator stops it. Chain: estop > boost > standby > test >
+        # WEAN > THERMAL > MANIFEST > PLUS TIME. Persisted as
+        # kind='wean' (power_pct=from_pct, note carries the rate).
+        self._wean: Dict[int, Dict] = {}
         # S7 (2026-12-08): last brooder telemetry per device_code. Written
         # on paho's IO thread in _on_telemetry, read on the asyncio loop in
         # the keepalive — plain dict assignment is atomic, no lock needed.
@@ -4478,6 +4527,13 @@ class HeaterController:
             await self.reload_zone_models()
         except Exception as e:
             logger.error(f"HeaterController zone-model load failed: {e}")
+        # 140: seed the adaptive-FF experience (provisional p_ff + I) so a
+        # restart does not re-anchor from scratch. Only zones WITHOUT a
+        # fresh fitted model get the seed — the real model always wins.
+        try:
+            await self._restore_thermal_state()
+        except Exception as e:
+            logger.error(f"HeaterController thermal-state restore failed: {e}")
         self._subscribe_mqtt()
         self._periodic_task = asyncio.create_task(self._periodic_loop())
         # v1.4.2 (server bug 3): mirror BrooderController's keepalive loop
@@ -4853,6 +4909,13 @@ class HeaterController:
                 test_pct = (self._test_active_for_heater(h)
                             if boost_pct is None and standby_pct is None
                             else None)
+                # 140 CAI NHIỆT — wall-clock ramp to 0% and hold, below the
+                # explicit overrides, above every controller. The thermal
+                # controller stays state-synced (like standby) so resume is
+                # bumpless AND the learned p_ff survives the pause.
+                wean_pct = (self._wean_active_for_heater(h)
+                            if boost_pct is None and standby_pct is None
+                            and test_pct is None else None)
                 # 2026-10-01: MANIFEST holds power around the measured
                 # balanced-power anchor instead of hunting for a setpoint.
                 # It sits BELOW boost and standby in the chain and ABOVE
@@ -4873,7 +4936,7 @@ class HeaterController:
                 # that is a separate code path and is not affected here.
                 thermal_active = (
                     boost_pct is None and standby_pct is None
-                    and test_pct is None
+                    and test_pct is None and wean_pct is None
                     and self._thermal_enabled_for_heater(h)
                 )
                 p_ff = env_class = None
@@ -4881,12 +4944,13 @@ class HeaterController:
                     p_ff, env_class = self._thermal_inputs_for_heater(h)
                 manifest_pct = (self._manifest_active_for_heater(h)
                                 if boost_pct is None and standby_pct is None
-                                and test_pct is None and not thermal_active
+                                and test_pct is None and wean_pct is None
+                                and not thermal_active
                                 else None)
                 plus_time_active = (
                     boost_pct is None and standby_pct is None
-                    and test_pct is None and manifest_pct is None
-                    and not thermal_active
+                    and test_pct is None and wean_pct is None
+                    and manifest_pct is None and not thermal_active
                 )
                 is_boosting = boost_pct is not None
                 is_standby = standby_pct is not None
@@ -4937,6 +5001,11 @@ class HeaterController:
                     elif test_pct is not None and h.last_power_pct != test_pct:
                         h.last_power_pct = test_pct
                         h.last_published_at = now
+                    elif wean_pct is not None and h.last_power_pct != int(round(wean_pct)):
+                        # 140: ramp keeps advancing with wall clock even
+                        # while telemetry is stalled — publish its now.
+                        h.last_power_pct = int(round(wean_pct))
+                        h.last_published_at = now
                     per_heater_output[h.id] = h.last_power_pct
                     per_heater_input[h.id] = temp
                     per_heater_sp[h.id] = h.pid.setpoint
@@ -4953,6 +5022,8 @@ class HeaterController:
                         hb_source = 'standby'
                     elif test_pct is not None:
                         hb_source = 'test_mode'
+                    elif wean_pct is not None:
+                        hb_source = 'standby'
                     elif is_thermal:
                         hb_source = 'thermal'
                     elif is_manifest:
@@ -5046,6 +5117,23 @@ class HeaterController:
                     out_pct = test_pct
                     source = 'test_mode'
                     note = 'test mode open-loop'
+                elif wean_pct is not None:
+                    # 140 CAI NHIỆT — ramp-down to 0, hold. Sync the THERMAL
+                    # state to the ramped level every tick (standby-style):
+                    # the learned p_ff survives the weaning, and resume
+                    # slews back UP from wherever the ramp left off instead
+                    # of snapping. Audit reuses source='standby' (the
+                    # migration-128 CHECK list stays untouched — same
+                    # decision as reusing 'thermal' in the S3 plan).
+                    out_pct = int(round(wean_pct))
+                    if h.thermal_pid is not None:
+                        h.thermal_pid.sync_state_to_dispatched(
+                            float(out_pct), temp)
+                    info = self._wean.get(h.zone_id) or {}
+                    note = (f"CAI NHIỆT — ramp {info.get('from_pct', 0):.0f}% "
+                            f"−{info.get('rate_pct_per_min', 0):.1f}%/phút "
+                            f"→ {out_pct}%")
+                    source = 'standby'
                 elif is_thermal:
                     out_pct = h.compute_power_thermal(temp, p_ff, env_class)
                     if out_pct is None:
@@ -5055,6 +5143,17 @@ class HeaterController:
                         # an honest note; the next tick takes over as soon
                         # as p_ff or last_power_pct exists.
                         out_pct = h.compute_power_plus_time(temp)
+                        # Livelock fix (2026-12-16, zone 234/esp32-2651):
+                        # the thermal controller was created this tick with
+                        # _current_output=None and NOTHING re-seeded it —
+                        # "1 tick" repeated forever and PLUS TIME (no 95
+                        # ceiling) owned the heaters at 100%. Sync the
+                        # dispatched level into thermal_pid so the very
+                        # next tick anchors provisional FF and takes over
+                        # bumplessly.
+                        if out_pct is not None and h.thermal_pid is not None:
+                            h.thermal_pid.sync_state_to_dispatched(
+                                float(out_pct), temp)
                         is_thermal = False
                         source = 'plus_time'
                         note = ('THERMAL: chưa có model + công suất cũ — '
@@ -5070,8 +5169,32 @@ class HeaterController:
                                 f"trim={d['p_trim']:+.1f} I={d['i']:+.1f}%"
                                 + (f" [đóng I: {d['env_frozen']}]"
                                    if d['env_frozen'] else ""))
+                        if d.get('provisional'):
+                            note += " [tự học]"
+                        if d.get('latch_retreats'):
+                            note += f" [rút×{d['latch_retreats']}]"
                         if env_class == "env_hot":
                             note += " — nắng, không chống trời"
+                        # 140: save the adaptive baseline (p_ff + I, kept
+                        # SEPARATE) so a restart/resume does not re-learn
+                        # from zero. Only worth saving while provisional
+                        # AND the migration has actually moved something;
+                        # fire-and-forget ≤ mỗi 15′ (pattern: standby
+                        # _persist_override).
+                        tp = h.thermal_pid
+                        if (tp is not None and tp.provisional
+                                and tp.ff_migrated
+                                and (h._thermal_persist_at is None
+                                     or (now - h._thermal_persist_at
+                                         ).total_seconds()
+                                     >= THERMAL_STATE_PERSIST_S)):
+                            h._thermal_persist_at = now
+                            try:
+                                asyncio.get_running_loop().create_task(
+                                    self._persist_thermal_state(
+                                        h.id, tp.p_ff, tp.integral_pct))
+                            except RuntimeError:
+                                pass  # no loop (unit test)
                 elif is_manifest:
                     out_pct = _compute_controller(temp)
                     source = 'manifest'
@@ -5449,6 +5572,12 @@ class HeaterController:
                 test_pct = (self._test_active_for_heater(h)
                             if boost_pct is None and standby_pct is None
                             else None)
+                # 140: weaning ramp publishes its CURRENT ramp level even
+                # during telemetry stalls (wall-clock derived) — otherwise
+                # keepalive would re-publish the pre-wean level forever.
+                wean_pct = (self._wean_active_for_heater(h)
+                            if boost_pct is None and standby_pct is None
+                            and test_pct is None else None)
                 if boost_pct is not None:
                     channels[f"ch{h.channel}"] = boost_pct
                     any_boost = True
@@ -5458,6 +5587,9 @@ class HeaterController:
                 elif test_pct is not None:
                     channels[f"ch{h.channel}"] = test_pct
                     any_test = True
+                elif wean_pct is not None:
+                    channels[f"ch{h.channel}"] = int(round(wean_pct))
+                    any_standby = True
                 else:
                     channels[f"ch{h.channel}"] = int(h.last_power_pct)
                     # S3: last_power_pct IS the ThermalController output on
@@ -5947,7 +6079,7 @@ class HeaterController:
 
         now = datetime.now(timezone.utc)
         restored = {"boost": 0, "standby": 0, "emergency_stop": 0,
-                    "test_mode": 0}
+                    "test_mode": 0, "wean": 0}
         for r in rows:
             zid = int(r["zone_id"])
             kind = r["kind"]
@@ -6001,12 +6133,35 @@ class HeaterController:
                     "activated_by": r["activated_by"],
                 }
                 restored["test_mode"] += 1
+            elif kind == "wean":
+                # 140: weaning has NO until_at — it holds at 0 until the
+                # operator resumes. The level is re-derived from the wall
+                # clock (started_at + rate), so a restart mid-ramp lands
+                # at the SAME rung, and a restart after the ramp simply
+                # keeps holding 0 (never silently reverts to full PID).
+                if r["power_pct"] is None:
+                    await self._clear_override(zid, "wean")
+                    continue
+                note = r["note"] or ""
+                m = re.search(r"rate=([0-9.]+)", note)
+                rate = float(m.group(1)) if m else WEAN_DEFAULT_RATE_PCT_PER_MIN
+                if not (WEAN_MIN_RATE <= rate <= WEAN_MAX_RATE):
+                    rate = WEAN_DEFAULT_RATE_PCT_PER_MIN
+                self._wean[zid] = {
+                    "from_pct": float(r["power_pct"]),
+                    "rate_pct_per_min": rate,
+                    "started_at": started,
+                    "activated_by": r["activated_by"],
+                    "note": note.split(" | ", 1)[1] if " | " in note else None,
+                }
+                restored["wean"] += 1
         if any(restored.values()):
             logger.info(
                 "Overrides restored from brooder_zone_override_state: "
-                "boost=%d standby=%d emergency_stop=%d test_mode=%d",
+                "boost=%d standby=%d emergency_stop=%d test_mode=%d wean=%d",
                 restored["boost"], restored["standby"],
                 restored["emergency_stop"], restored["test_mode"],
+                restored["wean"],
             )
             for zid, info in self._boost.items():
                 logger.info(
@@ -6019,6 +6174,15 @@ class HeaterController:
                 )
             for zid in self._estop:
                 logger.warning("  EMERGENCY STOP still latched on zone %s", zid)
+            for zid, info in self._wean.items():
+                level = wean_level_pct(
+                    info["from_pct"], info["rate_pct_per_min"],
+                    (now - info["started_at"]).total_seconds())
+                logger.info(
+                    "  CAI NHIỆT resumed zone=%s: từ %.0f%% "
+                    "−%.1f%%/phút → hiện %.0f%%",
+                    zid, info["from_pct"], info["rate_pct_per_min"], level,
+                )
 
     # ── deadman ────────────────────────────────────────────────
 
@@ -6912,6 +7076,143 @@ class HeaterController:
             return None
         return int(info["power_pct"])
 
+    # ─── 140 (2026-12-16): CAI NHIỆT — weaning ramp-down ───────────
+    # Operator tool for heat weaning: instead of switching pans off at
+    # full load (chicks shocked) or leaving heaters burning on an empty
+    # brooder, the zone ramps DOWN at a fixed %/min to 0% and holds —
+    # until the operator resumes. THERMAL state stays synced throughout
+    # (wean branch above), so the learned p_ff survives and resume is
+    # bumpless. No auto-expiry: "để đó" IS the feature; estop/boost/
+    # standby/test still outrank it, and resume = DELETE via stop.
+
+    async def activate_wean(self, zone_id: int, *, start: bool,
+                            rate_pct_per_min: Optional[float] = None,
+                            activated_by: Optional[str] = None,
+                            note: Optional[str] = None) -> Dict:
+        """start=True → begin ramp from the zone's CURRENT max level;
+        start=False → stop weaning (resume normal control next tick)."""
+        if not start:
+            was = self._wean.pop(zone_id, None) is not None
+            await self._clear_override(zone_id, "wean")
+            if was:
+                logger.info("CAI NHIỆT zone=%s: DỪNG — THERMAL chiếm lại "
+                            "bumpless từ mức đang giữ", zone_id)
+            return self.get_wean_state(zone_id)
+        rate = (WEAN_DEFAULT_RATE_PCT_PER_MIN if rate_pct_per_min is None
+                else float(rate_pct_per_min))
+        if not (WEAN_MIN_RATE <= rate <= WEAN_MAX_RATE):
+            raise ValueError(
+                f"rate_pct_per_min must be {WEAN_MIN_RATE}..{WEAN_MAX_RATE}")
+        heaters = [h for h in self.heaters.values()
+                   if h.zone_id == zone_id and h.enabled]
+        if not heaters:
+            raise ValueError("Zone không có heater đang bật — không cần cai nhiệt")
+        from_pct = float(max((h.last_power_pct or 0) for h in heaters))
+        now = datetime.now(timezone.utc)
+        self._wean[zone_id] = {
+            "from_pct": from_pct,
+            "rate_pct_per_min": rate,
+            "started_at": now,
+            "activated_by": activated_by,
+            "note": note,
+        }
+        # power_pct column carries the ramp START; note carries the rate
+        # (restore re-derives level from wall clock — restart-safe).
+        await self._persist_override(
+            zone_id, "wean", power_pct=int(from_pct), started_at=now,
+            activated_by=activated_by,
+            note=f"rate={rate}" + (f" | {note}" if note else ""),
+        )
+        logger.info("CAI NHIỆT zone=%s: %.0f%% −%.1f%%/phút → 0%% (by %s)",
+                    zone_id, from_pct, rate, activated_by or "anonymous")
+        return self.get_wean_state(zone_id)
+
+    def get_wean_state(self, zone_id: int) -> Dict:
+        info = self._wean.get(zone_id)
+        if info is None:
+            return {"zone_id": zone_id, "wean_active": False,
+                    "wean_pct": None, "from_pct": None,
+                    "rate_pct_per_min": None, "since": None,
+                    "holding_zero": False}
+        elapsed = (datetime.now(timezone.utc)
+                   - info["started_at"]).total_seconds()
+        level = wean_level_pct(info["from_pct"],
+                               info["rate_pct_per_min"], elapsed)
+        return {
+            "zone_id": zone_id,
+            "wean_active": True,
+            "wean_pct": int(round(level)),
+            "from_pct": info["from_pct"],
+            "rate_pct_per_min": info["rate_pct_per_min"],
+            "since": info["started_at"].isoformat(),
+            "holding_zero": level <= 0.0,
+        }
+
+    def _wean_active_for_heater(self, h: Heater) -> Optional[float]:
+        info = self._wean.get(h.zone_id)
+        if info is None:
+            return None
+        elapsed = (datetime.now(timezone.utc)
+                   - info["started_at"]).total_seconds()
+        return wean_level_pct(info["from_pct"],
+                              info["rate_pct_per_min"], elapsed)
+
+    # ─── 140: adaptive-FF experience persistence ───────────────────
+
+    async def _persist_thermal_state(self, heater_id: int,
+                                     p_ff: Optional[float],
+                                     integral: float) -> None:
+        """Fire-and-forget UPSERT of the provisional baseline pair."""
+        if not db.pool or p_ff is None:
+            return
+        try:
+            await db.execute(
+                """
+                INSERT INTO brooder_heater_thermal_state
+                    (heater_id, p_ff_adaptive, integral_pct, updated_at)
+                VALUES ($1, $2, $3, NOW())
+                ON CONFLICT (heater_id) DO UPDATE SET
+                    p_ff_adaptive = EXCLUDED.p_ff_adaptive,
+                    integral_pct  = EXCLUDED.integral_pct,
+                    updated_at    = NOW()
+                """,
+                heater_id, float(p_ff), float(integral),
+            )
+        except Exception as e:
+            logger.debug("thermal-state persist failed (heater=%s): %s",
+                         heater_id, e)
+
+    async def _restore_thermal_state(self) -> None:
+        """Startup read (one pass, tiny table): seed heaters whose zone
+        has NO trustworthy fitted model — a real model always wins, the
+        seed only spares the provisional learner a re-anchoring race."""
+        if not db.pool:
+            return
+        try:
+            rows = await db.fetch(
+                "SELECT heater_id, p_ff_adaptive, integral_pct "
+                "FROM brooder_heater_thermal_state"
+            )
+        except Exception as e:
+            logger.debug("thermal-state restore skipped: %s", e)
+            return
+        seeded = 0
+        for r in rows:
+            h = self.heaters.get(int(r["heater_id"]))
+            if h is None or r["p_ff_adaptive"] is None:
+                continue
+            model = self._zone_models.get(h.zone_id)
+            if model is not None and not self.zone_model_staleness(h.zone_id):
+                continue                      # fitted model outranks memory
+            if h.thermal_pid is not None:
+                continue                      # controller already running
+            h._thermal_seed = (float(r["p_ff_adaptive"]),
+                               float(r["integral_pct"] or 0.0))
+            seeded += 1
+        if seeded:
+            logger.info("THERMAL adaptive baseline queued for %d heater(s) "
+                        "— seeded at first tick", seeded)
+
     async def _force_test_publish(self, zone_id: int) -> None:
         """Push the test power immediately (mirror of
         _force_standby_publish — don't wait for the next telemetry tick).
@@ -7055,7 +7356,7 @@ class HeaterController:
         THERMAL (nút "Trao quyền THERMAL", 2026-12-16).
 
         Dọn theo chiều ưu tiên ≥ THERMAL: boost, standby, test mode,
-        manifest — pop in-memory + _clear_override row DB; sau đó BẬT
+        wean, manifest — pop in-memory + _clear_override row DB; sau đó BẬT
         thermal_enabled nếu zone đang tắt THERMAL. Tick kế tiếp (~5s)
         ThermalController chiếm lại, slew mượt từ mức đang chạy.
 
@@ -7079,6 +7380,9 @@ class HeaterController:
         if self._test.pop(zone_id, None) is not None:
             await self._clear_override(zone_id, "test_mode")
             cleared.append("test_mode")
+        if self._wean.pop(zone_id, None) is not None:
+            await self._clear_override(zone_id, "wean")
+            cleared.append("wean")
         if self._manifest.pop(zone_id, None) is not None:
             cleared.append("manifest")
         z = zone_controller.zones.get(zone_id)
